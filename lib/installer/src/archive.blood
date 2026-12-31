@@ -1,0 +1,761 @@
+namespace vaelget.installer;
+
+/// Maximum single extracted file size (256 MiB).
+pub const MAX_EXTRACTED_FILE_BYTES: u64 = 268_435_456
+/// Maximum cumulative extracted bytes across all archive extractions in one install (2 GiB).
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 2_147_483_648
+/// Maximum cumulative archive entries across one install.
+pub const MAX_ARCHIVE_ENTRIES: u64 = 65_536
+/// Maximum expansion ratio enforced beyond `RATIO_GUARD_FLOOR_BYTES`.
+pub const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 100
+
+priv const RATIO_GUARD_FLOOR_BYTES: u64 = 1_048_576
+priv const STREAM_STEP_CAP_BYTES: u64 = 65_536
+priv const TAR_OVERHEAD_ALLOWANCE_BYTES: u64 = 16_777_216
+priv const ZSTD_MAX_WINDOW_BYTES: u64 = 8_388_608
+priv const MAX_SYMLINK_TARGET_BYTES: u64 = 512
+priv const EXEC_MODE_MASK_U32: u32 = 0o111u32
+priv const POSIX_IFMT_MASK_U32: u32 = 0o170000u32
+priv const POSIX_IFLNK_U32: u32 = 0o120000u32
+
+/// Shared cumulative budget across chained nested archive extractions.
+@derive(Copy, Eq, Show)
+pub struct ExtractionBudget {
+    pub remaining_bytes: u64 = MAX_TOTAL_EXTRACTED_BYTES,
+    pub remaining_entries: u64 = MAX_ARCHIVE_ENTRIES,
+}
+
+/// Returns the default [[ExtractionBudget]] (`2 GiB`, `65,536` entries).
+pub fn ExtractionBudget.default() -> ExtractionBudget {
+    ExtractionBudget {}
+}
+
+/// Extracted regular file record returned when extracting into a persistent root.
+@derive(Eq, Show)
+pub struct ExtractedFileRecord {
+    pub abs_path: str,
+    pub sha256: str,
+    pub backup: Option<OverwrittenFileBackup>,
+    pub shared: bool,
+}
+
+/// Materialized relative symlink record returned when extracting into a persistent root.
+@derive(Eq, Show)
+pub struct ExtractedSymlinkRecord {
+    pub abs_path: str,
+    pub target: str,
+    pub file_backup: Option<OverwrittenFileBackup>,
+    pub symlink_backup: Option<(str, str)>,
+    pub shared: bool,
+}
+
+/// Options controlling archive extraction hardening and filtering.
+@derive(Eq, Show)
+pub struct ExtractOptions {
+    pub strip_components: u32 = 0,
+    pub members: Vec<str> = [],
+    pub allow_relative_symlinks: bool = false,
+    pub overwrite: bool = false,
+    pub max_file_bytes: u64 = MAX_EXTRACTED_FILE_BYTES,
+    pub max_expansion_ratio: u64 = MAX_ARCHIVE_EXPANSION_RATIO,
+    pub ratio_floor_bytes: u64 = RATIO_GUARD_FLOOR_BYTES,
+}
+
+/// Returns default hardened [[ExtractOptions]] (symlinks forbidden, no stripping, all members).
+pub fn ExtractOptions.default() -> ExtractOptions {
+    ExtractOptions {}
+}
+
+/// Materialized entry emitted during archive extraction into memory or a custom sink.
+@derive(Eq, Show)
+pub struct ExtractedEntry {
+    pub rel_path: str,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Result of extracting an archive into a persistent root directory.
+@derive(Eq, Show)
+pub struct PersistentExtractResult {
+    pub created_dirs: Vec<str>,
+    pub files: Vec<ExtractedFileRecord>,
+    pub symlinks: Vec<ExtractedSymlinkRecord>,
+}
+
+/// Streams and extracts an archive file from `archive_path` into an ephemeral directory
+/// (`staging` or `tmp`), failing closed on symlinks, hardlinks, traversal, collisions, and bombs.
+pub fn extract_archive_file(
+    archive_path: str,
+    format: vaelget.manifest.ArchiveFormat,
+    dest_dir: str,
+    strip_components: u32,
+    members: [str],
+    mut budget: ExtractionBudget,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    extract_archive_file_with_options(
+        archive_path,
+        format,
+        dest_dir,
+        strip_components,
+        members,
+        false,
+        true,
+        mut budget,
+    )?
+}
+
+/// Extracts an archive file into an ephemeral directory with explicit symlink and overwrite policy.
+pub fn extract_archive_file_with_options(
+    archive_path: str,
+    format: vaelget.manifest.ArchiveFormat,
+    dest_dir: str,
+    strip_components: u32,
+    members: [str],
+    allow_relative_symlinks: bool,
+    overwrite: bool,
+    mut budget: ExtractionBudget,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = read_archive_file_nofollow(archive_path)?
+    let opts = ExtractOptions {
+        strip_components: strip_components,
+        members: slice_to_vec_str(members),
+        allow_relative_symlinks: allow_relative_symlinks,
+        overwrite: overwrite,
+    }
+    extract_archive_bytes_to_dir(bytes.view_of(), format, dest_dir, opts, mut budget)?
+}
+
+/// Extracts an in-memory archive directly into an ephemeral directory (no symlink following,
+/// exact bytes verified before unpacking).
+pub fn extract_archive_bytes_to_dir(
+    bytes: [u8],
+    format: vaelget.manifest.ArchiveFormat,
+    dest_dir: str,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let created: Vec<str> = []
+    ensure_root_dir(dest_dir, mut created)?
+    extract_archive_bytes_with_sink<vaelget.core.CoreError>(
+        bytes,
+        format,
+        opts,
+        mut budget,
+        |rel_path, data, executable| {
+            let dummy: Vec<str> = []
+            let abs = resolve_contained_file(dest_dir, rel_path, mut dummy)?
+            let _ = atomic_write_bytes(abs, data, executable, opts.overwrite)?
+        },
+        |rel_path, target| {
+            write_ephemeral_symlink(dest_dir, rel_path, target, opts.overwrite)?
+        },
+    )?
+}
+
+/// Extracts an in-memory archive into a persistent safe root, recording every created
+/// directory, written file (with SHA-256 and backup), and symlink.
+pub fn extract_archive_bytes_to_root(
+    bytes: [u8],
+    format: vaelget.manifest.ArchiveFormat,
+    root_dir: str,
+    dest_prefix: str,
+    opts: ExtractOptions,
+    allow_identical: bool,
+    protected_slot: Option<str>,
+    mut budget: ExtractionBudget,
+) -> PersistentExtractResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let created_dirs: Vec<str> = []
+    let files: Vec<ExtractedFileRecord> = []
+    let pending_links: Vec<(str, str)> = []
+    let prefix = if dest_prefix == "." { "" } else { dest_prefix.clone() }
+    extract_archive_bytes_with_sink<vaelget.core.CoreError>(
+        bytes,
+        format,
+        opts,
+        mut budget,
+        |rel_path, data, executable| {
+            let combined = if prefix.is_empty() { rel_path.clone() } else { "$prefix/$rel_path" }
+            let abs = resolve_contained_file(root_dir, combined, mut created_dirs)?
+            let wr = write_install_bytes(abs, root_dir, data, executable, opts.overwrite, allow_identical, protected_slot)?
+            files.push(ExtractedFileRecord {
+                abs_path: abs,
+                sha256: wr.sha256,
+                backup: wr.backup,
+                shared: wr.shared,
+            })
+        },
+        |rel_path, target| {
+            pending_links.push((rel_path.clone(), target.clone()))
+        },
+    )?
+    let symlinks: Vec<ExtractedSymlinkRecord> = []
+    for (rel_path, target) in pending_links {
+        let combined = if prefix.is_empty() { rel_path.clone() } else { "$prefix/$rel_path" }
+        let sr = write_install_symlink(root_dir, combined, target, opts.overwrite, allow_identical, protected_slot, mut created_dirs)?
+        symlinks.push(ExtractedSymlinkRecord {
+            abs_path: sr.abs_path,
+            target: target.clone(),
+            file_backup: sr.file_backup,
+            symlink_backup: sr.symlink_backup,
+            shared: sr.shared,
+        })
+    }
+    PersistentExtractResult {
+        created_dirs: created_dirs,
+        files: files,
+        symlinks: symlinks,
+    }
+}
+
+/// Extracts an archive file into a persistent safe root (reads bytes once without following
+/// symlinks and delegates to [[extract_archive_bytes_to_root]]).
+pub fn extract_archive_file_to_root(
+    archive_path: str,
+    format: vaelget.manifest.ArchiveFormat,
+    root_dir: str,
+    dest_prefix: str,
+    opts: ExtractOptions,
+    allow_identical: bool,
+    protected_slot: Option<str>,
+    mut budget: ExtractionBudget,
+) -> PersistentExtractResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = read_archive_file_nofollow(archive_path)?
+    extract_archive_bytes_to_root(
+        bytes.view_of(),
+        format,
+        root_dir,
+        dest_prefix,
+        opts,
+        allow_identical,
+        protected_slot,
+        mut budget,
+    )?
+}
+
+/// Extracts an in-memory archive using caller-supplied file and symlink sinks.
+pub fn extract_archive_bytes_with_sink<E>(
+    bytes: [u8],
+    format: vaelget.manifest.ArchiveFormat,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    let compressed_len = bytes.len()
+    match format {
+        .Raw => fail archive_err("archive extraction does not accept ArchiveFormat.Raw"),
+        .Tar => extract_tar_bytes<E>(bytes, compressed_len, opts, mut budget, write_entry, write_symlink)?,
+        .TarGz => extract_tar_gz<E>(bytes, compressed_len, opts, mut budget, write_entry, write_symlink)?,
+        .TarZst => extract_tar_zst<E>(bytes, compressed_len, opts, mut budget, write_entry, write_symlink)?,
+        .TarXz => extract_tar_xz<E>(bytes, compressed_len, opts, mut budget, write_entry, write_symlink)?,
+        .Zip => extract_zip_bytes<E>(bytes, compressed_len, opts, mut budget, write_entry, write_symlink)?,
+    }
+}
+
+priv fn read_archive_file_nofollow(archive_path: str) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(archive_path) catch {
+        err => fail archive_err("archive path $archive_path inaccessible: ${std.text.show(err)}"),
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail archive_err("archive path $archive_path is not a regular file")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(archive_path, MAX_TOTAL_EXTRACTED_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn compute_decompress_cap(compressed_len: u64, opts: ExtractOptions, budget: ExtractionBudget) -> u64 {
+    let ratio_cap = max_u64(
+        opts.ratio_floor_bytes,
+        sat_mul_u64(compressed_len, opts.max_expansion_ratio),
+    )
+    let allowed = min_u64(budget.remaining_bytes, ratio_cap)
+    sat_add_u64(allowed, TAR_OVERHEAD_ALLOWANCE_BYTES)
+}
+
+priv fn check_bomb_ratio(compressed_len: u64, extracted_so_far: u64, opts: ExtractOptions) fails { vaelget.core.CoreError } {
+    if extracted_so_far > opts.ratio_floor_bytes
+        && extracted_so_far > sat_mul_u64(compressed_len, opts.max_expansion_ratio)
+    {
+        fail archive_err("archive exceeded ${opts.max_expansion_ratio}:1 expansion ratio guard")
+    }
+}
+
+priv fn tar_reader_options(opts: ExtractOptions) -> tar.Options {
+    tar.Options {
+        members: .Stream,
+        max_entry_bytes: opts.max_file_bytes,
+        max_tracked_paths: MAX_ARCHIVE_ENTRIES * 2,
+        validate_paths: true,
+        allow_backslash: false,
+        fold_ascii_case: true,
+        allow_v7: true,
+        allow_signed_checksum: true,
+        skip_root_entry: true,
+    }
+}
+
+priv struct TarExtractState {
+    seen_lower: Set<str>,
+    extracted_files: Set<str>,
+    pending_symlinks: Vec<(str, str, str)>,
+    total_this_archive: u64,
+    compressed_len: u64,
+    in_entry: bool,
+    skip_entry: bool,
+    is_symlink: bool,
+    cur_rel: str,
+    cur_declared: u64,
+    cur_bytes: u64,
+    cur_exec: bool,
+    cur_buf: Vec<u8>,
+    saw_end: bool,
+}
+
+priv fn tar_state_new(compressed_len: u64) -> TarExtractState {
+    TarExtractState {
+        seen_lower: Set.new(),
+        extracted_files: Set.new(),
+        pending_symlinks: [],
+        total_this_archive: 0,
+        compressed_len: compressed_len,
+        in_entry: false,
+        skip_entry: false,
+        is_symlink: false,
+        cur_rel: "",
+        cur_declared: 0,
+        cur_bytes: 0,
+        cur_exec: false,
+        cur_buf: [],
+        saw_end: false,
+    }
+}
+
+priv fn extract_tar_gz<E>(
+    bytes: [u8],
+    compressed_len: u64,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    if bytes.is_empty() {
+        fail archive_err("empty gzip archive")
+    }
+    let max_out = compute_decompress_cap(compressed_len, opts, budget)
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max_out })
+    let reader = tar.Reader.with_options(tar_reader_options(opts))
+    let state = tar_state_new(compressed_len)
+    let chunk_buf: Vec<u8> = []
+    let offset: u64 = 0
+    loop {
+        let slice = bytes[offset..bytes.len()]
+        let (consumed, produced) = decoder.push_bounded(slice, STREAM_STEP_CAP_BYTES, mut chunk_buf) catch {
+            e => fail archive_err("invalid gzip stream: ${std.text.show(e)}"),
+        }
+        offset += consumed
+        if !chunk_buf.is_empty() {
+            reader.push(chunk_buf.view_of())
+            chunk_buf.clear()
+            drain_tar_extract<E>(mut reader, opts, mut budget, mut state, write_entry)?
+        }
+        if offset >= bytes.len() && produced == 0 {
+            break
+        }
+        if consumed == 0 && produced == 0 {
+            fail archive_err("gzip decoder made no progress")
+        }
+    }
+    let _ = decoder.finish(mut chunk_buf) catch {
+        e => fail archive_err("invalid gzip trailer: ${std.text.show(e)}"),
+    }
+    if !chunk_buf.is_empty() {
+        reader.push(chunk_buf.view_of())
+        chunk_buf.clear()
+        drain_tar_extract<E>(mut reader, opts, mut budget, mut state, write_entry)?
+    }
+    finish_tar_extract<E>(mut reader, mut state, write_symlink)?
+}
+
+priv fn extract_tar_zst<E>(
+    bytes: [u8],
+    compressed_len: u64,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    if bytes.is_empty() {
+        fail archive_err("empty zstd archive")
+    }
+    let max_out = compute_decompress_cap(compressed_len, opts, budget)
+    let zopts = std.compress.zstd.DecodeOptions {
+        max_out: max_out,
+        max_window: ZSTD_MAX_WINDOW_BYTES,
+        reject_large_window: true,
+    }
+    let decoder = std.compress.zstd.Decoder.with_options(zopts)
+    let reader = tar.Reader.with_options(tar_reader_options(opts))
+    let state = tar_state_new(compressed_len)
+    let chunk_buf: Vec<u8> = []
+    let offset: u64 = 0
+    loop {
+        let slice = bytes[offset..bytes.len()]
+        let (consumed, produced) = decoder.push_bounded(slice, STREAM_STEP_CAP_BYTES, mut chunk_buf) catch {
+            e => fail archive_err("invalid zstd stream: ${std.text.show(e)}"),
+        }
+        offset += consumed
+        if !chunk_buf.is_empty() {
+            reader.push(chunk_buf.view_of())
+            chunk_buf.clear()
+            drain_tar_extract<E>(mut reader, opts, mut budget, mut state, write_entry)?
+        }
+        if offset >= bytes.len() && produced == 0 {
+            break
+        }
+        if consumed == 0 && produced == 0 {
+            fail archive_err("zstd decoder made no progress")
+        }
+    }
+    let _ = decoder.finish(mut chunk_buf) catch {
+        e => fail archive_err("invalid zstd trailer: ${std.text.show(e)}"),
+    }
+    if !chunk_buf.is_empty() {
+        reader.push(chunk_buf.view_of())
+        chunk_buf.clear()
+        drain_tar_extract<E>(mut reader, opts, mut budget, mut state, write_entry)?
+    }
+    finish_tar_extract<E>(mut reader, mut state, write_symlink)?
+}
+
+priv fn extract_tar_xz<E>(
+    bytes: [u8],
+    compressed_len: u64,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    if bytes.is_empty() {
+        fail archive_err("empty xz archive")
+    }
+    let max_out = compute_decompress_cap(compressed_len, opts, budget)
+    let decoded = xz.decompress(bytes, max_out) catch {
+        e => fail archive_err("invalid xz stream: ${std.text.show(e)}"),
+    }
+    extract_tar_bytes<E>(decoded.view_of(), compressed_len, opts, mut budget, write_entry, write_symlink)?
+}
+
+priv fn extract_tar_bytes<E>(
+    bytes: [u8],
+    compressed_len: u64,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    let reader = tar.Reader.with_options(tar_reader_options(opts))
+    let state = tar_state_new(compressed_len)
+    reader.push(bytes)
+    drain_tar_extract<E>(mut reader, opts, mut budget, mut state, write_entry)?
+    finish_tar_extract<E>(mut reader, mut state, write_symlink)?
+}
+
+priv fn drain_tar_extract<E>(
+    mut reader: tar.Reader,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    mut state: TarExtractState,
+    write_entry: |str, [u8], bool| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    loop {
+        let step = reader.next() catch {
+            e => fail archive_err("invalid tar entry: ${std.text.show(e)}"),
+        }
+        match step {
+            .NeedMore => break,
+            .End => {
+                state.saw_end = true
+                break
+            },
+            .Entry { header } => {
+                if budget.remaining_entries == 0 {
+                    fail archive_err("archive exceeds entry limit")
+                }
+                budget.remaining_entries -= 1
+                state.in_entry = true
+                state.cur_bytes = 0
+                state.cur_buf.clear()
+                state.is_symlink = false
+
+                if header.kind is .Directory {
+                    state.skip_entry = true
+                    continue
+                }
+                let is_link = header.kind is .Symlink
+                if !(header.kind is .Regular) && !(opts.allow_relative_symlinks && is_link) {
+                    fail archive_err("refusing non-regular tar entry (symlink/hardlink): ${header.path}")
+                }
+                let sanitized = sanitize_and_strip(header.path, opts.strip_components)?
+                let .Some(rel_dest) = sanitized else {
+                    state.skip_entry = true
+                    continue
+                }
+                if !matches_members(rel_dest, opts.members.view_of()) {
+                    state.skip_entry = true
+                    continue
+                }
+                let lower = ascii_lower(rel_dest)
+                if state.seen_lower.contains(lower) {
+                    fail archive_err("case-insensitive path collision in archive: $rel_dest")
+                }
+                let _ = state.seen_lower.insert(lower)
+
+                if is_link {
+                    if header.link.len() > MAX_SYMLINK_TARGET_BYTES {
+                        fail archive_err("tar symlink target exceeds 512 bytes: $rel_dest")
+                    }
+                    let resolved = validate_and_resolve_symlink_target(rel_dest, header.link)?
+                    state.pending_symlinks.push((rel_dest, header.link.clone(), resolved))
+                    state.skip_entry = true
+                    continue
+                }
+
+                if header.size > opts.max_file_bytes {
+                    fail archive_err("tar entry exceeds file size cap: $rel_dest")
+                }
+                if header.size > budget.remaining_bytes {
+                    fail archive_err("archive exceeded cumulative extraction byte limit")
+                }
+                state.skip_entry = false
+                state.cur_rel = rel_dest
+                state.cur_declared = header.size
+                state.cur_exec = (header.mode & EXEC_MODE_MASK_U32) != 0u32
+            },
+            .Data { at, len } => {
+                if state.skip_entry {
+                    continue
+                }
+                state.cur_bytes = sat_add_u64(state.cur_bytes, len)
+                if state.cur_bytes > opts.max_file_bytes {
+                    fail archive_err("tar entry exceeded file size cap: ${state.cur_rel}")
+                }
+                if len > budget.remaining_bytes {
+                    fail archive_err("archive exceeded cumulative extraction byte limit")
+                }
+                budget.remaining_bytes -= len
+                state.total_this_archive = sat_add_u64(state.total_this_archive, len)
+                check_bomb_ratio(state.compressed_len, state.total_this_archive, opts)?
+                let slice = reader.buffer()[at..at + len]
+                state.cur_buf.push_bytes(slice)
+            },
+            .EntryEnd => {
+                if !state.in_entry {
+                    fail archive_err("unexpected end of tar entry")
+                }
+                if !state.skip_entry {
+                    if state.cur_bytes != state.cur_declared {
+                        fail archive_err("truncated or overrun tar entry: ${state.cur_rel}")
+                    }
+                    write_entry(state.cur_rel, state.cur_buf.view_of(), state.cur_exec)?
+                    let _ = state.extracted_files.insert(state.cur_rel.clone())
+                }
+                state.cur_buf.clear()
+                state.in_entry = false
+                state.skip_entry = false
+            },
+        }
+    }
+}
+
+priv fn finish_tar_extract<E>(
+    mut reader: tar.Reader,
+    mut state: TarExtractState,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    reader.expect_end() catch {
+        e => fail archive_err("corrupt or trailing data in tar archive: ${std.text.show(e)}"),
+    }
+    if state.in_entry {
+        fail archive_err("truncated entry in tar archive")
+    }
+    materialize_pending_symlinks<E>(state.pending_symlinks, state.extracted_files, write_symlink)?
+}
+
+priv fn extract_zip_bytes<E>(
+    bytes: [u8],
+    compressed_len: u64,
+    opts: ExtractOptions,
+    mut budget: ExtractionBudget,
+    write_entry: |str, [u8], bool| -> () fails E,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    let max_entry = min_u64(opts.max_file_bytes, budget.remaining_bytes)
+    let max_inflated = min_u64(
+        budget.remaining_bytes,
+        max_u64(opts.ratio_floor_bytes, sat_mul_u64(compressed_len, opts.max_expansion_ratio)),
+    )
+    let zopts = zip.Options {
+        max_entries: budget.remaining_entries,
+        max_archive_bytes: max_u64(compressed_len, zip.DEFAULT_MAX_ARCHIVE_BYTES),
+        max_entry_bytes: opts.max_file_bytes,
+        max_inflated_bytes: max_inflated,
+        max_inflate_bytes: max_entry,
+    }
+    let archive = zip.Archive.from_bytes_with(bytes, zopts) catch {
+        e => fail archive_err("invalid zip archive: ${std.text.show(e)}"),
+    }
+    let entries = archive.entries()
+    if entries.len() > budget.remaining_entries {
+        fail archive_err("zip exceeds entry limit")
+    }
+
+    let seen_lower: Set<str> = Set.new()
+    let extracted_files: Set<str> = Set.new()
+    let pending_symlinks: Vec<(str, str, str)> = []
+    let total_this_archive: u64 = 0
+    let scratch = zip.DecodeScratch.new()
+    let out_buf: Vec<u8> = []
+
+    for i in 0..entries.len() {
+        budget.remaining_entries -= 1
+        let entry = entries[i]
+        let name = entry.path
+        if name.ends_with("/") {
+            continue
+        }
+        let unix_mode = entry.external_attrs >> 16
+        let is_symlink = (unix_mode & POSIX_IFMT_MASK_U32) == POSIX_IFLNK_U32
+        if is_symlink && !opts.allow_relative_symlinks {
+            fail archive_err("refusing symlink entry in zip: $name")
+        }
+        let sanitized = sanitize_and_strip(name, opts.strip_components)?
+        let .Some(rel_dest) = sanitized else {
+            continue
+        }
+        if !matches_members(rel_dest, opts.members.view_of()) {
+            continue
+        }
+        let lower = ascii_lower(rel_dest)
+        if seen_lower.contains(lower) {
+            fail archive_err("case-insensitive path collision in zip: $rel_dest")
+        }
+        let _ = seen_lower.insert(lower)
+
+        out_buf.clear()
+        if is_symlink {
+            if entry.uncompressed_size > MAX_SYMLINK_TARGET_BYTES {
+                fail archive_err("zip symlink target exceeds 512 bytes: $name")
+            }
+            let sym_cap = min_u64(MAX_SYMLINK_TARGET_BYTES, budget.remaining_bytes)
+            let sym_opts = zip.Options {
+                max_entries: zopts.max_entries,
+                max_archive_bytes: zopts.max_archive_bytes,
+                max_entry_bytes: sym_cap,
+                max_inflated_bytes: max_inflated,
+                max_inflate_bytes: sym_cap,
+            }
+            let copied = archive.bytes_at_into(i, sym_opts, mut scratch, mut out_buf) catch {
+                e => fail archive_err("corrupt zip symlink entry $name: ${std.text.show(e)}"),
+            }
+            if copied > MAX_SYMLINK_TARGET_BYTES || copied > budget.remaining_bytes {
+                fail archive_err("zip symlink target exceeds limit")
+            }
+            budget.remaining_bytes -= copied
+            total_this_archive = sat_add_u64(total_this_archive, copied)
+            let link_target = std.text.from_utf8_slice(out_buf.view_of()) catch {
+                std.Malformed {} => fail archive_err("non-UTF8 symlink target in zip"),
+            }
+            let resolved = validate_and_resolve_symlink_target(rel_dest, link_target)?
+            pending_symlinks.push((rel_dest, link_target, resolved))
+            continue
+        }
+
+        if entry.uncompressed_size > opts.max_file_bytes {
+            fail archive_err("zip entry exceeds file size cap: $rel_dest")
+        }
+        let step_cap = min_u64(opts.max_file_bytes, budget.remaining_bytes)
+        let entry_opts = zip.Options {
+            max_entries: zopts.max_entries,
+            max_archive_bytes: zopts.max_archive_bytes,
+            max_entry_bytes: opts.max_file_bytes,
+            max_inflated_bytes: max_inflated,
+            max_inflate_bytes: step_cap,
+        }
+        let copied = archive.bytes_at_into(i, entry_opts, mut scratch, mut out_buf) catch {
+            e => fail archive_err("corrupt zip entry $name: ${std.text.show(e)}"),
+        }
+        if copied > opts.max_file_bytes || copied > budget.remaining_bytes {
+            fail archive_err("zip exceeded file or cumulative extraction byte limit")
+        }
+        budget.remaining_bytes -= copied
+        total_this_archive = sat_add_u64(total_this_archive, copied)
+        check_bomb_ratio(compressed_len, total_this_archive, opts)?
+        let executable = (unix_mode & EXEC_MODE_MASK_U32) != 0u32
+        write_entry(rel_dest, out_buf.view_of(), executable)?
+        let _ = extracted_files.insert(rel_dest.clone())
+    }
+
+    materialize_pending_symlinks<E>(pending_symlinks, extracted_files, write_symlink)?
+}
+
+priv fn materialize_pending_symlinks<E>(
+    pending_symlinks: Vec<(str, str, str)>,
+    extracted_files: Set<str>,
+    write_symlink: |str, str| -> () fails E,
+) fails { vaelget.core.CoreError, E } {
+    for (rel_dest, link_target, resolved) in pending_symlinks {
+        if !extracted_files.contains(resolved) {
+            fail archive_err("symlink $rel_dest -> $link_target target \"$resolved\" is missing, a directory, or another symlink")
+        }
+        write_symlink(rel_dest, link_target)?
+    }
+}
+
+priv fn sanitize_and_strip(raw: str, strip_components: u32) -> Option<str> fails { vaelget.core.CoreError } {
+    if raw.is_empty() || str_has_control(raw) {
+        fail archive_err("unsafe archive path: \"$raw\"")
+    }
+    if raw.starts_with("/") || raw.starts_with("\\") || raw.contains("\\") || raw.contains(":") {
+        fail archive_err("unsafe archive path: \"$raw\"")
+    }
+    let segs: Vec<str> = []
+    for seg in raw.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail archive_err("unsafe archive path (traversal): \"$raw\"")
+        }
+        segs.push(seg.clone())
+    }
+    let strip = strip_components.to_u64()
+    if segs.len() <= strip {
+        return .None
+    }
+    let kept = segs.slice(strip, segs.len())
+    let joined = std.text.join(kept, "/")
+    .Some(vaelget.core.validate_relative_path(joined)?)
+}
+
+priv fn matches_members(rel: str, members: [str]) -> bool {
+    if members.is_empty() {
+        return true
+    }
+    let norm = rel.replace("\\", "/")
+    for m in members {
+        if m == norm {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slice_to_vec_str(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items {
+        out.push(s.clone())
+    }
+    out
+}

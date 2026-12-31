@@ -1,0 +1,1293 @@
+namespace vaelget.ospm;
+
+/// High-level package manager operations supported by the universal dispatch layer.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ProviderOp {
+    Install,
+    Remove,
+    Update,
+    List,
+    Search,
+    Refresh,
+    Info,
+}
+
+/// Execution context propagated from CLI (`scope`, `exact_version`, `source`, `delegation_hop`).
+@derive(Eq, Show)
+pub struct ProviderContext {
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub exact_version: Option<str> = .None,
+    pub source: Option<str> = .None,
+    pub delegation_hop: Option<str> = .None,
+}
+
+/// Returns an empty default `ProviderContext`.
+pub fn ProviderContext.default() -> ProviderContext {
+    ProviderContext {
+        scope: .None,
+        exact_version: .None,
+        source: .None,
+        delegation_hop: .None,
+    }
+}
+
+/// Metadata describing one registered OS, language-tool, or remote provider.
+@derive(Eq, Show)
+pub struct ProviderDescriptor {
+    pub id: str,
+    pub executable: str,
+    pub applies_to_host: bool,
+    pub available: bool,
+    pub origin: str,
+    pub supported_scopes: Vec<vaelget.core.InstallScope>,
+    pub supports_search: bool,
+    pub supports_list: bool,
+    pub supports_remove: bool,
+    pub supports_refresh: bool,
+    pub supports_info: bool,
+    pub is_system: bool,
+}
+
+/// Query request for `execute_search`, `execute_list`, and `execute_info`.
+@derive(Eq, Show)
+pub struct ProviderQuery {
+    pub provider: str,
+    pub target: Option<str> = .None,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub source: Option<str> = .None,
+    pub delegation_hop: Option<str> = .None,
+}
+
+/// Request to install a package through a resolved provider.
+@derive(Eq, Show)
+pub struct InstallRequest {
+    pub provider: str,
+    pub package: str,
+    pub exact_version: Option<str> = .None,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub source: Option<str> = .None,
+    pub delegation_hop: Option<str> = .None,
+    pub flags: Vec<str> = [],
+}
+
+/// Request to uninstall a package through a resolved provider.
+@derive(Eq, Show)
+pub struct UninstallRequest {
+    pub provider: str,
+    pub package: str,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub delegation_hop: Option<str> = .None,
+    pub flags: Vec<str> = [],
+}
+
+/// Request to upgrade one package (or all packages when `package` is `.None`).
+@derive(Eq, Show)
+pub struct UpgradeRequest {
+    pub provider: str,
+    pub package: Option<str> = .None,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub source: Option<str> = .None,
+    pub delegation_hop: Option<str> = .None,
+    pub flags: Vec<str> = [],
+}
+
+/// Normalized search result row returned by `execute_search`.
+@derive(Eq, Show)
+pub struct SearchResult {
+    pub provider: str,
+    pub name: str,
+    pub version: str,
+    pub description: str,
+}
+
+/// Normalized package metadata record returned by `execute_list` and `execute_info`.
+@derive(Eq, Show)
+pub struct PackageInfo {
+    pub provider: str,
+    pub name: str,
+    pub version: str,
+    pub description: str,
+    pub source: str,
+    pub installed: bool,
+}
+
+/// Unified façade for discovering, resolving, planning, and executing package managers.
+@derive(Eq, Show)
+pub struct OspmFacade {
+    pub host_os: vaelget.core.TargetOs,
+    pub default_winget_source: Option<str> = .None,
+    pub runner_config: RunnerConfig = RunnerConfig {},
+}
+
+/// Constructs an `OspmFacade` for `host_os` (defaults to the current compile-time host).
+pub fn OspmFacade.new(host_os: vaelget.core.TargetOs = vaelget.core.TargetOs.current()) -> OspmFacade {
+    OspmFacade {
+        host_os: host_os,
+        default_winget_source: .None,
+        runner_config: RunnerConfig.default(),
+    }
+}
+
+/// Configures a default `winget` `--source` filter on this façade.
+pub fn OspmFacade.with_winget_source(move facade: OspmFacade, source: Option<str>) -> OspmFacade {
+    OspmFacade {
+        host_os: facade.host_os,
+        default_winget_source: source.clone(),
+        runner_config: facade.runner_config,
+    }
+}
+
+/// Configures process timeout/capture limits stored on this façade.
+pub fn OspmFacade.with_runner_config(move facade: OspmFacade, config: RunnerConfig) -> OspmFacade {
+    OspmFacade {
+        host_os: facade.host_os,
+        default_winget_source: facade.default_winget_source,
+        runner_config: config,
+    }
+}
+
+priv fn effective_source(facade: OspmFacade, provider: str, req_source: Option<str>) -> Option<str> {
+    match req_source {
+        .Some(s) => .Some(s.clone()),
+        .None => if normalize_provider_name(provider) == "winget" {
+            facade.default_winget_source.clone()
+        } else {
+            .None
+        },
+    }
+}
+
+/// Lists all known providers evaluated against `facade.host_os`.
+pub fn OspmFacade.providers(facade: OspmFacade) -> Vec<ProviderDescriptor> needs { ExecutableProbe } {
+    list_providers(facade.host_os)
+}
+
+/// Returns only providers applicable to `facade.host_os` whose executable is available.
+pub fn OspmFacade.available_providers(facade: OspmFacade) -> Vec<ProviderDescriptor> needs { ExecutableProbe } {
+    detect_available_providers(facade.host_os)
+}
+
+/// Resolves an explicit provider alias or selects the platform default.
+pub fn OspmFacade.resolve(facade: OspmFacade, requested: Option<str>) -> ProviderDescriptor needs { ExecutableProbe } fails { vaelget.core.CoreError } {
+    resolve_provider(requested, facade.host_os)?
+}
+
+/// Installs a package via this façade.
+pub fn OspmFacade.install(facade: OspmFacade, req: InstallRequest) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let eff = InstallRequest {
+        provider: req.provider.clone(),
+        package: req.package.clone(),
+        exact_version: req.exact_version.clone(),
+        scope: req.scope,
+        source: effective_source(facade, req.provider, req.source),
+        delegation_hop: req.delegation_hop.clone(),
+        flags: req.flags.clone(),
+    }
+    execute_install(eff)?
+}
+
+/// Uninstalls a package via this façade.
+pub fn OspmFacade.uninstall(facade: OspmFacade, req: UninstallRequest) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let _ = facade
+    execute_uninstall(req)?
+}
+
+/// Upgrades a package (or all packages) via this façade.
+pub fn OspmFacade.upgrade(facade: OspmFacade, req: UpgradeRequest) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let eff = UpgradeRequest {
+        provider: req.provider.clone(),
+        package: req.package.clone(),
+        scope: req.scope,
+        source: effective_source(facade, req.provider, req.source),
+        delegation_hop: req.delegation_hop.clone(),
+        flags: req.flags.clone(),
+    }
+    execute_upgrade(eff)?
+}
+
+/// Searches packages via this façade.
+pub fn OspmFacade.search(facade: OspmFacade, query: ProviderQuery) -> Vec<SearchResult> needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let eff = ProviderQuery {
+        provider: query.provider.clone(),
+        target: query.target.clone(),
+        scope: query.scope,
+        source: effective_source(facade, query.provider, query.source),
+        delegation_hop: query.delegation_hop.clone(),
+    }
+    execute_search(eff)?
+}
+
+/// Lists installed packages via this façade.
+pub fn OspmFacade.list(facade: OspmFacade, query: ProviderQuery) -> Vec<PackageInfo> needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let _ = facade
+    execute_list(query)?
+}
+
+/// Queries metadata for a single package via this façade.
+pub fn OspmFacade.info(facade: OspmFacade, query: ProviderQuery) -> PackageInfo needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let eff = ProviderQuery {
+        provider: query.provider.clone(),
+        target: query.target.clone(),
+        scope: query.scope,
+        source: effective_source(facade, query.provider, query.source),
+        delegation_hop: query.delegation_hop.clone(),
+    }
+    execute_info(eff)?
+}
+
+/// Refreshes package index metadata for `provider`.
+pub fn OspmFacade.refresh(
+    facade: OspmFacade,
+    provider: str,
+    scope: Option<vaelget.core.InstallScope> = .None,
+    delegation_hop: Option<str> = .None,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let ctx = ProviderContext {
+        scope: scope,
+        exact_version: .None,
+        source: effective_source(facade, provider, .None),
+        delegation_hop: delegation_hop.clone(),
+    }
+    execute_operation_with_ctx(provider, .Refresh, .None, ctx)?
+}
+
+// --- Provider registry & metadata ---
+
+/// All canonical provider IDs known to `vaelget.ospm`.
+pub fn all_providers() -> Vec<str> {
+    [
+        "apt",
+        "pacman",
+        "dnf",
+        "yum",
+        "apk",
+        "zypper",
+        "aur",
+        "flatpak",
+        "snap",
+        "winget",
+        "chocolatey",
+        "scoop",
+        "brew",
+        "macports",
+        "freebsd-pkg",
+        "ports",
+        "pkgin",
+        "cargo",
+        "go",
+        "dotnet",
+        "npm",
+        "pnpm",
+        "bun",
+        "deno",
+        "uv",
+        "pipx",
+        "pip",
+        "gem",
+        "rv",
+        "mint",
+        "composer",
+        "jbang",
+        "mix",
+        "cabal",
+        "luarocks",
+        "github",
+        "vget",
+    ]
+}
+
+/// Normalizes provider aliases to canonical IDs.
+pub fn normalize_provider_name(provider: str) -> str {
+    let lower = std.text.ascii_lower_str(provider.trim())
+    match lower {
+        "choco" => "chocolatey",
+        "freebsd-ports" => "ports",
+        "pkg" => "freebsd-pkg",
+        "dotnet-tool" => "dotnet",
+        "uv-tool" => "uv",
+        "ruby" => "gem",
+        "spinel" => "rv",
+        "swift" => "mint",
+        "php" => "composer",
+        "elixir" | "mix-escript" => "mix",
+        "haskell" => "cabal",
+        "lua" => "luarocks",
+        "gh" | "github-release" => "github",
+        "vpkg" => "vget",
+        _ => lower,
+    }
+}
+
+/// Returns the install scopes supported by `provider`, in preference order.
+pub fn provider_supported_scopes(provider: str) -> Vec<vaelget.core.InstallScope> {
+    match normalize_provider_name(provider) {
+        "apt" | "pacman" | "dnf" | "yum" | "apk" | "zypper" | "aur" | "snap"
+        | "chocolatey" | "macports" | "freebsd-pkg" | "ports" | "pkgin" => [.Global],
+        "scoop" => [.User],
+        "winget" | "flatpak" | "brew" => [.User, .Global],
+        "cargo" | "go" | "dotnet" | "npm" | "pnpm" | "bun" | "deno" | "uv" | "pipx" | "pip"
+        | "gem" | "rv" | "mint" | "composer" | "jbang" | "mix" | "cabal" | "luarocks" | "vget" => [
+            .Project,
+            .User,
+            .Global,
+        ],
+        "github" => [.User],
+        _ => [],
+    }
+}
+
+/// Fails with `CoreError.Unsupported` if `provider` does not support `scope`.
+pub fn validate_provider_scope(
+    provider: str,
+    scope: vaelget.core.InstallScope,
+) fails { vaelget.core.CoreError } {
+    if !provider_supported_scopes(provider).contains(scope) {
+        fail vaelget.core.CoreError.Unsupported {
+            op: "provider does not support the requested install scope",
+        }
+    }
+}
+
+/// Returns true if `provider` is native/applicable on `host`.
+pub fn provider_applies(provider: str, host: vaelget.core.TargetOs) -> bool {
+    let norm = normalize_provider_name(provider)
+    if host == .Any {
+        return all_providers().contains(norm)
+    }
+    match norm {
+        "apt" | "pacman" | "dnf" | "yum" | "apk" | "zypper" | "aur" | "flatpak" | "snap" => {
+            host == .Linux
+        },
+        "winget" | "chocolatey" | "scoop" => host == .Windows,
+        "brew" => host == .Linux || host == .Macos,
+        "macports" => host == .Macos,
+        "freebsd-pkg" | "ports" | "pkgin" => false,
+        "mint" => host == .Macos || host == .Linux,
+        "cargo" | "go" | "dotnet" | "npm" | "pnpm" | "bun" | "deno" | "uv" | "pipx" | "pip"
+        | "gem" | "rv" | "composer" | "jbang" | "mix" | "cabal" | "luarocks" | "github" | "vget" => true,
+        _ => false,
+    }
+}
+
+priv fn provider_executable(id: str) -> str {
+    if manager_for_provider(id) is .Some(mgr) {
+        return mgr.program()
+    }
+    match id {
+        "aur" => "pacman",
+        "snap" => "snap",
+        "pip" => "pip",
+        "github" => "curl",
+        "vget" => "vget",
+        _ => id.clone(),
+    }
+}
+
+priv fn provider_origin(id: str) -> str {
+    if manager_for_provider(id).is_some() {
+        "neotales.ospm"
+    } else if id == "vget" {
+        "vaelget"
+    } else {
+        "vaelget.ospm"
+    }
+}
+
+priv fn describe_provider(
+    id: str,
+    host: vaelget.core.TargetOs,
+) -> ProviderDescriptor needs { ExecutableProbe } {
+    let exe = provider_executable(id)
+    let mgr_opt = manager_for_provider(id)
+    let is_sys = match mgr_opt {
+        .Some(m) => m.is_system(),
+        .None => id == "aur" || id == "snap",
+    }
+    let supports_search = match id {
+        "aur" | "snap" | "github" | "vget" | "pip" => true,
+        _ => match mgr_opt {
+            .Some(m) => m.supports_search(),
+            .None => false,
+        },
+    }
+    let supports_list = match id {
+        "aur" | "snap" | "vget" | "pip" => true,
+        "github" => false,
+        _ => match mgr_opt {
+            .Some(m) => m.supports_list(),
+            .None => false,
+        },
+    }
+    let supports_remove = match id {
+        "aur" | "snap" | "vget" | "pip" => true,
+        "github" => false,
+        _ => match mgr_opt {
+            .Some(m) => m.supports_remove(),
+            .None => false,
+        },
+    }
+    let supports_refresh = match id {
+        "aur" | "github" | "vget" | "pip" | "snap" => false,
+        _ => match mgr_opt {
+            .Some(m) => m.supports_update(),
+            .None => false,
+        },
+    }
+    let supports_info = id == "winget" || id == "github" || supports_list
+    let available = if id == "github" {
+        true
+    } else {
+        ExecutableProbe.available(exe)
+    }
+    ProviderDescriptor {
+        id: id.clone(),
+        executable: exe,
+        applies_to_host: provider_applies(id, host),
+        available: available,
+        origin: provider_origin(id),
+        supported_scopes: provider_supported_scopes(id),
+        supports_search: supports_search,
+        supports_list: supports_list,
+        supports_remove: supports_remove,
+        supports_refresh: supports_refresh,
+        supports_info: supports_info,
+        is_system: is_sys,
+    }
+}
+
+/// Returns descriptors for all known providers evaluated against `host`.
+pub fn list_providers(host: vaelget.core.TargetOs) -> Vec<ProviderDescriptor> needs { ExecutableProbe } {
+    let out: Vec<ProviderDescriptor> = []
+    for id in all_providers() {
+        out.push(describe_provider(id, host))
+    }
+    out
+}
+
+/// Returns descriptors for providers that both apply to `host` and are available.
+pub fn detect_available_providers(host: vaelget.core.TargetOs) -> Vec<ProviderDescriptor> needs { ExecutableProbe } {
+    let out: Vec<ProviderDescriptor> = []
+    for desc in list_providers(host) {
+        if desc.applies_to_host && desc.available {
+            out.push(desc.clone())
+        }
+    }
+    out
+}
+
+/// Selects the default OS package manager ID for `host` using `ExecutableProbe`.
+pub fn default_provider_for_os(host: vaelget.core.TargetOs) -> Option<str> needs { ExecutableProbe } {
+    match host {
+        .Windows => .Some("winget"),
+        .Macos => .Some("brew"),
+        .Linux => {
+            let candidates: Vec<(str, str)> = [
+                ("apt", "apt-get"),
+                ("dnf", "dnf"),
+                ("pacman", "pacman"),
+                ("yum", "yum"),
+                ("apk", "apk"),
+                ("zypper", "zypper"),
+                ("brew", "brew"),
+                ("flatpak", "flatpak"),
+                ("snap", "snap"),
+            ]
+            for pair in candidates {
+                if ExecutableProbe.available(pair.1) {
+                    return .Some(pair.0.clone())
+                }
+            }
+            .None
+        },
+        .Any => .None,
+    }
+}
+
+/// Resolves an explicit provider name/alias, or selects the platform default when `.None`.
+pub fn resolve_provider(
+    requested: Option<str>,
+    host: vaelget.core.TargetOs,
+) -> ProviderDescriptor needs { ExecutableProbe } fails { vaelget.core.CoreError } {
+    let chosen = match requested {
+        .Some(raw) => {
+            let norm = normalize_provider_name(raw)
+            if !all_providers().contains(norm) {
+                fail vaelget.core.CoreError.provider_failure("UNKNOWN_PROVIDER", "unknown provider: $raw")
+            }
+            norm
+        },
+        .None => match default_provider_for_os(host) {
+            .Some(id) => id,
+            .None => fail vaelget.core.CoreError.provider_failure("NO_PROVIDER", "no available default package manager for target OS"),
+        },
+    }
+    describe_provider(chosen, host)
+}
+
+// --- Command planning ---
+
+priv fn effective_winget_store(ctx: ProviderContext) -> Option<str> fails { vaelget.core.CoreError } {
+    match ctx.source {
+        .Some(raw) => validate_winget_store(raw)?,
+        .None => .Some(DEFAULT_WINGET_STORE),
+    }
+}
+
+priv fn require_pkg_target(target: Option<str>) -> str fails { vaelget.core.CoreError } {
+    let raw = match target {
+        .Some(v) => v.clone(),
+        .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "operation requires a package target"),
+    }
+    if !neotales.ospm.core.PackageName.is_valid(raw) {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid ospm package name" }
+    }
+    raw
+}
+
+priv fn require_query_target(target: Option<str>) -> str fails { vaelget.core.CoreError } {
+    let q = match target { .Some(v) => v.clone(), .None => "" }
+    try {
+        validate_safe_query(q, false)?
+    } catch {
+        err => fail err.to_core_error(),
+    }
+    q
+}
+
+priv fn plan_via_neotales_ospm(
+    mgr: neotales.ospm.Manager,
+    op: ProviderOp,
+    target: Option<str>,
+    ctx: ProviderContext,
+) -> Invocation fails { vaelget.core.CoreError } {
+    let install_opts = neotales.ospm.core.InstallOptions {
+        allow_elevated: false,
+        non_interactive: true,
+        force: false,
+        global: ctx.scope == .Some(.Global),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+    let remove_opts = neotales.ospm.core.RemoveOptions {
+        allow_elevated: false,
+        non_interactive: true,
+        purge: false,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+    match op {
+        .Install => {
+            let raw = require_pkg_target(target)?
+            let cmd = try {
+                let pkg_ref = neotales.ospm.core.PackageRef.from_strs(raw, ctx.exact_version)?
+                mgr.install_command(pkg_ref, install_opts)?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .Remove => {
+            let raw = require_pkg_target(target)?
+            let cmd = try {
+                let name = neotales.ospm.core.PackageName.new(raw)?
+                mgr.remove_command(name, remove_opts)?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .Update => {
+            let cmd = try {
+                mgr.update_command(install_opts)?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .List => {
+            let cmd = try {
+                mgr.list_command()?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .Search => {
+            let q = require_query_target(target)?
+            let cmd = try {
+                mgr.search_command(q)?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .Refresh => {
+            let cmd = try {
+                mgr.update_command(install_opts)?
+            } catch {
+                err => fail AdapterError.from_ospm_error(err).to_core_error(),
+            }
+            command_to_invocation(cmd)
+        },
+        .Info => fail vaelget.core.CoreError.Unsupported { op: "info" },
+    }
+}
+
+/// Constructs an explicit, shell-free argv `Invocation` plan using default context.
+pub fn plan_invocation(
+    provider: str,
+    op: ProviderOp,
+    target: Option<str>,
+) -> Invocation fails { vaelget.core.CoreError } {
+    plan_invocation_with_ctx(provider, op, target, ProviderContext.default())?
+}
+
+/// Constructs an explicit, shell-free argv `Invocation` plan for `provider`, `op`, and `ctx`.
+///
+/// Wraps `neotales.ospm.Manager.*_command` for upstream managers where semantics match,
+/// and applies Vaelget-specific extensions (`winget` `--source`, `vget`, `aur` safety refusal,
+/// `snap`, `pip`, `chocolatey` v2+ `-r`, scoped `flatpak`/`scoop`/`gem`/`luarocks`, etc.).
+pub fn plan_invocation_with_ctx(
+    provider: str,
+    op: ProviderOp,
+    target: Option<str>,
+    ctx: ProviderContext,
+) -> Invocation fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(provider)
+    if (op == .Install || op == .Remove || op == .Update) && ctx.scope is .Some(sc) {
+        validate_provider_scope(norm, sc)?
+    }
+    match (norm, op) {
+        ("apt", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let spec = match ctx.exact_version { .Some(v) => "$pkg=$v", .None => pkg }
+            Invocation.new("apt-get", ["install", "-y", "--", spec])
+        },
+        ("apt", .Remove) => Invocation.new("apt-get", ["remove", "-y", "--", require_pkg_target(target)?]),
+        ("apt", .Update) => Invocation.new("apt-get", ["install", "--only-upgrade", "-y", "--", require_pkg_target(target)?]),
+        ("apt", .List) => Invocation.new("dpkg-query", ["-W", "-f=$${Package}\t$${Version}\n"]),
+        ("apt", .Search) => Invocation.new("apt-cache", ["search", "--", require_query_target(target)?]),
+        ("apt", .Refresh) => Invocation.new("apt-get", ["update"]),
+
+        ("pacman", .Update) => Invocation.new("pacman", ["-S", "--noconfirm", "--", require_pkg_target(target)?]),
+        ("dnf", .Update) => Invocation.new("dnf", ["upgrade", "-y", require_pkg_target(target)?]),
+        ("yum", .Update) => Invocation.new("yum", ["update", "-y", require_pkg_target(target)?]),
+        ("apk", .Update) => Invocation.new("apk", ["upgrade", "--", require_pkg_target(target)?]),
+        ("zypper", .Update) => Invocation.new("zypper", ["update", "-y", "--", require_pkg_target(target)?]),
+
+        ("aur", .Install) | ("aur", .Update) => fail vaelget.core.CoreError.Unsupported {
+            op: "AUR automated install/update disabled: PKGBUILDs are unreviewed scripts",
+        },
+        ("aur", .Remove) => Invocation.new("pacman", ["-R", "--noconfirm", "--", require_pkg_target(target)?]),
+        ("aur", .List) => Invocation.new("pacman", ["-Qm"]),
+        ("aur", .Search) => {
+            let _ = require_query_target(target)?
+            fail vaelget.core.CoreError.Unsupported {
+                op: "aur search uses HTTPS RPC v5 directly (not an argv command)",
+            }
+        },
+        ("aur", .Refresh) => fail vaelget.core.CoreError.Unsupported { op: "aur has no local refresh" },
+
+        ("snap", .Install) => {
+            let pkg = require_pkg_target(target)?
+            Invocation.new("snap", ["install", pkg])
+        },
+        ("snap", .Remove) => Invocation.new("snap", ["remove", require_pkg_target(target)?]),
+        ("snap", .Update) => Invocation.new("snap", ["refresh", require_pkg_target(target)?]),
+        ("snap", .List) => Invocation.new("snap", ["list"]),
+        ("snap", .Search) => Invocation.new("snap", ["find", require_query_target(target)?]),
+        ("snap", .Refresh) => fail vaelget.core.CoreError.Unsupported { op: "snap refreshes automatically" },
+
+        ("flatpak", .Install) => {
+            let app = require_pkg_target(target)?
+            try { validate_flatpak_app_id(app)? } catch { err => fail err.to_core_error() }
+            let sc = if ctx.scope == .Some(.Global) { "--system" } else { "--user" }
+            Invocation.new("flatpak", ["install", sc, "--noninteractive", "--", app])
+        },
+        ("flatpak", .Remove) => {
+            let app = require_pkg_target(target)?
+            try { validate_flatpak_app_id(app)? } catch { err => fail err.to_core_error() }
+            let sc = if ctx.scope == .Some(.Global) { "--system" } else { "--user" }
+            Invocation.new("flatpak", ["uninstall", sc, "--noninteractive", "--", app])
+        },
+        ("flatpak", .Update) => {
+            let app = require_pkg_target(target)?
+            try { validate_flatpak_app_id(app)? } catch { err => fail err.to_core_error() }
+            let sc = if ctx.scope == .Some(.Global) { "--system" } else { "--user" }
+            Invocation.new("flatpak", ["update", sc, "--noninteractive", "--", app])
+        },
+        ("flatpak", .List) => {
+            let sc = if ctx.scope == .Some(.Global) { "--system" } else { "--user" }
+            Invocation.new("flatpak", ["list", sc, "--app", "--columns=application,version"])
+        },
+        ("flatpak", .Search) => Invocation.new("flatpak", ["search", "--columns=application,version", "--", require_query_target(target)?]),
+        ("flatpak", .Refresh) => {
+            let sc = if ctx.scope == .Some(.Global) { "--system" } else { "--user" }
+            Invocation.new("flatpak", ["update", sc, "--appstream", "--noninteractive"])
+        },
+
+        ("winget", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = [
+                "install",
+                "--exact",
+                "--id",
+                pkg,
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                match sc {
+                    .User => args.push("user"),
+                    .Global => args.push("machine"),
+                    .Project => fail vaelget.core.CoreError.Unsupported { op: "winget does not support project scope" },
+                }
+            }
+            if ctx.exact_version is .Some(v) {
+                args.push("--version")
+                args.push(sanitize_argument(v)?)
+            }
+            if effective_winget_store(ctx)? is .Some(store) {
+                args.push("--source")
+                args.push(store)
+            }
+            Invocation.new("winget", args)
+        },
+        ("winget", .Remove) => Invocation.new("winget", ["uninstall", "--exact", "--id", require_pkg_target(target)?, "--disable-interactivity"]),
+        ("winget", .Update) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = [
+                "upgrade",
+                "--exact",
+                "--id",
+                pkg,
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]
+            if effective_winget_store(ctx)? is .Some(store) {
+                args.push("--source")
+                args.push(store)
+            }
+            Invocation.new("winget", args)
+        },
+        ("winget", .List) => Invocation.new("winget", ["list", "--accept-source-agreements"]),
+        ("winget", .Search) => {
+            let query = require_query_target(target)?
+            let args: Vec<str> = ["search", query, "--accept-source-agreements"]
+            if effective_winget_store(ctx)? is .Some(store) {
+                args.push("--source")
+                args.push(store)
+            }
+            Invocation.new("winget", args)
+        },
+        ("winget", .Refresh) => Invocation.new("winget", ["source", "update"]),
+        ("winget", .Info) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = ["show", "--exact", "--id", pkg, "--accept-source-agreements"]
+            if effective_winget_store(ctx)? is .Some(store) {
+                args.push("--source")
+                args.push(store)
+            }
+            Invocation.new("winget", args)
+        },
+
+        ("chocolatey", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = ["install", pkg, "-y"]
+            if ctx.exact_version is .Some(v) {
+                args.push("--version")
+                args.push(sanitize_argument(v)?)
+            }
+            Invocation.new("choco", args)
+        },
+        ("chocolatey", .Remove) => Invocation.new("choco", ["uninstall", require_pkg_target(target)?, "-y"]),
+        ("chocolatey", .Update) => Invocation.new("choco", ["upgrade", require_pkg_target(target)?, "-y"]),
+        ("chocolatey", .List) => Invocation.new("choco", ["list", "-r"]),
+        ("chocolatey", .Search) => Invocation.new("choco", ["search", "-r", require_query_target(target)?]),
+        ("chocolatey", .Refresh) => fail vaelget.core.CoreError.Unsupported { op: "chocolatey source refresh" },
+
+        ("scoop", .Install) => {
+            let args: Vec<str> = ["install"]
+            if ctx.scope == .Some(.Global) { args.push("--global") }
+            args.push(require_pkg_target(target)?)
+            Invocation.new("scoop", args)
+        },
+        ("scoop", .Remove) => {
+            let args: Vec<str> = ["uninstall"]
+            if ctx.scope == .Some(.Global) { args.push("--global") }
+            args.push(require_pkg_target(target)?)
+            Invocation.new("scoop", args)
+        },
+        ("scoop", .Update) => {
+            let args: Vec<str> = ["update"]
+            if ctx.scope == .Some(.Global) { args.push("--global") }
+            args.push(require_pkg_target(target)?)
+            Invocation.new("scoop", args)
+        },
+
+        ("ports", .Install) => {
+            let raw = require_pkg_target(target)?
+            try { validate_port_origin(raw)? } catch { err => fail err.to_core_error() }
+            Invocation.new("make", ["-C", "/usr/ports/$raw", "BATCH=yes", "install", "clean"])
+        },
+        ("ports", .Remove) => {
+            let raw = require_pkg_target(target)?
+            try { validate_port_origin(raw)? } catch { err => fail err.to_core_error() }
+            Invocation.new("make", ["-C", "/usr/ports/$raw", "deinstall"])
+        },
+        ("ports", .Update) => fail vaelget.core.CoreError.Unsupported { op: "freebsd ports upgrades require explicit port rebuild" },
+        ("ports", .Refresh) => fail vaelget.core.CoreError.Unsupported { op: "freebsd ports tree sync is managed explicitly" },
+
+        ("go", .Install) => {
+            let raw = match target {
+                .Some(v) => v.clone(),
+                .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "go install requires module@version"),
+            }
+            validate_go_module_target(raw)?
+            let spec = match ctx.exact_version {
+                .Some(v) if !raw.contains("@") => "$raw@$v",
+                _ => raw,
+            }
+            Invocation.new("go", ["install", spec])
+        },
+
+        ("npm", .Install) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "npm requires package") }
+            validate_js_pkg(pkg)?
+            let spec = match ctx.exact_version { .Some(v) => "$pkg@$v", .None => pkg }
+            Invocation.new("npm", ["install", "-g", spec])
+        },
+        ("npm", .Remove) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "npm requires package") }
+            validate_js_pkg(pkg)?
+            Invocation.new("npm", ["uninstall", "-g", pkg])
+        },
+        ("npm", .Update) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "npm requires package") }
+            validate_js_pkg(pkg)?
+            Invocation.new("npm", ["update", "-g", pkg])
+        },
+
+        ("pnpm", .Install) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "pnpm requires package") }
+            validate_js_pkg(pkg)?
+            let spec = match ctx.exact_version { .Some(v) => "$pkg@$v", .None => pkg }
+            Invocation.new("pnpm", ["add", "-g", spec])
+        },
+        ("pnpm", .Remove) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "pnpm requires package") }
+            validate_js_pkg(pkg)?
+            Invocation.new("pnpm", ["remove", "-g", pkg])
+        },
+        ("pnpm", .Update) => {
+            let pkg = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "pnpm requires package") }
+            validate_js_pkg(pkg)?
+            Invocation.new("pnpm", ["update", "-g", pkg])
+        },
+
+        ("pip", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = ["install"]
+            if ctx.scope == .Some(.User) { args.push("--user") }
+            let spec = match ctx.exact_version { .Some(v) => "$pkg==$v", .None => pkg }
+            args.push(spec)
+            Invocation.new("pip", args)
+        },
+        ("pip", .Remove) => Invocation.new("pip", ["uninstall", "-y", require_pkg_target(target)?]),
+        ("pip", .Update) => Invocation.new("pip", ["install", "--upgrade", require_pkg_target(target)?]),
+        ("pip", .List) => Invocation.new("pip", ["list", "--format=columns"]),
+        ("pip", .Search) => fail vaelget.core.CoreError.Unsupported { op: "PyPI XML-RPC search is deprecated; use index API or uv" },
+        ("pip", .Refresh) => fail vaelget.core.CoreError.Unsupported { op: "pip has no local index refresh" },
+
+        ("composer", .Install) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "composer requires vendor/package") }
+            validate_composer_pkg(raw)?
+            let base = match try raw.find(":") { .Ok(i) => raw[0..i].clone(), .Err(_) => raw.clone() }
+            let spec = match ctx.exact_version { .Some(v) => "$base:$v", .None => raw }
+            Invocation.new("composer", ["global", "require", "--no-interaction", spec])
+        },
+        ("composer", .Remove) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "composer requires vendor/package") }
+            validate_composer_pkg(raw)?
+            let base = match try raw.find(":") { .Ok(i) => raw[0..i].clone(), .Err(_) => raw.clone() }
+            Invocation.new("composer", ["global", "remove", "--no-interaction", base])
+        },
+        ("composer", .Update) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "composer requires vendor/package") }
+            validate_composer_pkg(raw)?
+            let base = match try raw.find(":") { .Ok(i) => raw[0..i].clone(), .Err(_) => raw.clone() }
+            Invocation.new("composer", ["global", "update", "--no-interaction", base])
+        },
+
+        ("mint", .Install) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "mint requires owner/repo[@ver]") }
+            let spec = match ctx.exact_version {
+                .Some(v) if !raw.contains("@") => "$raw@$v",
+                _ => raw,
+            }
+            validate_mint_pkg(spec)?
+            Invocation.new("mint", ["install", spec])
+        },
+
+        ("jbang", .Install) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "jbang requires an app ref") }
+            validate_jbang_ref(raw)?
+            Invocation.new("jbang", ["app", "install", raw])
+        },
+
+        ("gem", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = ["install"]
+            if ctx.scope == .Some(.User) { args.push("--user-install") }
+            args.push("--no-document")
+            if ctx.exact_version is .Some(v) {
+                args.push("-v")
+                args.push(sanitize_argument(v)?)
+            }
+            args.push(pkg)
+            Invocation.new("gem", args)
+        },
+
+        ("luarocks", .Install) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = []
+            if ctx.scope == .Some(.User) { args.push("--local") }
+            args.push("install")
+            args.push(pkg)
+            if ctx.exact_version is .Some(v) {
+                args.push(sanitize_argument(v)?)
+            }
+            Invocation.new("luarocks", args)
+        },
+        ("luarocks", .Remove) => {
+            let pkg = require_pkg_target(target)?
+            let args: Vec<str> = if ctx.scope == .Some(.User) { ["--local", "remove", pkg] } else { ["remove", pkg] }
+            Invocation.new("luarocks", args)
+        },
+        ("luarocks", .List) => {
+            let args: Vec<str> = if ctx.scope == .Some(.User) { ["--local", "list", "--porcelain"] } else { ["list", "--porcelain"] }
+            Invocation.new("luarocks", args)
+        },
+
+        ("uv", .Update) => Invocation.new("uv", ["tool", "upgrade", require_pkg_target(target)?]),
+        ("cargo", .Update) => Invocation.new("cargo", ["install", "--", require_pkg_target(target)?]),
+        ("dotnet", .Update) => Invocation.new("dotnet", ["tool", "update", "--global", require_pkg_target(target)?]),
+        ("brew", .Update) => Invocation.new("brew", ["upgrade", "--", require_pkg_target(target)?]),
+        ("macports", .Update) => Invocation.new("port", ["upgrade", "--", require_pkg_target(target)?]),
+
+        ("github", _) => fail vaelget.core.CoreError.Unsupported {
+            op: "github release adapter uses HTTPS API directly (not an argv command)",
+        },
+
+        ("vget", .Install) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "vget requires target") }
+            validate_vget_target(raw)?
+            let args: Vec<str> = []
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                args.push(sc.as_str())
+            }
+            let spec = match ctx.exact_version { .Some(v) => "$raw@$v", .None => raw }
+            args.push("install")
+            args.push(spec)
+            Invocation.new("vget", args)
+        },
+        ("vget", .Remove) => {
+            let raw = match target { .Some(v) => v.clone(), .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "vget requires target") }
+            validate_vget_target(raw)?
+            let args: Vec<str> = []
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                args.push(sc.as_str())
+            }
+            args.push("uninstall")
+            args.push(raw)
+            Invocation.new("vget", args)
+        },
+        ("vget", .Update) => {
+            let args: Vec<str> = []
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                args.push(sc.as_str())
+            }
+            args.push("upgrade")
+            match target {
+                .Some(t) => {
+                    validate_vget_target(t)?
+                    args.push(t.clone())
+                },
+                .None => args.push("--all"),
+            }
+            Invocation.new("vget", args)
+        },
+        ("vget", .List) => {
+            let args: Vec<str> = []
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                args.push(sc.as_str())
+            }
+            args.push("list")
+            Invocation.new("vget", args)
+        },
+        ("vget", .Search) => {
+            let args: Vec<str> = []
+            if ctx.scope is .Some(sc) {
+                args.push("--scope")
+                args.push(sc.as_str())
+            }
+            args.push("sources")
+            args.push("search")
+            if target is .Some(q) {
+                try { validate_safe_query(q, false)? } catch { err => fail err.to_core_error() }
+                args.push(q.clone())
+            }
+            Invocation.new("vget", args)
+        },
+        ("vget", .Refresh) => fail vaelget.core.CoreError.Unsupported {
+            op: "vget refreshes sources automatically on demand",
+        },
+
+        _ => match manager_for_provider(norm) {
+            .Some(mgr) => plan_via_neotales_ospm(mgr, op, target, ctx)?,
+            .None => fail vaelget.core.CoreError.provider_failure("UNKNOWN_PROVIDER", "unknown provider: $norm"),
+        },
+    }
+}
+
+// --- Execution API ---
+
+/// Executes a provider operation using default context.
+pub fn execute_operation(
+    provider: str,
+    op: ProviderOp,
+    target: Option<str>,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    execute_operation_with_ctx(provider, op, target, ProviderContext.default())?
+}
+
+/// Executes a provider operation with explicit `ProviderContext`.
+pub fn execute_operation_with_ctx(
+    provider: str,
+    op: ProviderOp,
+    target: Option<str>,
+    ctx: ProviderContext,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(provider)
+    if (op == .Install || op == .Remove || op == .Update) && ctx.scope is .Some(sc) {
+        validate_provider_scope(norm, sc)?
+    }
+    if norm == "aur" && op == .Search {
+        return execute_extended_adapter(norm, op, target, ctx, [])?
+    }
+    if norm == "github" {
+        return execute_extended_adapter(norm, op, target, ctx, [])?
+    }
+    let use_extended = (norm == "winget" || norm == "chocolatey" || norm == "dnf"
+        || norm == "yum" || norm == "scoop" || norm == "flatpak" || norm == "aur")
+        && ctx.exact_version.is_none()
+    if use_extended {
+        return execute_extended_adapter(norm, op, target, ctx, [])?
+    }
+    let inv = plan_invocation_with_ctx(norm, op, target, ctx)?
+    let out = try {
+        ProcessRunner.capture(inv, ctx.delegation_hop)?
+    } catch {
+        err => fail err.to_core_error(),
+    }
+    if !out.is_ok_or_reboot() {
+        let clean = sanitize_display_text(out.stderr)
+        fail vaelget.core.CoreError.provider_failure("PROVIDER_EXIT", "$norm exited with ${out.code}: $clean")
+    }
+    out
+}
+
+/// Executes an install request using extended adapters when flags are supplied.
+pub fn execute_install(
+    req: InstallRequest,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(req.provider)
+    let ctx = ProviderContext {
+        scope: req.scope,
+        exact_version: req.exact_version.clone(),
+        source: req.source.clone(),
+        delegation_hop: req.delegation_hop.clone(),
+    }
+    if !req.flags.is_empty() && (norm == "winget" || norm == "chocolatey" || norm == "dnf"
+        || norm == "yum" || norm == "scoop" || norm == "flatpak" || norm == "aur")
+    {
+        return execute_extended_adapter(norm, .Install, .Some(req.package.clone()), ctx, req.flags)?
+    }
+    execute_operation_with_ctx(norm, .Install, .Some(req.package.clone()), ctx)?
+}
+
+/// Executes an uninstall request.
+pub fn execute_uninstall(
+    req: UninstallRequest,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(req.provider)
+    let ctx = ProviderContext {
+        scope: req.scope,
+        exact_version: .None,
+        source: .None,
+        delegation_hop: req.delegation_hop.clone(),
+    }
+    if !req.flags.is_empty() && (norm == "winget" || norm == "chocolatey" || norm == "dnf"
+        || norm == "yum" || norm == "scoop" || norm == "flatpak" || norm == "aur")
+    {
+        return execute_extended_adapter(norm, .Remove, .Some(req.package.clone()), ctx, req.flags)?
+    }
+    execute_operation_with_ctx(norm, .Remove, .Some(req.package.clone()), ctx)?
+}
+
+/// Executes an upgrade request.
+pub fn execute_upgrade(
+    req: UpgradeRequest,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(req.provider)
+    let ctx = ProviderContext {
+        scope: req.scope,
+        exact_version: .None,
+        source: req.source.clone(),
+        delegation_hop: req.delegation_hop.clone(),
+    }
+    if !req.flags.is_empty() && (norm == "winget" || norm == "chocolatey" || norm == "dnf"
+        || norm == "yum" || norm == "scoop" || norm == "flatpak" || norm == "aur")
+    {
+        return execute_extended_adapter(norm, .Update, req.package, ctx, req.flags)?
+    }
+    execute_operation_with_ctx(norm, .Update, req.package, ctx)?
+}
+
+priv fn parse_tsv_search_results(provider: str, stdout: str) -> Vec<SearchResult> {
+    let out: Vec<SearchResult> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        let name = cols[0].trim()
+        if name.is_empty() {
+            continue
+        }
+        let version = if cols.len() > 1 { cols[1].trim() } else { "" }
+        let desc = if cols.len() > 2 { cols[2].trim() } else { "" }
+        out.push(SearchResult {
+            provider: provider.clone(),
+            name: name,
+            version: version,
+            description: desc,
+        })
+    }
+    out
+}
+
+/// Searches packages via `query.provider` and normalizes hits to `SearchResult`.
+pub fn execute_search(
+    query: ProviderQuery,
+) -> Vec<SearchResult> needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(query.provider)
+    let ctx = ProviderContext {
+        scope: query.scope,
+        exact_version: .None,
+        source: query.source.clone(),
+        delegation_hop: query.delegation_hop.clone(),
+    }
+    let out = execute_operation_with_ctx(norm, .Search, query.target, ctx)?
+    if out.stdout.contains("\t") {
+        return parse_tsv_search_results(norm, out.stdout)
+    }
+    let rows = parse_whitespace_table(out.stdout, "", [])
+    let results: Vec<SearchResult> = []
+    for row in rows {
+        results.push(SearchResult {
+            provider: norm.clone(),
+            name: row.name.clone(),
+            version: row.version.clone(),
+            description: row.description.clone(),
+        })
+    }
+    results
+}
+
+/// Lists installed packages via `query.provider` and normalizes entries to `PackageInfo`.
+pub fn execute_list(
+    query: ProviderQuery,
+) -> Vec<PackageInfo> needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(query.provider)
+    let ctx = ProviderContext {
+        scope: query.scope,
+        exact_version: .None,
+        source: query.source.clone(),
+        delegation_hop: query.delegation_hop.clone(),
+    }
+    let out = execute_operation_with_ctx(norm, .List, query.target, ctx)?
+    let filter = query.target ?? ""
+    let rows = if out.stdout.contains("\t") {
+        parse_tab_delimited(out.stdout, filter)
+    } else if out.stdout.contains("|") && norm == "chocolatey" {
+        parse_pipe_delimited(out.stdout, filter)
+    } else {
+        parse_whitespace_table(out.stdout, filter, [])
+    }
+    let items: Vec<PackageInfo> = []
+    for row in rows {
+        items.push(PackageInfo {
+            provider: norm.clone(),
+            name: row.name.clone(),
+            version: row.version.clone(),
+            description: row.description.clone(),
+            source: row.source.clone(),
+            installed: true,
+        })
+    }
+    items
+}
+
+/// Queries metadata for a single package via `query.provider`.
+pub fn execute_info(
+    query: ProviderQuery,
+) -> PackageInfo needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let norm = normalize_provider_name(query.provider)
+    let pkg = require_pkg_target(query.target)?
+    if norm == "github" {
+        let rel = try {
+            fetch_github_release(pkg, .None)?
+        } catch {
+            err => fail err.to_core_error(),
+        }
+        return PackageInfo {
+            provider: norm,
+            name: pkg,
+            version: rel.tag_name,
+            description: rel.name,
+            source: rel.html_url,
+            installed: false,
+        }
+    }
+    if norm == "winget" {
+        let ctx = ProviderContext {
+            scope: query.scope,
+            exact_version: .None,
+            source: query.source.clone(),
+            delegation_hop: query.delegation_hop.clone(),
+        }
+        let out = execute_operation_with_ctx(norm, .Info, .Some(pkg.clone()), ctx)?
+        return PackageInfo {
+            provider: norm,
+            name: pkg,
+            version: "",
+            description: out.stdout.trim(),
+            source: ctx.source ?? DEFAULT_WINGET_STORE,
+            installed: false,
+        }
+    }
+    let listed = execute_list(query)?
+    for item in listed {
+        if item.name == pkg || std.text.eq_ignore_ascii_case(item.name, pkg) {
+            return item.clone()
+        }
+    }
+    fail vaelget.core.CoreError.provider_failure("NOT_FOUND", "package not found: $pkg")
+}

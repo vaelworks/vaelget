@@ -1,0 +1,391 @@
+namespace vaelget.core;
+
+/// Stable provider identifier, independent of a user's display label.
+@derive(Eq, Hash, Ord, Show)
+pub struct ProviderId {
+    pub value: str,
+}
+
+/// Creates an identifier containing lowercase ASCII letters, digits, `-`, or `_`.
+pub fn ProviderId.new(value: str) -> ProviderId fails { CoreError } {
+    if value.is_empty() || value.len() > 64 {
+        fail CoreError.InvalidIdentity { message: "invalid provider id" }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' && b != '_' {
+            fail CoreError.InvalidIdentity { message: "invalid provider id" }
+        }
+    }
+    ProviderId { value: value.clone() }
+}
+
+/// Returns the canonical provider identifier.
+pub fn ProviderId.as_str(p: ProviderId) -> str {
+    p.value.clone()
+}
+
+priv fn validate_identity_segment(segment: str, error: str) fails { CoreError } {
+    if segment.is_empty()
+        || segment.len() > 64
+        || segment.starts_with("-")
+        || segment.starts_with(".")
+        || segment.ends_with(".")
+        || segment.contains("..")
+        || is_windows_reserved_device(segment)
+    {
+        fail CoreError.InvalidIdentity { message: error.clone() }
+    }
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' && b != '_' && b != '.' {
+            fail CoreError.InvalidIdentity { message: error.clone() }
+        }
+    }
+}
+
+/// Validated scoped Vaelget native package identifier (`<scope>/<name>`).
+@derive(Eq, Hash, Ord, Show)
+pub struct PackageId {
+    pub value: str,
+}
+
+/// Validates and constructs a scoped Vaelget package identifier.
+pub fn PackageId.new(value: str) -> PackageId fails { CoreError } {
+    let pos = value.find("/") catch {
+        NotFound {} => fail CoreError.InvalidIdentity { message: "invalid vaelget package id" },
+    }
+    let scope = value[0..pos]
+    let name = value[pos + 1..value.len()]
+    if name.contains("/") {
+        fail CoreError.InvalidIdentity { message: "invalid vaelget package id" }
+    }
+    validate_identity_segment(scope, "invalid vaelget package id")?
+    validate_identity_segment(name, "invalid vaelget package id")?
+    PackageId { value: value.clone() }
+}
+
+/// Constructs a scoped package identifier from validated scope and name parts.
+pub fn PackageId.from_parts(scope: str, name: str) -> PackageId fails { CoreError } {
+    validate_identity_segment(scope, "invalid vaelget package id")?
+    validate_identity_segment(name, "invalid vaelget package id")?
+    PackageId { value: "$scope/$name" }
+}
+
+/// Returns the validated package identifier string (`<scope>/<name>`).
+pub fn PackageId.as_str(id: PackageId) -> str {
+    id.value.clone()
+}
+
+/// Returns the scope segment before the `/`.
+pub fn PackageId.scope(id: PackageId) -> str {
+    let pos = id.value.find("/") catch {
+        NotFound {} => return id.value.clone(),
+    }
+    id.value[0..pos].clone()
+}
+
+/// Returns the name segment after the `/`.
+pub fn PackageId.name(id: PackageId) -> str {
+    let pos = id.value.find("/") catch {
+        NotFound {} => return "",
+    }
+    id.value[pos + 1..id.value.len()].clone()
+}
+
+/// Returns an injective single-segment filename-safe slug (`p<scope-len>-<scope>-<name>`).
+pub fn PackageId.file_slug(id: PackageId) -> str {
+    let sc = id.scope()
+    let nm = id.name()
+    let sc_len = sc.len()
+    "p$sc_len-$sc-$nm"
+}
+
+/// Joins this package identity as nested `<base>/<scope>/<name>` directories.
+pub fn PackageId.join_relative(id: PackageId, base: str) -> str {
+    let step1 = std.path.join(base, id.scope())
+    std.path.join(step1, id.name())
+}
+
+/// Validated Vaelget package alias (single safe segment, no `/`).
+@derive(Eq, Hash, Ord, Show)
+pub struct PackageAlias {
+    pub value: str,
+}
+
+/// Validates and constructs a package alias segment.
+pub fn PackageAlias.new(value: str) -> PackageAlias fails { CoreError } {
+    validate_identity_segment(value, "invalid vaelget package alias")?
+    PackageAlias { value: value.clone() }
+}
+
+/// Returns the validated alias string.
+pub fn PackageAlias.as_str(a: PackageAlias) -> str {
+    a.value.clone()
+}
+
+/// Validated Vaelget package tag (`[a-z0-9]` with inner `-`, no `--`, max 32 bytes).
+@derive(Eq, Hash, Ord, Show)
+pub struct PackageTag {
+    pub value: str,
+}
+
+/// Validates and constructs a package tag.
+pub fn PackageTag.new(value: str) -> PackageTag fails { CoreError } {
+    if value.is_empty() || value.len() > 32 || value.contains("--") {
+        fail CoreError.InvalidIdentity { message: "invalid vaelget package tag" }
+    }
+    let first = value.byte(0)
+    let last = value.byte(value.len() - 1)
+    if (!is_ascii_lower(first) && !is_ascii_digit(first))
+        || (!is_ascii_lower(last) && !is_ascii_digit(last))
+    {
+        fail CoreError.InvalidIdentity { message: "invalid vaelget package tag" }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' {
+            fail CoreError.InvalidIdentity { message: "invalid vaelget package tag" }
+        }
+    }
+    PackageTag { value: value.clone() }
+}
+
+/// Returns the validated tag string.
+pub fn PackageTag.as_str(t: PackageTag) -> str {
+    t.value.clone()
+}
+
+/// Validated provider-native package name and optional exact version.
+@derive(Eq, Show)
+pub struct PackageIdentity {
+    pub provider: ProviderId,
+    pub name: str,
+    pub exact_version: Option<str>,
+}
+
+/// Constructs an identity, rejecting an empty name or empty supplied version.
+pub fn PackageIdentity.new(
+    provider: ProviderId,
+    name: str,
+    exact_version: Option<str>,
+) -> PackageIdentity fails { CoreError } {
+    if name.trim().is_empty() || str_has_control(name) {
+        fail CoreError.InvalidIdentity { message: "invalid package name" }
+    }
+    if exact_version is .Some(v) {
+        if v.trim().is_empty() || str_has_control(v) {
+            fail CoreError.InvalidIdentity { message: "invalid exact version" }
+        }
+    }
+    PackageIdentity {
+        provider: provider.clone(),
+        name: name.clone(),
+        exact_version: exact_version.clone(),
+    }
+}
+
+/// Parsed CLI target, preserving exact provider-native name and version text.
+@derive(Eq, Show)
+pub struct PackageTarget {
+    pub provider: Option<ProviderId>,
+    pub name: str,
+    pub exact_version: Option<str>,
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Parse `[provider:]package[@exact-version]`, including `@scope/name`.
+pub fn PackageTarget.parse(input: str) -> PackageTarget fails { CoreError } {
+    if input.is_empty()
+        || input.len() > 1024
+        || input.starts_with("-")
+        || str_has_ws_or_control(input)
+    {
+        fail CoreError.InvalidIdentity { message: "invalid package target" }
+    }
+    let provider: Option<ProviderId> = .None
+    let package = input.clone()
+    if (try input.find(":")) is .Ok(pos) {
+        let prov_str = input[0..pos].clone()
+        provider = .Some(ProviderId.new(prov_str)?)
+        package = input[pos + 1..input.len()].clone()
+    }
+    let name = package.clone()
+    let exact_version: Option<str> = .None
+    if rfind_byte(package, '@') is .Some(idx) {
+        if idx > 0 {
+            name = package[0..idx].clone()
+            exact_version = .Some(package[idx + 1..package.len()].clone())
+        }
+    }
+    let bad_ver = match exact_version {
+        .Some(v) => v.is_empty() || v.contains("@"),
+        .None => false,
+    }
+    let bad_scoped_at = if name.contains("@") {
+        !name.starts_with("@") || !name.contains("/") || name[1..name.len()].contains("@")
+    } else {
+        false
+    }
+    if name.is_empty()
+        || name.starts_with("-")
+        || name.contains(":")
+        || bad_ver
+        || bad_scoped_at
+        || name == "@"
+        || name.starts_with("@/")
+        || name.ends_with("/")
+    {
+        fail CoreError.InvalidIdentity { message: "invalid package target components" }
+    }
+    PackageTarget {
+        provider: provider,
+        name: name,
+        exact_version: exact_version,
+    }
+}
+
+/// Installation privilege/target scope.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum InstallScope {
+    Project,
+    User,
+    Global,
+}
+
+/// Returns the lowercase canonical string representation.
+pub fn InstallScope.as_str(scope: InstallScope) -> str {
+    match scope {
+        .Project => "project",
+        .User => "user",
+        .Global => "global",
+    }
+}
+
+/// Returns a human-friendly scope label.
+pub fn InstallScope.display_label(scope: InstallScope) -> str {
+    match scope {
+        .Project => "project",
+        .User => "user",
+        .Global => "machine (global)",
+    }
+}
+
+/// Parses an install scope (`project`, `user`, `global`/`machine`/`system`/`host`).
+pub fn InstallScope.parse(s: str) -> InstallScope fails { CoreError } {
+    match to_ascii_lower(s.trim()) {
+        "project" => .Project,
+        "user" => .User,
+        "global" | "machine" | "system" | "host" => .Global,
+        _ => fail CoreError.InvalidIdentity {
+            message: "invalid install scope (expected project, user, global, machine, system, or host)",
+        },
+    }
+}
+
+/// Well-known safe installation root categories.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum SafeRoot {
+    Bin,
+    App,
+    Data,
+    Config,
+    Cache,
+    Fonts,
+    Icons,
+    Desktop,
+    Menu,
+    Mime,
+    Completions,
+    Man,
+    Env,
+    Tmp,
+    Services,
+    Registry,
+}
+
+/// Returns the canonical lowercase name of this root.
+pub fn SafeRoot.as_str(root: SafeRoot) -> str {
+    match root {
+        .Bin => "bin",
+        .App => "app",
+        .Data => "data",
+        .Config => "config",
+        .Cache => "cache",
+        .Fonts => "fonts",
+        .Icons => "icons",
+        .Desktop => "desktop",
+        .Menu => "menu",
+        .Mime => "mime",
+        .Completions => "completions",
+        .Man => "man",
+        .Env => "env",
+        .Tmp => "tmp",
+        .Services => "services",
+        .Registry => "registry",
+    }
+}
+
+/// Parses a `SafeRoot` from its canonical lowercase string.
+pub fn SafeRoot.parse(s: str) -> SafeRoot fails { CoreError } {
+    match to_ascii_lower(s.trim()) {
+        "bin" => .Bin,
+        "app" => .App,
+        "data" => .Data,
+        "config" => .Config,
+        "cache" => .Cache,
+        "fonts" => .Fonts,
+        "icons" => .Icons,
+        "desktop" => .Desktop,
+        "menu" => .Menu,
+        "mime" => .Mime,
+        "completions" => .Completions,
+        "man" => .Man,
+        "env" => .Env,
+        "tmp" => .Tmp,
+        "services" => .Services,
+        "registry" => .Registry,
+        _ => fail CoreError.InvalidPath { message: "unknown safe root: \"$s\"" },
+    }
+}
+
+/// Returns true if this root is isolated to the owning package.
+pub fn SafeRoot.is_package_private(root: SafeRoot) -> bool {
+    match root {
+        .App | .Data | .Config | .Cache => true,
+        _ => false,
+    }
+}
+
+/// Source path reference for installer actions (`<rel>` in staging or `tmp:<rel>`).
+@derive(Eq, Show)
+pub enum SourceRef {
+    Staging { rel_path: str },
+    Tmp { rel_path: str },
+}
+
+/// Parses `<rel>` or `tmp:<rel>` and validates the relative path.
+pub fn SourceRef.parse(raw: str) -> SourceRef fails { CoreError } {
+    if strip_prefix_str(raw, "tmp:") is .Some(rest) {
+        SourceRef.Tmp { rel_path: validate_relative_path(rest)? }
+    } else {
+        SourceRef.Staging { rel_path: validate_relative_path(raw)? }
+    }
+}
+
+/// Returns true if this reference targets `SafeRoot.Tmp`.
+pub fn SourceRef.is_tmp(s: SourceRef) -> bool {
+    match s {
+        .Tmp { .. } => true,
+        .Staging { .. } => false,
+    }
+}

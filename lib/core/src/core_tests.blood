@@ -1,0 +1,252 @@
+namespace vaelget.core;
+
+test "scoped package id validates segments and builds file slugs" {
+    let valids: Vec<str> = [
+        "neotales/vaelget",
+        "a/b",
+        "my-org_1/my.pkg-name_2",
+        "scope/1234",
+    ]
+    for v in valids {
+        let id = PackageId.new(v)?
+        assert(id.as_str() == v)
+    }
+    let id = PackageId.from_parts("neotales", "vget")?
+    assert(id.as_str() == "neotales/vget")
+    assert(id.scope() == "neotales")
+    assert(id.name() == "vget")
+    assert(id.file_slug() == "p8-neotales-vget")
+    assert(id.join_relative("/base") == "/base/neotales/vget")
+
+    let invalids: Vec<str> = [
+        "",
+        "vaelget",
+        "neotales/",
+        "/name",
+        "neotales/vaelget/extra",
+        "Neotales/vaelget",
+        "-scope/name",
+        "scope/-name",
+        ".scope/name",
+        "scope/.name",
+        "scope/name.",
+        "scope/name..part",
+        "con/name",
+        "scope/con",
+        "scope/name with space",
+        "scope\\name",
+    ]
+    for bad in invalids {
+        let res = try PackageId.new(bad)
+        assert(res.is_err())
+    }
+}
+
+test "package target parses provider, scoped names, and exact versions" {
+    let t1 = PackageTarget.parse("winget:jqlang.jq@1.7.1")?
+    assert(t1.provider == .Some(ProviderId.new("winget")?))
+    assert(t1.name == "jqlang.jq")
+    assert(t1.exact_version == .Some("1.7.1"))
+
+    let t2 = PackageTarget.parse("npm:@scope/pkg@2.0.0")?
+    assert(t2.name == "@scope/pkg")
+    assert(t2.exact_version == .Some("2.0.0"))
+
+    let t3 = PackageTarget.parse("@scope/pkg")?
+    assert(t3.provider == .None)
+    assert(t3.name == "@scope/pkg")
+    assert(t3.exact_version == .None)
+
+    assert((try PackageTarget.parse("-flag")).is_err())
+    assert((try PackageTarget.parse("pkg@")).is_err())
+    assert((try PackageTarget.parse("bad:pkg:extra")).is_err())
+}
+
+test "target triple specificity scoring" {
+    let host = TargetTriple.new(.Linux, .X86_64, .Some("gnu"))?
+    let exact = TargetTriple.new(.Linux, .X86_64, .Some("gnu"))?
+    let no_abi = TargetTriple.new(.Linux, .X86_64, .None)?
+    let any_arch = TargetTriple.new(.Linux, .Any, .None)?
+    let any_all = TargetTriple.new(.Any, .Any, .None)?
+    let wrong_os = TargetTriple.new(.Windows, .X86_64, .None)?
+
+    assert(exact.specificity(host) == .Some(7))
+    assert(no_abi.specificity(host) == .Some(6))
+    assert(any_arch.specificity(host) == .Some(4))
+    assert(any_all.specificity(host) == .Some(0))
+    assert(wrong_os.specificity(host) == .None)
+}
+
+test "checksum sha256 and blake3 verification" {
+    let data = std.bytes.of_str("vaelget-core-test")
+    let s = sha256_hex(data.view_of())
+    let b = blake3_hex(data.view_of())
+    assert(s.len() == 64)
+    assert(b.len() == 64)
+
+    let cs = Checksum.parse("sha256:$s")?
+    cs.verify_bytes(data.view_of())?
+    let cb = Checksum.parse("blake3:$b")?
+    cb.verify_bytes(data.view_of())?
+
+    let wrong = std.bytes.of_str("tampered")
+    assert((try cs.verify_bytes(wrong.view_of())).is_err())
+}
+
+test "delegation chain guards loops and depth" {
+    assert(next_delegation_chain(.None, "vget:a/b")? == "vget:a/b")
+    let c1 = next_delegation_chain(.Some("hop-0"), "hop-1")?
+    let c2 = next_delegation_chain(.Some(c1), "hop-2")?
+    let c3 = next_delegation_chain(.Some(c2), "hop-3")?
+    assert(c3 == "hop-0,hop-1,hop-2,hop-3")
+    assert((try next_delegation_chain(.Some(c3), "hop-4")).is_err())
+    assert((try next_delegation_chain(.Some("vget:a/b"), "vget:a/b")).is_err())
+}
+
+test "path safety rejects traversal, reserved devices, and dangerous keys" {
+    assert(validate_relative_path("bin/tool")? == "bin/tool")
+    assert(validate_relative_path("a/-nested/file")? == "a/-nested/file")
+    assert((try validate_relative_path("../escape")).is_err())
+    assert((try validate_relative_path("-top/file")).is_err())
+    assert((try validate_relative_path("dir/CON.txt")).is_err())
+    assert(is_reserved_system_binary("sudo.exe"))
+    assert(is_reserved_system_binary("vget"))
+    assert(!is_reserved_system_binary("ripgrep"))
+    assert(is_dangerous_file_extension("exe"))
+    assert(!is_dangerous_file_extension(".toml"))
+    assert(validate_env_key("MY_APP_HOME")? == "MY_APP_HOME")
+    assert((try validate_env_key("LD_PRELOAD")).is_err())
+    assert((try validate_env_key("PATH")).is_err())
+    assert(validate_registry_subkey("Software\\Acme\\Tool")? == "Software\\Acme\\Tool")
+    assert((try validate_registry_subkey("Software\\Microsoft\\Windows")).is_err())
+    assert((try validate_process_name("svchost.exe")).is_err())
+    assert(validate_process_name("my-app.exe")? == "my-app.exe")
+}
+
+test "ed25519 signing enforces domain separation and supports feed bundles" {
+    provide { std.sys.Random.Live } {
+        let key = SigningKeyPair.generate()?
+        let other = SigningKeyPair.generate()?
+        let payload = std.bytes.of_str("{\"schema_version\":2}")
+
+        let feed_env = key.sign_feed_bytes(payload.view_of())
+        key.public_key().verify_feed_bytes(payload.view_of(), feed_env)?
+
+        // Cross-domain replay must fail closed.
+        assert((try key.public_key().verify_bytes(payload.view_of(), feed_env)).is_err())
+        let pkg_env = key.sign_bytes(payload.view_of())
+        assert((try key.public_key().verify_feed_bytes(payload.view_of(), pkg_env)).is_err())
+
+        // PEM roundtrip
+        let pem = key.to_pkcs8_pem()
+        let parsed = SigningKeyPair.from_pkcs8_pem(pem)?
+        assert(parsed.public_key() == key.public_key())
+
+        // Public key encoding roundtrip
+        let enc = key.public_key().to_encoded()
+        let vk = VerifyingKey.parse(enc)?
+        assert(vk == key.public_key())
+
+        // Feed bundle with unknown PQ algorithm alongside valid ed25519
+        let pq_stub = SignatureEnvelope {
+            schema_version: 1,
+            algorithm: "ml-dsa-65",
+            key_id: "future-pq-key",
+            sha256: sha256_hex(payload.view_of()),
+            signature: "AAAA",
+        }
+        let bundle = FeedSignatureFile.from_bundle([pq_stub, feed_env])
+        let matched = verify_feed_signatures(payload.view_of(), bundle, [key.public_key()])?
+        assert(matched == key.public_key())
+        assert((try verify_feed_signatures(payload.view_of(), bundle, [other.public_key()])).is_err())
+    }
+}
+
+priv fn check_private_key_file_perms(base: str) needs { std.sys.Fs, std.sys.Random } fails { CoreError } {
+    let key_path = std.path.join(base, "signing.key")
+    let key = SigningKeyPair.generate()?
+    key.write_private_key_file(key_path)?
+    let loaded = SigningKeyPair.read_private_key_file(key_path)?
+    assert(loaded.public_key() == key.public_key())
+    // Refuses overwrite of existing key file.
+    assert((try key.write_private_key_file(key_path)).is_err())
+    if TargetOs.current() != .Windows {
+        let st = std.sys.Fs.lstat(key_path) catch { err => fail io_error(err) }
+        assert((st.mode.to_u32() & 0o777u32) == 0o600u32)
+        // Loosening permissions to 0644 must fail closed on read.
+        let fd = std.sys.Fs.open(key_path, .Read) catch { err => fail io_error(err) }
+        let mode_res = try std.sys.set_file_mode(fd, 0o644u32)
+        std.sys.Fs.close(move fd) catch { err => fail io_error(err) }
+        if mode_res is .Err(err) {
+            fail io_error(err)
+        }
+        assert((try SigningKeyPair.read_private_key_file(key_path)).is_err())
+    }
+}
+
+test "private key file enforces 0600 permissions on unix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-key-perm-")?
+        let res = try check_private_key_file_perms(tmp.path())
+        tmp.close()?
+        res?
+    }
+}
+
+test "memory journal bundle commit rollback and uninstall bundle sha256" {
+    let h1 = uninstall_bundle_sha256("ab", std.bytes.of_str("c").view_of(), "{}", "manifest")
+    let h2 = uninstall_bundle_sha256("a", std.bytes.of_str("bc").view_of(), "{}", "manifest")
+    assert(h1 != h2)
+
+    let id = PackageId.new("neotales/app")?
+    let journal = MemoryJournal.new()
+    let bundle = InstallBundleCommit {
+        package: InstalledPackage {
+            id: "neotales/app",
+            scope: "user",
+            version: "1.0.0",
+            kind: "package",
+            source: "local",
+            manifest_sha256: "abc",
+            installed_at: "1",
+        },
+        artifacts: [],
+        manifest_toml: .Some("manifest"),
+        dependencies: [],
+        explicit: false,
+        uninstall_script: .None,
+    }
+    journal.record_install_bundle(bundle)?
+    let original = journal.clone()
+
+    let bad_bundle = InstallBundleCommit {
+        package: InstalledPackage {
+            id: "neotales/app",
+            scope: "user",
+            version: "2.0.0",
+            kind: "package",
+            source: "local",
+            manifest_sha256: "abc",
+            installed_at: "2",
+        },
+        artifacts: [],
+        manifest_toml: .Some("manifest2"),
+        dependencies: [
+            InstalledDependency {
+                package_id: "neotales/other",
+                scope: "user",
+                dep_id: "neotales/dep",
+                version_req: .None,
+                optional: false,
+            },
+        ],
+        explicit: true,
+        uninstall_script: .None,
+    }
+    assert((try journal.record_install_bundle(bad_bundle)).is_err())
+    assert(journal == original)
+    let stored = journal.get_installed_manifest(id, .User)
+    assert(stored.is_some())
+    journal.remove_installed(id, .User)
+    assert(journal.get_installed_manifest(id, .User).is_none())
+}

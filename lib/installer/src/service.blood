@@ -1,0 +1,644 @@
+namespace vaelget.installer;
+
+/// Distinction between persistent OS background services and scheduled tasks.
+@derive(Copy, Eq, Show)
+pub enum ServiceMode {
+    Service,
+    ScheduledTask,
+}
+
+/// Persisted metadata for `kind = "service_unit"` so uninstall deactivates cleanly
+/// before file deletion.
+@derive(Eq, Show, std.Json)
+pub struct ServiceUnitRecord {
+    pub os: str,
+    pub scope: str,
+    pub unit_id: str,
+    pub timer_unit_id: Option<str>,
+    pub backend: Option<str>,
+    pub activated: bool,
+}
+
+/// Written service file record `(abs_path, sha256, optional_backup)`.
+@derive(Eq, Show)
+pub struct ServiceWrittenFile {
+    pub abs_path: str,
+    pub sha256: str,
+    pub backup: Option<OverwrittenFileBackup>,
+}
+
+/// Rendered service files returned by [[install_service]].
+@derive(Eq, Show)
+pub struct RenderedServiceFiles {
+    pub files: Vec<ServiceWrittenFile>,
+    pub unit_record: ServiceUnitRecord,
+}
+
+/// Parameters for rendering and optionally activating a service or scheduled task.
+@derive(Show)
+pub struct ServiceInstallRequest {
+    pub package_id: str,
+    pub spec: vaelget.manifest.ServiceSpec,
+    pub target_os: vaelget.core.TargetOs,
+    pub scope: vaelget.core.InstallScope,
+    pub mode: ServiceMode,
+    pub roots: vaelget.config.PlatformRoots,
+    pub sandboxed: bool,
+    pub force_overwrite: bool,
+}
+
+/// Renders and optionally activates a service or scheduled task inside `SafeRoot.Services`.
+/// Live `systemctl`/`launchctl`/`schtasks`/`sc.exe` activation is always skipped under
+/// `sandboxed = true` or cross-OS targeting.
+pub fn install_service(
+    req: ServiceInstallRequest,
+    mut created_dirs: Vec<str>,
+) -> RenderedServiceFiles needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let package_id = req.package_id
+    let spec = req.spec
+    let target_os = req.target_os
+    let scope = req.scope
+    let roots = req.roots
+    let sandboxed = req.sandboxed
+    let force_overwrite = req.force_overwrite
+    let exec_abs = resolve_service_exec(roots, spec.exec, target_os)
+    let work_dir: Option<str> = match spec.working_dir {
+        .Some(r) => .Some(roots.get(r)),
+        .None => .None,
+    }
+    let services_dir = roots.get(.Services)
+    let host_os = vaelget.core.TargetOs.current()
+
+    match target_os {
+        .Linux | .Any => {
+            let base_name = "vaelget-$package_id-${spec.name}"
+            let service_filename = "$base_name.service"
+            let service_text = render_systemd_service(spec, exec_abs, work_dir, scope)
+            let service_path = resolve_contained_file(services_dir, service_filename, mut created_dirs)?
+            let svc_wr = atomic_write_bytes(service_path, std.bytes.of_str(service_text).view_of(), false, force_overwrite)?
+            let files: Vec<ServiceWrittenFile> = [ServiceWrittenFile {
+                abs_path: service_path,
+                sha256: svc_wr.sha256,
+                backup: svc_wr.backup,
+            }]
+            let timer_unit_id: Option<str> = .None
+            if render_systemd_timer(spec, service_filename) is .Some(timer_text) {
+                let timer_filename = "$base_name.timer"
+                let timer_path = resolve_contained_file(services_dir, timer_filename, mut created_dirs)?
+                let tmr_wr = atomic_write_bytes(timer_path, std.bytes.of_str(timer_text).view_of(), false, force_overwrite)?
+                files.push(ServiceWrittenFile {
+                    abs_path: timer_path,
+                    sha256: tmr_wr.sha256,
+                    backup: tmr_wr.backup,
+                })
+                timer_unit_id = .Some(timer_filename)
+            }
+            let activated = false
+            if !sandboxed && target_os == host_os && (spec.enable || spec.start_now) {
+                activate_systemd(scope, service_filename, timer_unit_id, spec, force_overwrite)?
+                activated = true
+            }
+            let backend = if timer_unit_id.is_some() { "systemd_timer" } else { "systemd" }
+            RenderedServiceFiles {
+                files: files,
+                unit_record: ServiceUnitRecord {
+                    os: vaelget.core.TargetOs.Linux.as_str(),
+                    scope: scope.as_str(),
+                    unit_id: service_filename,
+                    timer_unit_id: timer_unit_id,
+                    backend: .Some(backend),
+                    activated: activated,
+                },
+            }
+        },
+        .Macos => {
+            let label = "org.vaelget.$package_id.${spec.name}"
+            let plist_name = "$label.plist"
+            let log_dir = roots.get(.Cache)
+            let plist_text = render_launchd_plist(label, spec, exec_abs, work_dir, log_dir)
+            let plist_path = resolve_contained_file(services_dir, plist_name, mut created_dirs)?
+            let wr = atomic_write_bytes(plist_path, std.bytes.of_str(plist_text).view_of(), false, force_overwrite)?
+            let activated = false
+            if !sandboxed && target_os == host_os && (spec.enable || spec.start_now) {
+                activate_launchd(scope, label, plist_path, force_overwrite)?
+                activated = true
+            }
+            RenderedServiceFiles {
+                files: [ServiceWrittenFile {
+                    abs_path: plist_path,
+                    sha256: wr.sha256,
+                    backup: wr.backup,
+                }],
+                unit_record: ServiceUnitRecord {
+                    os: vaelget.core.TargetOs.Macos.as_str(),
+                    scope: scope.as_str(),
+                    unit_id: label,
+                    timer_unit_id: .None,
+                    backend: .Some("launchd"),
+                    activated: activated,
+                },
+            }
+        },
+        .Windows => {
+            if req.mode == .Service && scope == .Global && (spec.trigger is .Always { .. }) {
+                let svc_name = "vaelget-$package_id-${spec.name}"
+                let desc_filename = "$svc_name.service.json"
+                let descriptor = render_windows_service_json(svc_name, package_id, spec, exec_abs)
+                let desc_path = resolve_contained_file(services_dir, desc_filename, mut created_dirs)?
+                let wr = atomic_write_bytes(desc_path, std.bytes.of_str(descriptor).view_of(), false, force_overwrite)?
+                let activated = false
+                if !sandboxed && target_os == host_os && (spec.enable || spec.start_now) {
+                    activate_windows_service(svc_name, exec_abs, spec, force_overwrite)?
+                    activated = true
+                }
+                return RenderedServiceFiles {
+                    files: [ServiceWrittenFile {
+                        abs_path: desc_path,
+                        sha256: wr.sha256,
+                        backup: wr.backup,
+                    }],
+                    unit_record: ServiceUnitRecord {
+                        os: vaelget.core.TargetOs.Windows.as_str(),
+                        scope: scope.as_str(),
+                        unit_id: svc_name,
+                        timer_unit_id: .None,
+                        backend: .Some("windows_service"),
+                        activated: activated,
+                    },
+                }
+            }
+            let task_name = "\\Vaelget\\$package_id\\${spec.name}"
+            let xml_filename = "vaelget-$package_id-${spec.name}.xml"
+            let xml_text = render_windows_task_xml(spec, exec_abs, work_dir, scope)
+            let xml_path = resolve_contained_file(services_dir, xml_filename, mut created_dirs)?
+            let wr = atomic_write_bytes(xml_path, std.bytes.of_str(xml_text).view_of(), false, force_overwrite)?
+            let activated = false
+            if !sandboxed && target_os == host_os && (spec.enable || spec.start_now) {
+                activate_windows_task(task_name, xml_path, force_overwrite, spec.start_now)?
+                activated = true
+            }
+            RenderedServiceFiles {
+                files: [ServiceWrittenFile {
+                    abs_path: xml_path,
+                    sha256: wr.sha256,
+                    backup: wr.backup,
+                }],
+                unit_record: ServiceUnitRecord {
+                    os: vaelget.core.TargetOs.Windows.as_str(),
+                    scope: scope.as_str(),
+                    unit_id: task_name,
+                    timer_unit_id: .None,
+                    backend: .Some("task_scheduler"),
+                    activated: activated,
+                },
+            }
+        },
+    }
+}
+
+/// Deactivates a previously activated service unit/task during rollback or uninstall.
+pub fn deactivate_service(
+    record: ServiceUnitRecord,
+) needs { std.sys.Env, std.sys.Process } fails { vaelget.core.CoreError } {
+    if !record.activated {
+        return
+    }
+    let os = vaelget.core.TargetOs.parse(record.os) catch {
+        vaelget.core.CoreError.InvalidIdentity { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.InvalidPath { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Config { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Manifest { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Archive { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.ChecksumMismatch { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Script { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Installer { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Registry { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.StateStore { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.CompensationFailed { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.ProviderFailure { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Unsupported { .. } => vaelget.core.TargetOs.Linux,
+        vaelget.core.CoreError.Io { .. } => vaelget.core.TargetOs.Linux,
+    }
+    let scope = vaelget.core.InstallScope.parse(record.scope) catch {
+        vaelget.core.CoreError.InvalidIdentity { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.InvalidPath { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Config { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Manifest { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Archive { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.ChecksumMismatch { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Script { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Installer { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Registry { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.StateStore { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.CompensationFailed { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.ProviderFailure { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Unsupported { .. } => vaelget.core.InstallScope.User,
+        vaelget.core.CoreError.Io { .. } => vaelget.core.InstallScope.User,
+    }
+    match os {
+        .Linux | .Any => {
+            let base: Vec<str> = if scope == .User { ["--user"] } else { [] }
+            if record.timer_unit_id is .Some(timer) {
+                let args = base.clone()
+                args.push("disable")
+                args.push("--now")
+                args.push(timer.clone())
+                let _ = run_cmd_quiet("systemctl", args)
+            }
+            let args = base.clone()
+            args.push("disable")
+            args.push("--now")
+            args.push(record.unit_id.clone())
+            let _ = run_cmd_quiet("systemctl", args)
+            let reload = base.clone()
+            reload.push("daemon-reload")
+            let _ = run_cmd_quiet("systemctl", reload)
+        },
+        .Macos => {
+            let domain = launchd_domain(scope)
+            let target = "$domain/${record.unit_id}"
+            let _ = run_cmd_quiet("launchctl", ["bootout", target])
+        },
+        .Windows => {
+            if record.backend is .Some(b) {
+                if b == "windows_service" {
+                    let _ = run_cmd_quiet("sc.exe", ["stop", record.unit_id.clone()])
+                    if !run_cmd_quiet("sc.exe", ["delete", record.unit_id.clone()]) {
+                        fail installer_err("sc.exe delete failed for ${record.unit_id}")
+                    }
+                    return
+                }
+            }
+            let _ = run_cmd_quiet("schtasks", ["/End", "/TN", record.unit_id.clone()])
+            if !run_cmd_quiet("schtasks", ["/Delete", "/TN", record.unit_id.clone(), "/F"]) {
+                fail installer_err("schtasks /Delete failed for ${record.unit_id}")
+            }
+        },
+    }
+}
+
+/// Renders a systemd `.service` unit file body.
+pub fn render_systemd_service(
+    spec: vaelget.manifest.ServiceSpec,
+    exec_abs: str,
+    work_dir: Option<str>,
+    scope: vaelget.core.InstallScope,
+) -> str {
+    let exec_line = quote_systemd_arg(exec_abs)
+    for arg in spec.args {
+        exec_line.push(" ")
+        exec_line.push(quote_systemd_arg(arg))
+    }
+    let wanted_by = match scope {
+        .Project | .User => "default.target",
+        .Global => "multi-user.target",
+    }
+    let out = "[Unit]\nDescription=${spec.description}\n\n[Service]\n"
+    match spec.trigger {
+        .Always { keep_alive } => {
+            out.push("Type=simple\n")
+            let restart = if keep_alive { "on-failure" } else { "no" }
+            out.push("Restart=$restart\n")
+        },
+        .OnBoot | .OnLogon => {
+            out.push("Type=oneshot\nRemainAfterExit=yes\n")
+        },
+        .Interval { .. } | .Daily { .. } | .Weekly { .. } => {
+            out.push("Type=oneshot\n")
+        },
+    }
+    out.push("ExecStart=$exec_line\n")
+    if work_dir is .Some(wd) {
+        out.push("WorkingDirectory=$wd\n")
+    }
+    spec.env.for_each { k, v =>
+        out.push("Environment=${quote_systemd_arg("$k=$v")}\n")
+    }
+    match spec.trigger {
+        .Always { .. } | .OnBoot | .OnLogon => {
+            out.push("\n[Install]\nWantedBy=$wanted_by\n")
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Renders a systemd `.timer` unit file body when `spec.trigger` is periodic/calendar-based.
+pub fn render_systemd_timer(
+    spec: vaelget.manifest.ServiceSpec,
+    service_unit: str,
+) -> Option<str> {
+    let schedule = match spec.trigger {
+        .Always { .. } | .OnBoot | .OnLogon => return .None,
+        .Interval { seconds } => "OnBootSec=${seconds}s\nOnUnitActiveSec=${seconds}s\n",
+        .Daily { hour, minute } => "OnCalendar=*-*-* ${two_digit(hour)}:${two_digit(minute)}:00\nPersistent=true\n",
+        .Weekly { weekday, hour, minute } => {
+            let day = systemd_weekday(weekday)
+            "OnCalendar=$day *-*-* ${two_digit(hour)}:${two_digit(minute)}:00\nPersistent=true\n"
+        },
+    }
+    .Some("[Unit]\nDescription=Timer for ${spec.description}\n\n[Timer]\n${schedule}Unit=$service_unit\n\n[Install]\nWantedBy=timers.target\n")
+}
+
+/// Renders a macOS `launchd` `.plist` file body.
+pub fn render_launchd_plist(
+    label: str,
+    spec: vaelget.manifest.ServiceSpec,
+    exec_abs: str,
+    work_dir: Option<str>,
+    log_dir: str,
+) -> str {
+    let args_xml = "    <string>${xml_escape(exec_abs)}</string>\n"
+    for arg in spec.args {
+        args_xml.push("    <string>${xml_escape(arg)}</string>\n")
+    }
+    let trigger_xml = match spec.trigger {
+        .Always { keep_alive } => {
+            let ka = if keep_alive { "true" } else { "false" }
+            "  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <$ka/>\n"
+        },
+        .OnBoot | .OnLogon => "  <key>RunAtLoad</key>\n  <true/>\n",
+        .Interval { seconds } => "  <key>StartInterval</key>\n  <integer>$seconds</integer>\n",
+        .Daily { hour, minute } => "  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>$hour</integer>\n    <key>Minute</key>\n    <integer>$minute</integer>\n  </dict>\n",
+        .Weekly { weekday, hour, minute } => "  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Weekday</key>\n    <integer>$weekday</integer>\n    <key>Hour</key>\n    <integer>$hour</integer>\n    <key>Minute</key>\n    <integer>$minute</integer>\n  </dict>\n",
+    }
+    let wd_xml = match work_dir {
+        .Some(w) => "  <key>WorkingDirectory</key>\n  <string>${xml_escape(w)}</string>\n",
+        .None => "",
+    }
+    let env_xml = if spec.env.is_empty() {
+        ""
+    } else {
+        let s = "  <key>EnvironmentVariables</key>\n  <dict>\n"
+        spec.env.for_each { k, v =>
+            s.push("    <key>${xml_escape(k)}</key>\n    <string>${xml_escape(v)}</string>\n")
+        }
+        s.push("  </dict>\n")
+        s
+    }
+    let stdout_log = std.path.join(log_dir, "${spec.name}.stdout.log")
+    let stderr_log = std.path.join(log_dir, "${spec.name}.stderr.log")
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>${xml_escape(label)}</string>\n  <key>ProgramArguments</key>\n  <array>\n$args_xml  </array>\n$trigger_xml$wd_xml$env_xml  <key>StandardOutPath</key>\n  <string>${xml_escape(stdout_log)}</string>\n  <key>StandardErrorPath</key>\n  <string>${xml_escape(stderr_log)}</string>\n</dict>\n</plist>\n"
+}
+
+/// Renders a Windows Task Scheduler XML definition.
+pub fn render_windows_task_xml(
+    spec: vaelget.manifest.ServiceSpec,
+    exec_abs: str,
+    work_dir: Option<str>,
+    scope: vaelget.core.InstallScope,
+) -> str {
+    let trigger_xml = match spec.trigger {
+        .Always { .. } => {
+            if scope == .Global {
+                "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n"
+            } else {
+                "    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\n"
+            }
+        },
+        .OnBoot => "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n",
+        .OnLogon => "    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>\n",
+        .Interval { seconds } => {
+            let mins = max_u64(1, seconds / 60)
+            "    <TimeTrigger>\n      <Repetition><Interval>PT${mins}M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\n      <StartBoundary>2026-01-01T00:00:00</StartBoundary>\n      <Enabled>true</Enabled>\n    </TimeTrigger>\n"
+        },
+        .Daily { hour, minute } => "    <CalendarTrigger>\n      <StartBoundary>2026-01-01T${two_digit(hour)}:${two_digit(minute)}:00</StartBoundary>\n      <Enabled>true</Enabled>\n      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\n    </CalendarTrigger>\n",
+        .Weekly { weekday, hour, minute } => {
+            let day_tag = windows_weekday(weekday)
+            "    <CalendarTrigger>\n      <StartBoundary>2026-01-01T${two_digit(hour)}:${two_digit(minute)}:00</StartBoundary>\n      <Enabled>true</Enabled>\n      <ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><$day_tag/></DaysOfWeek></ScheduleByWeek>\n    </CalendarTrigger>\n"
+        },
+    }
+    let principal_xml = match scope {
+        .Project | .User => "    <Principal id=\"Author\"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>\n",
+        .Global => "    <Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>\n",
+    }
+    let quoted_args: Vec<str> = []
+    for a in spec.args {
+        let esc = a.replace("\"", "\\\"")
+        quoted_args.push("\"$esc\"")
+    }
+    let args_tag = if quoted_args.is_empty() {
+        ""
+    } else {
+        "      <Arguments>${xml_escape(std.text.join(quoted_args, " "))}</Arguments>\n"
+    }
+    let wd_tag = match work_dir {
+        .Some(w) => "      <WorkingDirectory>${xml_escape(w)}</WorkingDirectory>\n",
+        .None => "",
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n  <RegistrationInfo>\n    <Description>${xml_escape(spec.description)}</Description>\n  </RegistrationInfo>\n  <Triggers>\n$trigger_xml  </Triggers>\n  <Principals>\n$principal_xml  </Principals>\n  <Settings>\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n    <Enabled>true</Enabled>\n  </Settings>\n  <Actions Context=\"Author\">\n    <Exec>\n      <Command>${xml_escape(exec_abs)}</Command>\n$args_tag$wd_tag    </Exec>\n  </Actions>\n</Task>\n"
+}
+
+@derive(std.Json)
+priv struct WindowsServiceDescriptor {
+    service_name: str,
+    display_name: str,
+    exec: str,
+    args: Vec<str>,
+    enable: bool,
+    start_now: bool,
+}
+
+priv fn render_windows_service_json(
+    svc_name: str,
+    package_id: str,
+    spec: vaelget.manifest.ServiceSpec,
+    exec_abs: str,
+) -> str {
+    std.json.encode<WindowsServiceDescriptor>(WindowsServiceDescriptor {
+        service_name: svc_name.clone(),
+        display_name: "${spec.description} ($package_id)",
+        exec: exec_abs.clone(),
+        args: spec.args.clone(),
+        enable: spec.enable,
+        start_now: spec.start_now,
+    })
+}
+
+priv fn resolve_service_exec(
+    roots: vaelget.config.PlatformRoots,
+    exec_ref: str,
+    target_os: vaelget.core.TargetOs,
+) -> str needs { std.sys.Fs } {
+    resolve_launcher_exec(roots, exec_ref, target_os)
+}
+
+priv fn systemd_weekday(weekday: u8) -> str {
+    match weekday {
+        0 => "Sun",
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        _ => "Sun",
+    }
+}
+
+priv fn windows_weekday(weekday: u8) -> str {
+    match weekday {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        6 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
+priv fn quote_systemd_arg(arg: str) -> str {
+    let escaped = arg.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn activate_systemd(
+    scope: vaelget.core.InstallScope,
+    service_unit: str,
+    timer_unit: Option<str>,
+    spec: vaelget.manifest.ServiceSpec,
+    force_overwrite: bool,
+) needs { std.sys.Process } fails { vaelget.core.CoreError } {
+    let base: Vec<str> = if scope == .User { ["--user"] } else { [] }
+    let reload = base.clone()
+    reload.push("daemon-reload")
+    run_cmd_checked("systemctl", reload)?
+    let target_unit = match timer_unit {
+        .Some(t) => t.clone(),
+        .None => service_unit.clone(),
+    }
+    if spec.enable {
+        let args = base.clone()
+        args.push("enable")
+        if spec.start_now {
+            args.push("--now")
+        }
+        args.push(target_unit.clone())
+        run_cmd_checked("systemctl", args)?
+    }
+    if spec.start_now && (!spec.enable || force_overwrite) {
+        let restart = base.clone()
+        restart.push("restart")
+        restart.push(target_unit)
+        run_cmd_checked("systemctl", restart)?
+    }
+}
+
+priv fn launchd_domain(scope: vaelget.core.InstallScope) -> str needs { std.sys.Env, std.sys.Process } {
+    match scope {
+        .Project => "user",
+        .Global => "system",
+        .User => {
+            let uid = match try neotales.exec.Command.new("id").arg("-u").text() {
+                .Ok(t) => {
+                    let trimmed = t.trim()
+                    if !trimmed.is_empty() && all_ascii_digits(trimmed) {
+                        trimmed
+                    } else {
+                        std.sys.Env.var("UID") ?? "501"
+                    }
+                },
+                .Err(_) => std.sys.Env.var("UID") ?? "501",
+            }
+            "gui/$uid"
+        },
+    }
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn activate_launchd(
+    scope: vaelget.core.InstallScope,
+    label: str,
+    plist_path: str,
+    force_overwrite: bool,
+) needs { std.sys.Env, std.sys.Process } fails { vaelget.core.CoreError } {
+    let domain = launchd_domain(scope)
+    if force_overwrite {
+        let _ = run_cmd_quiet("launchctl", ["bootout", "$domain/$label"])
+    }
+    run_cmd_checked("launchctl", ["bootstrap", domain, plist_path.clone()])?
+}
+
+priv fn activate_windows_service(
+    svc_name: str,
+    exec_abs: str,
+    spec: vaelget.manifest.ServiceSpec,
+    force_overwrite: bool,
+) needs { std.sys.Process } fails { vaelget.core.CoreError } {
+    if force_overwrite {
+        let _ = run_cmd_quiet("sc.exe", ["stop", svc_name.clone()])
+        let _ = run_cmd_quiet("sc.exe", ["delete", svc_name.clone()])
+    }
+    let bin_path = "\"$exec_abs\""
+    for arg in spec.args {
+        bin_path.push(" ")
+        if arg.contains(" ") || arg.contains("\t") {
+            bin_path.push("\"${arg.replace("\"", "\\\"")}\"")
+        } else {
+            bin_path.push(arg)
+        }
+    }
+    let start_mode = if spec.enable { "auto" } else { "demand" }
+    run_cmd_checked("sc.exe", [
+        "create",
+        svc_name.clone(),
+        "binPath=",
+        bin_path,
+        "start=",
+        start_mode,
+        "DisplayName=",
+        spec.description.clone(),
+    ])?
+    run_cmd_checked("sc.exe", ["description", svc_name.clone(), spec.description.clone()])?
+    if spec.start_now {
+        run_cmd_checked("sc.exe", ["start", svc_name.clone()])?
+    }
+}
+
+priv fn activate_windows_task(
+    task_name: str,
+    xml_path: str,
+    force: bool,
+    start_now: bool,
+) needs { std.sys.Process } fails { vaelget.core.CoreError } {
+    let args: Vec<str> = ["/Create", "/TN", task_name.clone(), "/XML", xml_path.clone()]
+    if force {
+        args.push("/F")
+    }
+    run_cmd_checked("schtasks", args)?
+    if start_now {
+        run_cmd_checked("schtasks", ["/Run", "/TN", task_name.clone()])?
+    }
+}
+
+priv fn run_cmd_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    neotales.exec.Command.new(program)
+        .args(args)
+        .stdin_text("")
+        .stdout(.Null)
+        .stderr(.Null)
+        .status_ok() ?? false
+}
+
+priv fn run_cmd_checked(program: str, args: Vec<str>) needs { std.sys.Process } fails { vaelget.core.CoreError } {
+    let out = neotales.exec.Command.new(program)
+        .args(args.clone())
+        .output() catch {
+        err => fail installer_err("$program ${std.text.join(args, " ")} failed: ${std.text.show(err)}"),
+    }
+    if out.code != 0 {
+        let stderr_txt = std.text.from_utf8_slice(out.stderr_bytes()) catch { std.Malformed {} => "<non-utf8 stderr>" }
+        fail installer_err("$program ${std.text.join(args, " ")} failed: $stderr_txt")
+    }
+}

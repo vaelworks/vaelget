@@ -1,0 +1,367 @@
+namespace vaelget.ospm;
+
+/// Default maximum runtime for a spawned package manager command (300 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 300000
+
+/// Default maximum captured bytes per output stream (16 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16777216
+
+/// An explicit program + argv invocation (never executed through a shell).
+@derive(Eq, Show)
+pub struct Invocation {
+    /// Executable program name or path.
+    pub program: str,
+    /// Literal arguments passed directly to `execve`.
+    pub args: Vec<str>,
+}
+
+/// Constructs an explicit shell-free invocation.
+pub fn Invocation.new(program: str, args: Vec<str>) -> Invocation {
+    Invocation {
+        program: program.clone(),
+        args: args.clone(),
+    }
+}
+
+/// Builds a bounded `neotales.exec.Command` after validating program and argv.
+pub fn Invocation.to_exec_command(
+    inv: Invocation,
+    timeout_ms: u64,
+    max_output_bytes: u64,
+) -> neotales.exec.Command fails { vaelget.core.CoreError } {
+    validate_invocation(inv)?
+    let cmd = neotales.exec.Command.new(inv.program).args(inv.args)
+    let eff_timeout = if timeout_ms == 0 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let eff_max = if max_output_bytes == 0 { DEFAULT_MAX_OUTPUT_BYTES } else { max_output_bytes }
+    cmd.timeout_ms(eff_timeout).max_output_bytes(eff_max)
+}
+
+/// Cooperative cancellation flag for process runner callers.
+@derive(Copy, Eq, Show)
+pub struct CancellationFlag {
+    priv cancelled: bool,
+}
+
+/// Creates an uncancelled flag.
+pub fn CancellationFlag.new() -> CancellationFlag {
+    CancellationFlag { cancelled: false }
+}
+
+/// Marks this flag as cancelled.
+pub fn CancellationFlag.cancel(mut flag: CancellationFlag) {
+    flag.cancelled = true
+}
+
+/// Returns true if cancellation was requested.
+pub fn CancellationFlag.is_cancelled(flag: CancellationFlag) -> bool {
+    flag.cancelled
+}
+
+/// Categorized failure from bounded process execution.
+@derive(Copy, Eq, Show)
+pub enum ProcessErrorKind {
+    Io,
+    Cancelled,
+    TimedOut,
+    OutputLimitExceeded,
+    NonZeroExit,
+    InvalidInvocation,
+    DelegationDenied,
+}
+
+/// Error returned by bounded command runners.
+@derive(Eq, Show)
+pub struct ProcessError {
+    pub kind: ProcessErrorKind,
+    pub message: str,
+}
+
+/// Constructs a `ProcessError`.
+pub fn ProcessError.new(kind: ProcessErrorKind, message: str) -> ProcessError {
+    ProcessError {
+        kind: kind,
+        message: message.clone(),
+    }
+}
+
+/// Converts a `ProcessError` into a `vaelget.core.CoreError`.
+pub fn ProcessError.to_core_error(err: ProcessError) -> vaelget.core.CoreError {
+    let code = match err.kind {
+        .Io => "PROCESS_IO",
+        .Cancelled => "PROCESS_CANCELLED",
+        .TimedOut => "PROCESS_TIMEOUT",
+        .OutputLimitExceeded => "PROCESS_OUTPUT_LIMIT",
+        .NonZeroExit => "PROVIDER_EXIT",
+        .InvalidInvocation => "INVALID_INVOCATION",
+        .DelegationDenied => "DELEGATION_DENIED",
+    }
+    vaelget.core.CoreError.provider_failure(code, err.message)
+}
+
+/// Maps a `neotales.exec.ExecError` into a redacted `ProcessError`.
+pub fn ProcessError.from_exec_error(err: neotales.exec.ExecError) -> ProcessError {
+    let msg = sanitize_display_text(err.describe())
+    match err {
+        neotales.exec.ExecError.NotFound { .. } => ProcessError.new(.Io, msg),
+        neotales.exec.ExecError.SpawnFailed { .. } => ProcessError.new(.Io, msg),
+        neotales.exec.ExecError.Timeout { .. } => ProcessError.new(.TimedOut, msg),
+        neotales.exec.ExecError.InvalidCommand { .. } => ProcessError.new(.InvalidInvocation, msg),
+        neotales.exec.ExecError.NonZeroExit { .. } => ProcessError.new(.NonZeroExit, msg),
+        neotales.exec.ExecError.Utf8Error { .. } => ProcessError.new(.Io, msg),
+        neotales.exec.ExecError.EmptyPipeline => ProcessError.new(.InvalidInvocation, msg),
+        neotales.exec.ExecError.IoError { message, .. } => {
+            if message.contains("capture limit") {
+                ProcessError.new(.OutputLimitExceeded, msg)
+            } else {
+                ProcessError.new(.Io, msg)
+            }
+        },
+    }
+}
+
+/// Captured result from running a command to completion.
+@derive(Eq, Show)
+pub struct CommandOutput {
+    /// Exit status code (`0` on success; `3010` indicates reboot required on Windows).
+    pub code: i32,
+    /// Captured UTF-8 stdout (lossy-decoded when invalid bytes appear).
+    pub stdout: str,
+    /// Captured UTF-8 stderr (lossy-decoded when invalid bytes appear).
+    pub stderr: str,
+}
+
+/// Constructs a `CommandOutput`.
+pub fn CommandOutput.new(code: i32, stdout: str, stderr: str) -> CommandOutput {
+    CommandOutput {
+        code: code,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+    }
+}
+
+/// Returns true if the command exited with code `0`.
+pub fn CommandOutput.is_ok(out: CommandOutput) -> bool {
+    out.code == 0
+}
+
+/// Returns true if the command exited with `0` or Windows reboot-required `3010`.
+pub fn CommandOutput.is_ok_or_reboot(out: CommandOutput) -> bool {
+    out.code == 0 || out.code == 3010
+}
+
+/// Execution limits for bounded process runners.
+@derive(Copy, Eq, Show)
+pub struct RunnerConfig {
+    pub timeout_ms: u64 = 300000,
+    pub max_output_bytes: u64 = 16777216,
+}
+
+/// Returns the default runner limits (300 s timeout, 16 MiB per stream).
+pub fn RunnerConfig.default() -> RunnerConfig {
+    RunnerConfig {
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+    }
+}
+
+/// Sanitizes untrusted text for logs and error messages using `neotales.ospm.core`.
+pub fn sanitize_display_text(raw: str) -> str {
+    neotales.ospm.core.sanitize_stderr_default(raw)
+}
+
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_control_scalar(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single user-supplied argument, rejecting NUL and control characters.
+pub fn sanitize_argument(arg: str) -> str fails { vaelget.core.CoreError } {
+    if has_nul_byte(arg) || has_control_scalar(arg) {
+        fail vaelget.core.CoreError.InvalidIdentity {
+            message: "argument contains NUL or control characters",
+        }
+    }
+    arg.clone()
+}
+
+/// Validates an invocation before execution: non-empty program without NUL/controls,
+/// and no NUL bytes in any argument.
+pub fn validate_invocation(inv: Invocation) fails { vaelget.core.CoreError } {
+    if inv.program.is_empty() || inv.program.trim().is_empty() {
+        fail vaelget.core.CoreError.provider_failure("INVALID_INVOCATION", "empty executable program")
+    }
+    if has_nul_byte(inv.program) || has_control_scalar(inv.program) {
+        fail vaelget.core.CoreError.provider_failure("INVALID_INVOCATION", "executable program contains control or NUL characters")
+    }
+    for arg in inv.args {
+        if has_nul_byte(arg) {
+            fail vaelget.core.CoreError.provider_failure("INVALID_INVOCATION", "argument contains NUL byte")
+        }
+    }
+}
+
+priv fn env_key_matches(candidate: str, target: str) -> bool {
+    if std.sys.EnvCase.host() is std.sys.EnvCase.AsciiFold {
+        std.text.eq_ignore_ascii_case(candidate, target)
+    } else {
+        candidate == target
+    }
+}
+
+/// Returns a copy of `base_env` with `VAELGET_DELEGATION_CHAIN` updated via
+/// `vaelget.core.next_delegation_chain` (fails closed on loops or depth overflow).
+pub fn build_delegated_env(
+    base_env: Vec<(str, str)>,
+    hop: str,
+) -> Vec<(str, str)> fails { vaelget.core.CoreError } {
+    let existing: Option<str> = .None
+    let out: Vec<(str, str)> = []
+    for pair in base_env {
+        if env_key_matches(pair.0, vaelget.core.DELEGATION_CHAIN_ENV) {
+            existing = .Some(pair.1.clone())
+        } else {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    let next_chain = vaelget.core.next_delegation_chain(existing, hop)?
+    out.push((vaelget.core.DELEGATION_CHAIN_ENV, next_chain))
+    out
+}
+
+/// Reads the active delegation chain from the current environment, if set.
+pub fn read_current_delegation_chain() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(vaelget.core.DELEGATION_CHAIN_ENV)
+}
+
+/// Snapshots the current environment, appends `hop` to `VAELGET_DELEGATION_CHAIN`,
+/// and attaches the exact environment list to `cmd` so inherited variables such as
+/// `PATH` and `HOME` remain intact (see `neotales.exec.Command.envs` semantics).
+pub fn apply_delegation(
+    move cmd: neotales.exec.Command,
+    hop: str,
+) -> neotales.exec.Command needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let delegated = build_delegated_env(std.sys.Env.vars(), hop)?
+    cmd.envs(delegated)
+}
+
+/// Executes an already-constructed `neotales.exec.Command` and captures output.
+pub fn run_command_captured(
+    move cmd: neotales.exec.Command,
+) -> CommandOutput needs { std.sys.Process } fails { ProcessError } {
+    let out = try {
+        cmd.output()?
+    } catch {
+        err => fail ProcessError.from_exec_error(err),
+    }
+    CommandOutput.new(out.code, out.text(), out.error_text())
+}
+
+/// Executes `inv` with bounded timeout and output capture using `neotales.exec`.
+pub fn run_invocation(
+    inv: Invocation,
+    config: RunnerConfig = RunnerConfig.default(),
+) -> CommandOutput needs { std.sys.Process } fails { ProcessError } {
+    let cmd = try {
+        inv.to_exec_command(config.timeout_ms, config.max_output_bytes)?
+    } catch {
+        err => fail ProcessError.new(.InvalidInvocation, err.display()),
+    }
+    run_command_captured(move cmd)?
+}
+
+/// Executes `inv` with `hop` appended to `VAELGET_DELEGATION_CHAIN`.
+/// Loops and depth overflow fail closed with `ProcessErrorKind.DelegationDenied`
+/// before spawning any child process.
+pub fn run_invocation_delegated(
+    inv: Invocation,
+    hop: str,
+    config: RunnerConfig = RunnerConfig.default(),
+) -> CommandOutput needs { std.sys.Env, std.sys.Process } fails { ProcessError } {
+    let base_cmd = try {
+        inv.to_exec_command(config.timeout_ms, config.max_output_bytes)?
+    } catch {
+        err => fail ProcessError.new(.InvalidInvocation, err.display()),
+    }
+    let delegated_cmd = try {
+        apply_delegation(move base_cmd, hop)?
+    } catch {
+        err => fail ProcessError.new(.DelegationDenied, err.display()),
+    }
+    run_command_captured(move delegated_cmd)?
+}
+
+/// Executes `inv` and fails with `NonZeroExit` if the exit code is not `0`.
+pub fn run_invocation_checked(
+    inv: Invocation,
+    config: RunnerConfig = RunnerConfig.default(),
+) -> CommandOutput needs { std.sys.Process } fails { ProcessError } {
+    let out = run_invocation(inv, config)?
+    if !out.is_ok() {
+        let clean_err = sanitize_display_text(out.stderr)
+        fail ProcessError.new(.NonZeroExit, "command exited with ${out.code}: $clean_err")
+    }
+    out
+}
+
+/// Returns true if `executable` is resolvable on `PATH` (via `neotales.exec.which`).
+pub fn is_executable_on_path(executable: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    neotales.exec.which(executable).is_some()
+}
+
+/// Scoped process execution service enabling deterministic mocking in tests.
+pub service ProcessRunner {
+    fn capture(inv: Invocation, delegation_hop: Option<str>) -> CommandOutput fails { ProcessError }
+}
+
+/// Real OS process runner using default limits (300 s timeout, 16 MiB per stream).
+pub layer ProcessRunner.Live: ProcessRunner needs { std.sys.Env, std.sys.Process } {
+    fn capture(inv: Invocation, delegation_hop: Option<str>) -> CommandOutput fails { ProcessError } {
+        let cfg = RunnerConfig.default()
+        match delegation_hop {
+            .Some(hop) => run_invocation_delegated(inv, hop, cfg)?,
+            .None => run_invocation(inv, cfg)?,
+        }
+    }
+}
+
+/// Real OS process runner backed by `neotales.exec` and `std.sys.Process`.
+pub layer ProcessRunner.System(config: RunnerConfig): ProcessRunner needs { std.sys.Env, std.sys.Process } {
+    fn capture(inv: Invocation, delegation_hop: Option<str>) -> CommandOutput fails { ProcessError } {
+        match delegation_hop {
+            .Some(hop) => run_invocation_delegated(inv, hop, config)?,
+            .None => run_invocation(inv, config)?,
+        }
+    }
+}
+
+/// Scoped executable availability probe (avoids reading host `PATH` in tests).
+pub service ExecutableProbe {
+    fn available(executable: str) -> bool
+}
+
+/// Live host `PATH` executable probe backed by `neotales.exec.which`.
+pub layer ExecutableProbe.Path: ExecutableProbe needs { std.sys.Env, std.sys.Fs } {
+    fn available(executable: str) -> bool {
+        is_executable_on_path(executable)
+    }
+}
+
+/// Deterministic allow-list probe returning true only for listed executables.
+pub layer ExecutableProbe.AllowList(executables: Vec<str>): ExecutableProbe {
+    fn available(executable: str) -> bool {
+        executables.contains(executable)
+    }
+}

@@ -1,4 +1,0 @@
-[submodule "vendor/rs-ospm"]
-	path = vendor/rs-ospm
-	url = https://github.com/neotales/rs-ospm.git
-	branch = dev

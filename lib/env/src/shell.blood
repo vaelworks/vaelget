@@ -1,0 +1,900 @@
+namespace vaelget.env;
+
+// Reusable shell activation engine for directory-switching hooks.
+//
+// Computes minimal, reversible environment diffs for entering, switching, or
+// leaving a project, and renders them for Bash, Zsh, Fish, PowerShell, and
+// Nushell.
+
+/// Supported shells for activation scripts and directory hooks.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ShellKind {
+    /// Bourne Again SHell.
+    Bash,
+    /// Z shell.
+    Zsh,
+    /// Friendly Interactive SHell.
+    Fish,
+    /// Windows PowerShell / PowerShell 7.
+    PowerShell,
+    /// Nushell.
+    Nushell,
+    /// POSIX `sh` (activation scripts only; directory hooks are unsupported).
+    Sh,
+}
+
+/// Parses a shell name (ASCII case-insensitive; `pwsh` alias for PowerShell,
+/// `nu` alias for Nushell).
+pub fn ShellKind.parse(raw: str) -> ShellKind fails { vaelget.core.CoreError } {
+    match to_ascii_lower(raw.trim()) {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "fish" => .Fish,
+        "powershell" | "pwsh" => .PowerShell,
+        "nushell" | "nu" => .Nushell,
+        "sh" => .Sh,
+        _ => fail vaelget.core.CoreError.InvalidIdentity {
+            message: "unsupported shell: expected bash, zsh, fish, powershell, nushell, or sh",
+        },
+    }
+}
+
+/// Returns the canonical lowercase shell name.
+pub fn ShellKind.as_str(shell: ShellKind) -> str {
+    match shell {
+        .Bash => "bash",
+        .Zsh => "zsh",
+        .Fish => "fish",
+        .PowerShell => "powershell",
+        .Nushell => "nushell",
+        .Sh => "sh",
+    }
+}
+
+/// Names of the shell variables that track previously applied hook state.
+@derive(Eq, Show)
+pub struct HookStateVars {
+    /// Variable holding the path separator-joined tool paths added by the hook.
+    pub prev_tool_paths: str,
+    /// Variable holding the JSON-encoded map of prior managed environment values.
+    pub prev_managed_env: str,
+}
+
+/// Returns the default `vget` tracking variables (`__VGET_PREV_TOOL_PATHS`,
+/// `__VGET_PREV_MANAGED_ENV`).
+pub fn HookStateVars.vget() -> HookStateVars {
+    HookStateVars.with_prefix("__VGET")
+}
+
+/// Returns tracking variables for a custom prefix (for example `__VH` yields
+/// `__VH_PREV_TOOL_PATHS` and `__VH_PREV_MANAGED_ENV`).
+pub fn HookStateVars.with_prefix(prefix: str) -> HookStateVars {
+    HookStateVars {
+        prev_tool_paths: "${prefix}_PREV_TOOL_PATHS",
+        prev_managed_env: "${prefix}_PREV_MANAGED_ENV",
+    }
+}
+
+/// Returns `true` when `key` is a safe, non-sensitive environment key that a
+/// shell hook may manage. `PATH` is handled separately and therefore rejected.
+pub fn is_allowed_hook_env_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 {
+        return false
+    }
+    let first = key.byte(0)
+    if !is_ascii_alpha(first) && first != '_' {
+        return false
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !is_ascii_alnum(b) && b != '_' {
+            return false
+        }
+    }
+    if eq_ascii_ignore_case(key, "PATH") {
+        return false
+    }
+    let upper = to_ascii_upper(key)
+    if upper.starts_with("LD_") || upper.starts_with("DYLD_") {
+        return false
+    }
+    match upper {
+        "PROMPT_COMMAND"
+        | "BASH_ENV"
+        | "ENV"
+        | "IFS"
+        | "PS4"
+        | "ZDOTDIR"
+        | "SHELLOPTS"
+        | "BASHOPTS"
+        | "CDPATH"
+        | "GLOBIGNORE"
+        | "FPATH"
+        | "PERL5OPT"
+        | "PYTHONSTARTUP"
+        | "NODE_OPTIONS"
+        | "RUBYOPT"
+        | "RUSTC_WRAPPER"
+        | "CARGO_BUILD_RUSTC_WRAPPER" => false,
+        _ => true,
+    }
+}
+
+priv fn is_valid_shell_key(key: str) -> bool {
+    eq_ascii_ignore_case(key, "PATH") || is_allowed_hook_env_key(key)
+}
+
+/// One environment mutation emitted by a shell activation diff.
+@derive(Eq, Show)
+pub enum ShellEnvOp {
+    /// Set an environment variable to `value`.
+    Set { key: str, value: str },
+    /// Unset an environment variable.
+    Unset { key: str },
+}
+
+/// Ordered, shell-renderable environment mutations.
+@derive(Eq, Show)
+pub struct ShellEnvDiff {
+    priv ops_list: Vec<ShellEnvOp>,
+}
+
+/// Creates an empty [[ShellEnvDiff]].
+pub fn ShellEnvDiff.new() -> ShellEnvDiff {
+    ShellEnvDiff { ops_list: [] }
+}
+
+/// Creates an empty default [[ShellEnvDiff]].
+pub fn ShellEnvDiff.default() -> ShellEnvDiff {
+    ShellEnvDiff.new()
+}
+
+/// Returns `true` when no operations are queued.
+pub fn ShellEnvDiff.is_empty(diff: ShellEnvDiff) -> bool {
+    diff.ops_list.is_empty()
+}
+
+/// Returns the queued operations in emission order.
+pub fn ShellEnvDiff.ops(diff: ShellEnvDiff) -> [ShellEnvOp] {
+    diff.ops_list.view_of()
+}
+
+/// Appends a `Set` operation after validating `key` and `value`.
+pub fn ShellEnvDiff.set(mut diff: ShellEnvDiff, key: str, value: str) fails { vaelget.core.CoreError } {
+    validate_shell_key(key)?
+    validate_shell_value(value)?
+    diff.ops_list.push(ShellEnvOp.Set {
+        key: key.clone(),
+        value: value.clone(),
+    })
+}
+
+/// Appends an `Unset` operation after validating `key`.
+pub fn ShellEnvDiff.unset(mut diff: ShellEnvDiff, key: str) fails { vaelget.core.CoreError } {
+    validate_shell_key(key)?
+    diff.ops_list.push(ShellEnvOp.Unset { key: key.clone() })
+}
+
+/// Renders the diff as a structured JSON delta for Nushell hooks.
+///
+/// The output is always valid JSON of the form `{"set":{...},"unset":[...]}`.
+/// `PATH` (matched case-insensitively) is encoded as an array of path strings
+/// with empty segments preserved so Nushell's `load-env` assigns a native list
+/// to `$env.PATH`.
+pub fn ShellEnvDiff.to_nushell_json(
+    diff: ShellEnvDiff,
+    target_os: vaelget.core.TargetOs,
+) -> str fails { vaelget.core.CoreError } {
+    let sep = target_path_separator(target_os)
+    let set_map: Map<str, ShellJsonSetValue> = Map.new()
+    let unset_keys: Vec<str> = []
+
+    for op in diff.ops_list {
+        match op {
+            .Set { key, value } => {
+                if eq_ascii_ignore_case(key, "PATH") {
+                    let parts = value.split(sep)
+                    set_map.insert("PATH", ShellJsonSetValue.List { items: parts })
+                } else {
+                    set_map.insert(key.clone(), ShellJsonSetValue.Text { value: value.clone() })
+                }
+            },
+            .Unset { key } => unset_keys.push(key.clone()),
+        }
+    }
+
+    let set_keys = sorted_keys(set_map.keys_view())
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.key("set")
+        w.object { mut w =>
+            for k in set_keys {
+                if set_map.lookup(k) is .Some(val) {
+                    w.key(k)
+                    match val {
+                        .Text { value } => w.str(value),
+                        .List { items } => {
+                            w.array { mut w =>
+                                for part in items {
+                                    w.str(part)
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        w.key("unset")
+        w.array { mut w =>
+            for k in unset_keys {
+                w.str(k)
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Renders the diff as shell statements for `shell`.
+pub fn ShellEnvDiff.render(diff: ShellEnvDiff, shell: ShellKind) -> str {
+    let out: str = ""
+    for op in diff.ops_list {
+        match op {
+            .Set { key, value } => match shell {
+                .Bash | .Zsh | .Sh => {
+                    let q = posix_quote(value)
+                    out.push("export $key=$q\n")
+                },
+                .Fish => {
+                    if eq_ascii_ignore_case(key, "PATH") {
+                        let sep = host_path_separator()
+                        out.push("set -gx PATH")
+                        for part in value.split(sep) {
+                            if !part.is_empty() {
+                                out.push(" ")
+                                out.push(fish_quote(part))
+                            }
+                        }
+                        out.push("\n")
+                    } else {
+                        let q = fish_quote(value)
+                        out.push("set -gx $key $q\n")
+                    }
+                },
+                .PowerShell => {
+                    let q = powershell_quote(value)
+                    out.push("$$env:$key = $q\n")
+                },
+                .Nushell => {
+                    if eq_ascii_ignore_case(key, "PATH") {
+                        let sep = host_path_separator()
+                        let items: Vec<str> = []
+                        for part in value.split(sep) {
+                            if !part.is_empty() {
+                                items.push(json_nu_string(part))
+                            }
+                        }
+                        let joined = std.text.join(items, ", ")
+                        out.push("$$env.PATH = [$joined]\n")
+                    } else {
+                        let q = json_nu_string(value)
+                        out.push("$$env.$key = $q\n")
+                    }
+                },
+            },
+            .Unset { key } => match shell {
+                .Bash | .Zsh | .Sh => out.push("unset $key\n"),
+                .Fish => out.push("set -e $key\n"),
+                .PowerShell => out.push("Remove-Item Env:$key -ErrorAction SilentlyContinue\n"),
+                .Nushell => out.push("hide-env $key\n"),
+            },
+        }
+    }
+    out
+}
+
+priv enum ShellJsonSetValue {
+    Text { value: str },
+    List { items: Vec<str> },
+}
+
+priv fn validate_shell_key(key: str) fails { vaelget.core.CoreError } {
+    if !is_valid_shell_key(key) {
+        fail vaelget.core.CoreError.InvalidIdentity {
+            message: "invalid or forbidden shell environment key",
+        }
+    }
+}
+
+priv fn validate_shell_value(value: str) fails { vaelget.core.CoreError } {
+    if has_control_chars(value) {
+        fail vaelget.core.CoreError.InvalidIdentity {
+            message: "shell environment value contains control characters",
+        }
+    }
+}
+
+priv fn posix_quote(value: str) -> str {
+    let escaped = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+priv fn fish_quote(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    "'$escaped'"
+}
+
+priv fn powershell_quote(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 2)
+    out.push_byte('\'')
+    let i: u64 = 0
+    loop {
+        if i >= value.len() {
+            break
+        }
+        let d = std.text.decode_char(value, i)
+        let slice = value[i..i + d.len]
+        i += d.len
+        if is_ps_single_quote(d.c) {
+            out.push_str(slice)
+        }
+        out.push_str(slice)
+    }
+    out.push_byte('\'')
+    out.to_str() catch {
+        std.Malformed {} => "''",
+    }
+}
+
+priv fn json_nu_string(value: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(value)
+    w.finish()
+}
+
+priv fn host_path_separator() -> str {
+    if vaelget.core.TargetOs.current() == .Windows { ";" } else { ":" }
+}
+
+priv fn target_path_separator(target_os: vaelget.core.TargetOs) -> str {
+    if target_os == .Windows { ";" } else { ":" }
+}
+
+priv fn path_entry_matches(entry: str, previous: str, target_os: vaelget.core.TargetOs) -> bool {
+    if target_os == .Windows {
+        eq_ascii_ignore_case(entry, previous)
+    } else {
+        entry == previous
+    }
+}
+
+priv fn env_value(
+    env: Map<str, str>,
+    key: str,
+    target_os: vaelget.core.TargetOs,
+) -> Option<str> {
+    if target_os == .Windows {
+        for k in env.keys_view() {
+            if eq_ascii_ignore_case(k, key) {
+                return env.lookup(k)
+            }
+        }
+        .None
+    } else {
+        env.lookup(key)
+    }
+}
+
+priv fn canonical_env_key(
+    env: Map<str, str>,
+    key: str,
+    target_os: vaelget.core.TargetOs,
+) -> str {
+    if target_os == .Windows {
+        for k in env.keys_view() {
+            if eq_ascii_ignore_case(k, key) {
+                return k.clone()
+            }
+        }
+    }
+    key.clone()
+}
+
+priv fn remove_env_key(mut env: Map<str, str>, key: str, target_os: vaelget.core.TargetOs) {
+    if target_os == .Windows {
+        let found: Option<str> = .None
+        for k in env.keys_view() {
+            if eq_ascii_ignore_case(k, key) {
+                found = .Some(k.clone())
+                break
+            }
+        }
+        if found is .Some(existing) {
+            let _ = env.remove(existing)
+        }
+    } else {
+        let _ = env.remove(key)
+    }
+}
+
+priv fn map_contains_key_os(
+    map: Map<str, str>,
+    key: str,
+    target_os: vaelget.core.TargetOs,
+) -> bool {
+    if target_os == .Windows {
+        for k in map.keys_view() {
+            if eq_ascii_ignore_case(k, key) {
+                return true
+            }
+        }
+        false
+    } else {
+        map.contains(key)
+    }
+}
+
+priv fn sorted_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn clone_env_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in src.keys_view() {
+        if src.lookup(k) is .Some(v) {
+            out.insert(k.clone(), v)
+        }
+    }
+    out
+}
+
+priv fn parse_prev_managed_env(
+    raw: Option<str>,
+    state_vars: HookStateVars,
+) -> Map<str, Option<str>> {
+    let empty: Map<str, Option<str>> = Map.new()
+    let .Some(text) = raw else { return empty }
+    let bytes = std.bytes.of_str(text)
+    let trimmed = trim_json_ws(bytes.view_of())
+    let c = std.json.Cursor.new(trimmed)
+    let ok_obj = match try c.kind() {
+        .Ok(k) => k == .Object,
+        .Err(_) => false,
+    }
+    if !ok_obj {
+        return empty
+    }
+    let parsed: Map<str, Option<str>> = Map.new()
+    loop {
+        let next_field = match try c.next_field() {
+            .Ok(f) => f,
+            .Err(_) => return Map.new(),
+        }
+        let .Some(field) = next_field else { break }
+        let key = match try field.key_str() {
+            .Ok(k) => k,
+            .Err(_) => return Map.new(),
+        }
+        let vkind = match try field.value.kind() {
+            .Ok(k) => k,
+            .Err(_) => return Map.new(),
+        }
+        let val: Option<str> = match vkind {
+            .Null => {
+                if (try field.value.as_null()).is_err() {
+                    return Map.new()
+                }
+                .None
+            },
+            .Str => match try field.value.as_str() {
+                .Ok(s) => .Some(s),
+                .Err(_) => return Map.new(),
+            },
+            _ => return Map.new(),
+        }
+        if is_allowed_hook_env_key(key)
+            && !eq_ascii_ignore_case(key, state_vars.prev_tool_paths)
+            && !eq_ascii_ignore_case(key, state_vars.prev_managed_env)
+        {
+            parsed.insert(key, val)
+        }
+    }
+    if !c.at_end() {
+        return Map.new()
+    }
+    parsed
+}
+
+priv fn encode_prev_managed_env(map: Map<str, Option<str>>) -> str {
+    let keys = sorted_keys(map.keys_view())
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        for k in keys {
+            if map.lookup(k) is .Some(val) {
+                match val {
+                    .Some(s) => w.field_str(k, s),
+                    .None => w.field_null(k),
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Computes the minimal shell diff for entering, switching, or leaving a project.
+///
+/// The previous tool paths and overridden environment values are read from
+/// `state_vars` in `current_env`, removed/restored to reconstruct the host
+/// environment, and then `resolved` is applied on top unless `deactivate` is
+/// `true` or `resolved` is `.None`. Calling this twice in the same directory
+/// yields an empty [[ShellEnvDiff]].
+pub fn compute_shell_activation_diff(
+    current_env: Map<str, str>,
+    resolved: Option<ResolvedEnv>,
+    target_os: vaelget.core.TargetOs,
+    state_vars: HookStateVars,
+    deactivate: bool,
+) -> ShellEnvDiff fails { vaelget.core.CoreError } {
+    let sep = target_path_separator(target_os)
+    let path_key = canonical_env_key(current_env, "PATH", target_os)
+    let current_path = env_value(current_env, "PATH", target_os)
+
+    let prev_paths_raw = env_value(current_env, state_vars.prev_tool_paths, target_os) ?? ""
+    let prev_path_entries: Vec<str> = []
+    if !prev_paths_raw.is_empty() {
+        for entry in prev_paths_raw.split(sep) {
+            if !entry.is_empty() {
+                prev_path_entries.push(entry.clone())
+            }
+        }
+    }
+
+    let prev_managed = parse_prev_managed_env(
+        env_value(current_env, state_vars.prev_managed_env, target_os),
+        state_vars,
+    )
+
+    // Reconstruct the host environment: remove exactly one occurrence of each
+    // previously added tool path while preserving every other segment
+    // (including empty entries and pre-existing duplicates), then restore
+    // previously overridden environment variables.
+    let cleaned_env = clone_env_map(current_env)
+    let cleaned_path_parts: Vec<str> = match current_path {
+        .Some(raw) => {
+            let parts = raw.split(sep)
+            for previous in prev_path_entries {
+                let found_idx: Option<u64> = .None
+                for i in 0..parts.len() {
+                    if path_entry_matches(parts[i], previous, target_os) {
+                        found_idx = .Some(i)
+                        break
+                    }
+                }
+                if found_idx is .Some(idx) {
+                    let next_parts: Vec<str> = []
+                    for i in 0..parts.len() {
+                        if i != idx {
+                            next_parts.push(parts[i].clone())
+                        }
+                    }
+                    parts = next_parts
+                }
+            }
+            parts
+        },
+        .None => [],
+    }
+    let cleaned_path: Option<str> = if current_path.is_some() && !cleaned_path_parts.is_empty() {
+        .Some(std.text.join(cleaned_path_parts, sep))
+    } else {
+        .None
+    }
+    match cleaned_path {
+        .Some(path) => cleaned_env.insert(path_key.clone(), path),
+        .None => remove_env_key(mut cleaned_env, "PATH", target_os),
+    }
+
+    let prev_managed_keys = sorted_keys(prev_managed.keys_view())
+    for key in prev_managed_keys {
+        if prev_managed.lookup(key) is .Some(previous) {
+            match previous {
+                .Some(old_value) => {
+                    let actual_key = canonical_env_key(cleaned_env, key, target_os)
+                    cleaned_env.insert(actual_key, old_value)
+                },
+                .None => remove_env_key(mut cleaned_env, key, target_os),
+            }
+        }
+    }
+
+    let next_managed_overrides: Map<str, str> = Map.new()
+    let next_prev_managed: Map<str, Option<str>> = Map.new()
+    let next_added: Vec<str> = []
+
+    if !deactivate {
+        if resolved is .Some(res) {
+            let applied = res.apply_to_env(cleaned_env, target_os)
+            for key in sorted_keys(applied.keys_view()) {
+                if applied.lookup(key) is .Some(value) {
+                    if !is_allowed_hook_env_key(key)
+                        || eq_ascii_ignore_case(key, state_vars.prev_tool_paths)
+                        || eq_ascii_ignore_case(key, state_vars.prev_managed_env)
+                    {
+                        continue
+                    }
+                    if env_value(cleaned_env, key, target_os) == .Some(value.clone()) {
+                        continue
+                    }
+                    next_managed_overrides.insert(key.clone(), value)
+                }
+            }
+            for entry in res.path_entries {
+                if !entry.is_empty() && !next_added.contains(entry) {
+                    next_added.push(entry.clone())
+                }
+            }
+            for key in sorted_keys(next_managed_overrides.keys_view()) {
+                let prior = env_value(cleaned_env, key, target_os)
+                next_prev_managed.insert(key.clone(), prior)
+            }
+        }
+    }
+
+    let next_path_parts: Vec<str> = []
+    for entry in next_added {
+        next_path_parts.push(entry.clone())
+    }
+    for part in cleaned_path_parts {
+        next_path_parts.push(part.clone())
+    }
+    let next_path: Option<str> = if next_path_parts.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(next_path_parts, sep))
+    }
+
+    let diff = ShellEnvDiff.new()
+
+    // 1. Restore/unset previously managed keys that are no longer overridden.
+    for key in prev_managed_keys {
+        if map_contains_key_os(next_managed_overrides, key, target_os) {
+            continue
+        }
+        if prev_managed.lookup(key) is .Some(previous) {
+            let current = env_value(current_env, key, target_os)
+            let emit_key = canonical_env_key(current_env, key, target_os)
+            match previous {
+                .Some(old_value) => {
+                    if current != .Some(old_value.clone()) {
+                        diff.set(emit_key, old_value)?
+                    }
+                },
+                .None => {
+                    if current.is_some() {
+                        diff.unset(emit_key)?
+                    }
+                },
+            }
+        }
+    }
+
+    // 2. Set newly overridden keys whose values differ from the current shell.
+    for key in sorted_keys(next_managed_overrides.keys_view()) {
+        if next_managed_overrides.lookup(key) is .Some(value) {
+            if env_value(current_env, key, target_os) != .Some(value.clone()) {
+                let emit_key = canonical_env_key(current_env, key, target_os)
+                diff.set(emit_key, value)?
+            }
+        }
+    }
+
+    // 3. Update or clear the managed-environment state variable.
+    let desired_managed_state: Option<str> = if next_prev_managed.is_empty() {
+        .None
+    } else {
+        .Some(encode_prev_managed_env(next_prev_managed))
+    }
+    let current_managed_state = env_value(current_env, state_vars.prev_managed_env, target_os)
+    match desired_managed_state {
+        .Some(desired) => {
+            if current_managed_state != .Some(desired.clone()) {
+                diff.set(state_vars.prev_managed_env, desired)?
+            }
+        },
+        .None => {
+            if current_managed_state.is_some() {
+                diff.unset(state_vars.prev_managed_env)?
+            }
+        },
+    }
+
+    // 4. Update PATH only when it differs from the current shell.
+    match (next_path, current_path) {
+        (.Some(next), .Some(current)) => {
+            if next != current {
+                diff.set(path_key, next)?
+            }
+        },
+        (.Some(next), .None) => diff.set(path_key, next)?,
+        (.None, .Some(_)) => diff.unset("PATH")?,
+        (.None, .None) => {},
+    }
+
+    // 5. Update or clear the previous-tool-paths state variable.
+    let desired_tool_state: Option<str> = if next_added.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(next_added, sep))
+    }
+    let current_tool_state = env_value(current_env, state_vars.prev_tool_paths, target_os)
+    match desired_tool_state {
+        .Some(desired) => {
+            if current_tool_state != .Some(desired.clone()) {
+                diff.set(state_vars.prev_tool_paths, desired)?
+            }
+        },
+        .None => {
+            if current_tool_state.is_some() {
+                diff.unset(state_vars.prev_tool_paths)?
+            }
+        },
+    }
+
+    diff
+}
+
+priv fn validate_hook_identifier(value: str) fails { vaelget.core.CoreError } {
+    if value.is_empty() {
+        fail vaelget.core.CoreError.InvalidIdentity {
+            message: "invalid shell hook identifier: expected [A-Za-z0-9_-]+",
+        }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            fail vaelget.core.CoreError.InvalidIdentity {
+                message: "invalid shell hook identifier: expected [A-Za-z0-9_-]+",
+            }
+        }
+    }
+}
+
+priv fn trim_leading_underscores(s: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i < s.len() && s.byte(i) == '_' {
+            i += 1
+            continue
+        }
+        break
+    }
+    s[i..s.len()].clone()
+}
+
+/// Renders a shell directory-change hook that invokes
+/// `<bin_name> shell activate <shell> --hook`.
+///
+/// When `shims_dir` is `.Some`, the hook prepends that directory to `PATH`
+/// before installing the directory hook. `ShellKind.Sh` is rejected because
+/// `sh` has no portable directory-change hook.
+pub fn render_shell_hook(
+    bin_name: str,
+    fn_prefix: str,
+    shell: ShellKind,
+    shims_dir: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    validate_hook_identifier(bin_name)?
+    validate_hook_identifier(fn_prefix)?
+    if shell == .Sh {
+        fail vaelget.core.CoreError.Unsupported {
+            op: "directory hooks are not supported for sh",
+        }
+    }
+    let hook_fn = "${fn_prefix}_hook"
+    let shell_name = shell.as_str()
+    let out = std.bytes.Bytes.new()
+    out.push_str("# $bin_name shell hook ($shell_name)\n")
+    if shims_dir is .Some(shims) {
+        match shell {
+            .Bash | .Zsh | .Sh => {
+                let shims_var = "_${fn_prefix}_shims"
+                let q = posix_quote(shims)
+                out.push_str("$shims_var=$q\n")
+                out.push_str("case \":$${PATH:-}:\" in *\":$${$shims_var}:\"*) ;; *) export PATH=\"$${$shims_var}$${PATH:+:$$PATH}\" ;; esac\n")
+                out.push_str("unset $shims_var\n")
+            },
+            .Fish => {
+                let q = fish_quote(shims)
+                out.push_str("if not contains -- $q $$PATH; set -gx PATH $q $$PATH; end\n")
+            },
+            .PowerShell => {
+                let q = powershell_quote(shims)
+                out.push_str("$$__shims = $q; if (-not (($$env:PATH -split [IO.Path]::PathSeparator) -contains $$__shims)) { $$env:PATH = if ($$env:PATH) { $$__shims + [IO.Path]::PathSeparator + $$env:PATH } else { $$__shims } }\n")
+            },
+            .Nushell => {
+                let q = json_nu_string(shims)
+                out.push_str("let __shims = $q; if not ($$__shims in $$env.PATH) { $$env.PATH = ($$env.PATH | prepend $$__shims) }\n")
+            },
+        }
+    }
+    match shell {
+        .Bash => {
+            out.push_str("$hook_fn() {\n")
+            out.push_str("  local out\n")
+            out.push_str("  out=\"$$($bin_name shell activate bash --hook 2>/dev/null)\" || return 0\n")
+            out.push_str("  [ -n \"$$out\" ] && eval \"$$out\"\n")
+            out.push_str("}\n")
+            out.push_str("case \";$${PROMPT_COMMAND:-};\" in\n")
+            out.push_str("  *\";$hook_fn;\"*) ;;\n")
+            out.push_str("  *) PROMPT_COMMAND=\"$hook_fn$${PROMPT_COMMAND:+;$$PROMPT_COMMAND}\" ;;\n")
+            out.push_str("esac\n")
+            out.push_str("$hook_fn\n")
+        },
+        .Zsh => {
+            out.push_str("autoload -Uz add-zsh-hook\n")
+            out.push_str("$hook_fn() {\n")
+            out.push_str("  local out\n")
+            out.push_str("  out=\"$$($bin_name shell activate zsh --hook 2>/dev/null)\" || return 0\n")
+            out.push_str("  [[ -n \"$$out\" ]] && eval \"$$out\"\n")
+            out.push_str("}\n")
+            out.push_str("add-zsh-hook chpwd $hook_fn\n")
+            out.push_str("$hook_fn\n")
+        },
+        .Fish => {
+            out.push_str("function $hook_fn --on-variable PWD\n")
+            out.push_str("    set -l out ($bin_name shell activate fish --hook 2>/dev/null)\n")
+            out.push_str("    test -n \"$$out\"; and eval $$out\n")
+            out.push_str("end\n")
+            out.push_str("$hook_fn\n")
+        },
+        .PowerShell => {
+            out.push_str("function global:$hook_fn {\n")
+            out.push_str("    $$out = & $bin_name shell activate powershell --hook 2>$$null | Out-String\n")
+            out.push_str("    if ($$out.Trim()) { Invoke-Expression $$out }\n")
+            out.push_str("}\n")
+            out.push_str("if (-not (Get-Variable -Scope Global -Name ${fn_prefix}_original_prompt -ErrorAction SilentlyContinue)) {\n")
+            out.push_str("    $$global:${fn_prefix}_original_prompt = $$function:prompt\n")
+            out.push_str("}\n")
+            out.push_str("if (-not $$global:${fn_prefix}_last_pwd) { $$global:${fn_prefix}_last_pwd = $$null }\n")
+            out.push_str("function global:prompt {\n")
+            out.push_str("    if ($$global:${fn_prefix}_last_pwd -ne $$PWD.Path) {\n")
+            out.push_str("        $$global:${fn_prefix}_last_pwd = $$PWD.Path\n")
+            out.push_str("        $hook_fn\n")
+            out.push_str("    }\n")
+            out.push_str("    if ($$global:${fn_prefix}_original_prompt) { & $$global:${fn_prefix}_original_prompt } else { \"PS $$PWD> \" }\n")
+            out.push_str("}\n")
+            out.push_str("$hook_fn\n")
+        },
+        .Nushell => {
+            let upper_prefix = to_ascii_upper(trim_leading_underscores(fn_prefix))
+            let sentinel = "__${upper_prefix}_HOOK_REGISTERED"
+            out.push_str("def --env $hook_fn [] {\n")
+            out.push_str("    let out = (^$bin_name shell activate nushell --hook --json | complete)\n")
+            out.push_str("    if $$out.exit_code == 0 {\n")
+            out.push_str("        let delta = ($$out.stdout | from json)\n")
+            out.push_str("        if ($$delta.set | is-not-empty) { load-env $$delta.set }\n")
+            out.push_str("        for k in $$delta.unset { hide-env -i $$k }\n")
+            out.push_str("    }\n")
+            out.push_str("}\n")
+            out.push_str("if not (\"$sentinel\" in $$env) {\n")
+            out.push_str("    $$env.config = ($$env.config | upsert hooks.env_change.PWD ($$env.config.hooks.env_change.PWD? | default [] | append {|before, after|\n")
+            out.push_str("        $hook_fn\n")
+            out.push_str("    }))\n")
+            out.push_str("    $$env.$sentinel = true\n")
+            out.push_str("}\n")
+            out.push_str("$hook_fn\n")
+        },
+        .Sh => fail vaelget.core.CoreError.Unsupported {
+            op: "directory hooks are not supported for sh",
+        },
+    }
+    out.to_str() catch {
+        std.Malformed {} => fail vaelget.core.CoreError.Installer {
+            message: "failed to encode shell hook",
+        },
+    }
+}

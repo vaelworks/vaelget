@@ -1,0 +1,677 @@
+namespace vaelget.env;
+
+// Minimal confined-filesystem helpers for managed environment resolution.
+//
+// Reads, directory listings, and removals are confined to a trusted anchor,
+// reject symlinks, and never follow a final symlink. Because `vaelget.env`
+// declares only `caps: [.Env, .Fs]` (without `std.os.Libc`), directory walks
+// validate every existing component via `std.sys.Fs.lstat` and regular-file
+// opens use `std.sys.OpenHow.ReadNonBlockNoFollow` (`O_NOFOLLOW` on POSIX,
+// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) paired with `stat_fd` and
+// `read_regular_bounded_fd` on the open descriptor.
+
+/// Returns `true` when `b` is an ASCII uppercase letter.
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+/// Returns `true` when `b` is an ASCII lowercase letter.
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+/// Returns `true` when `b` is an ASCII letter.
+priv fn is_ascii_alpha(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b)
+}
+
+/// Returns `true` when `b` is an ASCII decimal digit.
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Returns `true` when `b` is an ASCII letter or decimal digit.
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+/// Lowercases ASCII letters in `s` without touching non-ASCII bytes.
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+/// Uppercases ASCII letters in `s` without touching non-ASCII bytes.
+priv fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_lower(b) {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+/// Compares `a` and `b` for ASCII case-insensitive equality.
+priv fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if is_ascii_upper(ca) { ca + 32 } else { ca }
+        let lb = if is_ascii_upper(cb) { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `s` without leading `prefix`, or `.None` if absent.
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns `s` without trailing `suffix`, or `.None` if absent.
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `s` contains NUL or any Unicode control character.
+priv fn has_control_chars(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `st` describes a symlink (or Windows reparse point).
+pub fn is_symlink_or_reparse(st: std.sys.Stat) -> bool {
+    st.kind == .Symlink
+}
+
+/// Normalizes only macOS root-volume system aliases (`/var`, `/tmp`, `/etc`),
+/// including missing descendants.
+pub fn normalize_unix_system_root(path: str) -> str {
+    if vaelget.core.TargetOs.current() != .Macos {
+        return path.clone()
+    }
+    let aliases: Vec<str> = ["/var", "/tmp", "/etc"]
+    let actuals: Vec<str> = ["/private/var", "/private/tmp", "/private/etc"]
+    for i in 0..aliases.len() {
+        let alias = aliases[i]
+        let actual = actuals[i]
+        if path == alias {
+            return actual.clone()
+        }
+        if strip_prefix_str(path, "$alias/") is .Some(rest) {
+            return "$actual/$rest"
+        }
+    }
+    path.clone()
+}
+
+priv fn is_sep(flavor: std.path.PathFlavor, b: u8) -> bool {
+    std.path.is_sep_in(flavor, b)
+}
+
+priv fn is_windows_drive_root(path: str) -> bool {
+    path.len() == 3
+        && is_ascii_alpha(path.byte(0))
+        && path.byte(1) == ':'
+        && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+priv fn trim_trailing_seps(path: str, flavor: std.path.PathFlavor) -> str {
+    let end = path.len()
+    loop {
+        if end == 0 {
+            break
+        }
+        if end == 1 && is_sep(flavor, path.byte(0)) {
+            break
+        }
+        if flavor == .Windows && end == 3 && is_windows_drive_root(path[0..3]) {
+            break
+        }
+        if is_sep(flavor, path.byte(end - 1)) {
+            end -= 1
+            continue
+        }
+        break
+    }
+    path[0..end].clone()
+}
+
+/// Strips `base` from `target` on a component boundary, returning the relative tail.
+priv fn strip_path_prefix(base: str, target: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    if base.is_empty() {
+        return if std.path.is_abs_in(flavor, target) {
+            .None
+        } else {
+            .Some(target.clone())
+        }
+    }
+    let norm_base = trim_trailing_seps(base, flavor)
+    let norm_target = trim_trailing_seps(target, flavor)
+    if norm_base == norm_target {
+        return .Some("")
+    }
+    if norm_base == "/" {
+        return if norm_target.starts_with("/") {
+            .Some(norm_target[1..norm_target.len()].clone())
+        } else {
+            .None
+        }
+    }
+    if flavor == .Windows && norm_base.len() == 3 && is_windows_drive_root(norm_base) {
+        if norm_target.len() >= 3 && eq_ascii_ignore_case(norm_target[0..3], norm_base) {
+            return .Some(norm_target[3..norm_target.len()].clone())
+        }
+        return .None
+    }
+    if norm_target.len() > norm_base.len() {
+        let prefix_matches = if flavor == .Windows {
+            eq_ascii_ignore_case(norm_target[0..norm_base.len()], norm_base)
+        } else {
+            norm_target[0..norm_base.len()] == norm_base
+        }
+        if prefix_matches && is_sep(flavor, norm_target.byte(norm_base.len())) {
+            let idx = norm_base.len() + 1
+            loop {
+                if idx < norm_target.len() && is_sep(flavor, norm_target.byte(idx)) {
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            return .Some(norm_target[idx..norm_target.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Splits a relative path into non-empty segments, rejecting parent traversal and `.` segments.
+priv fn split_confined_relative(rel: str, err_msg: str) -> Vec<str> fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    let parts: Vec<str> = []
+    if rel.is_empty() {
+        return parts
+    }
+    let start: u64 = 0
+    for i in 0..rel.len() {
+        if is_sep(flavor, rel.byte(i)) {
+            if i > start {
+                let seg = rel[start..i].clone()
+                validate_confined_segment(seg, flavor, err_msg)?
+                parts.push(seg)
+            }
+            start = i + 1
+        }
+    }
+    if start < rel.len() {
+        let seg = rel[start..rel.len()].clone()
+        validate_confined_segment(seg, flavor, err_msg)?
+        parts.push(seg)
+    }
+    parts
+}
+
+priv fn validate_confined_segment(seg: str, flavor: std.path.PathFlavor, err_msg: str) fails { vaelget.core.CoreError } {
+    if seg == "." || seg == ".." || seg.contains("\0") {
+        fail vaelget.core.CoreError.Installer { message: err_msg.clone() }
+    }
+    if flavor == .Windows {
+        validate_windows_confined_name(seg)?
+    }
+}
+
+priv fn validate_windows_confined_name(name: str) fails { vaelget.core.CoreError } {
+    if name.is_empty()
+        || name.ends_with(".")
+        || name.ends_with(" ")
+        || name.contains("/")
+        || name.contains("\\")
+        || name.contains(":")
+        || name.contains("\0")
+    {
+        fail vaelget.core.CoreError.Installer { message: "unsafe Windows path component" }
+    }
+    let stem = match try name.find(".") {
+        .Ok(pos) => name[0..pos].clone(),
+        .Err(_) => name.clone(),
+    }
+    if vaelget.core.is_windows_reserved_device(stem.trim()) {
+        fail vaelget.core.CoreError.Installer { message: "unsafe Windows path component" }
+    }
+}
+
+priv fn check_confined_dir(anchor: str, dir: str) fails { vaelget.core.CoreError } {
+    let rel = strip_path_prefix(anchor, dir) ?? {
+        fail vaelget.core.CoreError.Installer { message: "directory escapes the trusted anchor" }
+    }
+    let _ = split_confined_relative(rel, "unsafe confined directory component")?
+}
+
+priv fn validate_single_filename(filename: str) fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains("/")
+        || filename.contains("\\")
+        || filename.contains("\0")
+    {
+        fail vaelget.core.CoreError.Installer { message: "refusing unsafe file name" }
+    }
+    if flavor == .Windows {
+        validate_windows_confined_name(filename)?
+    }
+}
+
+/// Verifies every existing component of `target` from the trusted `anchor`
+/// down to `target` is not a symlink or Windows reparse point (including
+/// `anchor` itself when it exists).
+///
+/// Missing trailing components stop the walk.
+pub fn verify_no_symlinks_from_anchor(anchor: str, target: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    verify_no_symlinks_path(.Some(anchor.clone()), target)?
+}
+
+/// Checks for symlinks and Windows reparse points at `target` and its ancestors
+/// through `root` (or only at `target` when `root` is `.None`).
+pub fn verify_no_symlinks_path(root: Option<str>, target: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if root is .Some(base) {
+        let rel = strip_path_prefix(base, target) ?? {
+            fail vaelget.core.CoreError.Installer {
+                message: "path $target escapes root $base",
+            }
+        }
+        let segments = split_confined_relative(rel, "unsafe path component in $target")?
+        let cur = base.clone()
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if is_symlink_or_reparse(st) {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing symlink root $cur",
+                    }
+                }
+            },
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail vaelget.core.io_error(err)
+                }
+                return ()
+            },
+        }
+        for seg in segments {
+            cur = std.path.join_in(flavor, cur, seg)
+            match try std.sys.Fs.lstat(cur) {
+                .Ok(st) => {
+                    if is_symlink_or_reparse(st) {
+                        fail vaelget.core.CoreError.Installer {
+                            message: "refusing to traverse symlink at $cur",
+                        }
+                    }
+                },
+                .Err(err) => {
+                    if err.kind == .NotFound {
+                        break
+                    }
+                    fail vaelget.core.io_error(err)
+                },
+            }
+        }
+        return ()
+    }
+
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            if is_symlink_or_reparse(st) {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink target $target",
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail vaelget.core.io_error(err)
+            }
+        },
+    }
+}
+
+/// Validates every existing directory component of `dir`, returning `false` if
+/// any component does not exist, or failing closed on symlinks, unsafe
+/// components, or non-directories.
+priv fn verify_dir_chain_exists(dir: str) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    let norm = normalize_unix_system_root(dir)
+    if norm.is_empty() {
+        return false
+    }
+    let cur = ""
+    let rest = norm.clone()
+    if flavor == .Windows {
+        let b = std.bytes.of_str(norm)
+        let wp = std.path.parse_win_prefix(b.view_of())
+        if wp.prefix_end > 0 {
+            let root_end = std.path.win_trim_end(b.view_of(), wp)
+            if wp.prefix_end <= norm.len() {
+                let prefix_end = if root_end > wp.prefix_end { root_end } else { wp.prefix_end }
+                cur = norm[0..prefix_end].clone()
+                rest = norm[prefix_end..norm.len()].clone()
+            }
+        } else if std.path.is_abs_in(flavor, norm) {
+            fail vaelget.core.CoreError.Installer { message: "ambiguous Windows directory path" }
+        } else {
+            cur = "."
+        }
+    } else if norm.starts_with("/") {
+        cur = "/"
+        rest = norm[1..norm.len()].clone()
+    } else {
+        cur = "."
+    }
+
+    let segments = split_confined_relative(rest, "unsafe path component")?
+    for seg in segments {
+        cur = if cur == "." { seg.clone() } else { std.path.join_in(flavor, cur, seg) }
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if is_symlink_or_reparse(st) {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing symlink in confined directory path",
+                    }
+                }
+                if st.kind != .Dir {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing non-directory in confined directory path",
+                    }
+                }
+            },
+            .Err(err) => {
+                if err.kind == .NotFound {
+                    return false
+                }
+                fail vaelget.core.io_error(err)
+            },
+        }
+    }
+    // Check final root path itself when `segments` is empty (e.g. "/" or ".").
+    if segments.is_empty() {
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if is_symlink_or_reparse(st) || st.kind != .Dir {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing non-directory or symlink in confined directory path",
+                    }
+                }
+            },
+            .Err(err) => {
+                if err.kind == .NotFound {
+                    return false
+                }
+                fail vaelget.core.io_error(err)
+            },
+        }
+    }
+    true
+}
+
+/// Like [[list_dir_filenames_confined]], but also requires `dir` to be
+/// lexically at or beneath `anchor` without parent traversal or symlinks.
+pub fn list_dir_filenames_confined_from_anchor(anchor: str, dir: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    check_confined_dir(anchor, dir)?
+    verify_no_symlinks_from_anchor(anchor, dir)?
+    list_dir_filenames_confined(dir)?
+}
+
+/// Lists the entry names directly inside `dir` without following symlinks, or
+/// returns `.None` if `dir` does not exist.
+pub fn list_dir_filenames_confined(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let dir_path = normalize_unix_system_root(dir)
+    if !verify_dir_chain_exists(dir_path)? {
+        return .None
+    }
+    match try std.sys.Fs.list(dir_path) {
+        .Ok(entries) => {
+            let names: Vec<str> = []
+            for entry in entries {
+                if entry.name != "." && entry.name != ".." {
+                    names.push(entry.name.clone())
+                }
+            }
+            .Some(names)
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .None
+            }
+            if err.kind == .NotDir {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing non-directory in confined directory listing",
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+}
+
+/// Like [[read_regular_file_confined]], but also requires `dir` to be
+/// lexically at or beneath `anchor` without parent traversal or symlinks.
+pub fn read_regular_file_confined_from_anchor(
+    anchor: str,
+    dir: str,
+    filename: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    check_confined_dir(anchor, dir)?
+    verify_no_symlinks_from_anchor(anchor, dir)?
+    read_regular_file_confined(dir, filename, max_bytes)?
+}
+
+/// Reads at most `max_bytes` from the regular file `filename` directly inside
+/// `dir`, without following symlinks, or returns `.None` if `dir` or the file
+/// does not exist.
+pub fn read_regular_file_confined(
+    dir: str,
+    filename: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    validate_single_filename(filename)?
+    let dir_path = normalize_unix_system_root(dir)
+    if !verify_dir_chain_exists(dir_path)? {
+        return .None
+    }
+    let full_path = std.path.join_in(std.path.host_flavor(), dir_path, filename)
+    match try std.sys.Fs.lstat(full_path) {
+        .Ok(st) => {
+            if is_symlink_or_reparse(st) {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink in confined file read",
+                }
+            }
+            if st.kind != .File {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing non-regular file",
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .None
+            }
+            if err.kind == .NotDir {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink in confined file read",
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+    let fd = std.sys.Fs.open(full_path, .ReadNonBlockNoFollow) catch {
+        err => {
+            if err.kind == .NotFound {
+                return .None
+            }
+            if err.kind == .NotDir || err.kind == .Invalid {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink in confined file read",
+                }
+            }
+            if err.kind is .Other { code } {
+                if code == std.os.ELOOP {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing symlink in confined file read",
+                    }
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail vaelget.core.io_error(err)
+        },
+    }
+    if is_symlink_or_reparse(st) || st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        fail vaelget.core.CoreError.Installer {
+            message: "refusing non-regular file",
+        }
+    }
+    if st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail vaelget.core.CoreError.Installer {
+            message: "confined file exceeds $max_bytes bytes",
+        }
+    }
+    let bytes_res = try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    match bytes_res {
+        .Ok(bytes) => .Some(std.bytes.Bytes.into_vec(move bytes)),
+        .Err(err) => {
+            if err.kind == .Invalid {
+                fail vaelget.core.CoreError.Installer {
+                    message: "confined file exceeds $max_bytes bytes",
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+}
+
+/// Removes a regular file `filename` directly inside `dir` (confined at or beneath
+/// `anchor`) without traversing symlinks or Windows reparse points, returning `()`
+/// if `dir` or the file does not exist.
+pub fn remove_regular_file_confined_from_anchor(
+    anchor: str,
+    dir: str,
+    filename: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    check_confined_dir(anchor, dir)?
+    verify_no_symlinks_from_anchor(anchor, dir)?
+    validate_single_filename(filename)?
+    let dir_path = normalize_unix_system_root(dir)
+    if !verify_dir_chain_exists(dir_path)? {
+        return ()
+    }
+    let full_path = std.path.join_in(std.path.host_flavor(), dir_path, filename)
+    match try std.sys.Fs.lstat(full_path) {
+        .Ok(st) => {
+            if is_symlink_or_reparse(st) {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink env file removal at $full_path",
+                }
+            }
+            if st.kind != .File {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing non-regular file removal at $full_path",
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return ()
+            }
+            if err.kind == .NotDir {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink env file removal at $full_path",
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+    let fd = std.sys.Fs.open(full_path, .ReadNonBlockNoFollow) catch {
+        err => {
+            if err.kind == .NotFound {
+                return ()
+            }
+            if err.kind == .NotDir || err.kind == .Invalid {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlink env file removal at $full_path",
+                }
+            }
+            if err.kind is .Other { code } {
+                if code == std.os.ELOOP {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "refusing symlink env file removal at $full_path",
+                    }
+                }
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(err) => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) || st.kind != .File {
+        fail vaelget.core.CoreError.Installer {
+            message: "refusing non-regular file removal at $full_path",
+        }
+    }
+    match try std.sys.Fs.remove(full_path) {
+        .Ok(_) => (),
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail vaelget.core.io_error(err)
+            }
+        },
+    }
+}

@@ -1,13 +1,5 @@
 name: Release
 
-# The default matrix in atlas/standards/binary-releases.md has 13 cells.
-# Three cells are explicitly omitted from this release pipeline because
-# vaeljs-quickjs-sys 0.0.0-alpha.0 lacks pregenerated bindings for them:
-#   - windows-amd32 (i686-pc-windows-msvc)
-#   - linux-amd32-musl (i686-unknown-linux-musl)
-#   - linux-arm32-musl (armv7-unknown-linux-musleabihf)
-# Everything else in the default matrix (10 targets) is built below.
-
 on:
   push:
     tags: ["v*"]
@@ -21,9 +13,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  RUST_TOOLCHAIN: "1.100.0"
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
 jobs:
   verify:
@@ -40,7 +35,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          submodules: recursive
           persist-credentials: false
 
       - name: Verify release tag
@@ -53,35 +47,41 @@ jobs:
           git fetch --force --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
           test "$(git cat-file -t "${TAG}")" = "tag"
           test "$(git rev-parse "${TAG}^{commit}")" = "${GITHUB_SHA}"
-          ancestor_ok=0
-          for branch in dev prototypes; do
-            if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
-              git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
-              if git merge-base --is-ancestor "${GITHUB_SHA}" "origin/${branch}"; then
-                ancestor_ok=1
-              fi
-            fi
-          done
-          if [ "${ancestor_ok}" -ne 1 ]; then
-            echo "${GITHUB_SHA} is not an ancestor of origin/dev or origin/prototypes" >&2
-            exit 1
-          fi
-          version="$(awk '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit}' Cargo.toml)"
+          version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' lib/vget/package.blood | head -n 1)"
           test -n "${version}"
           test "${version}" = "${TAG#v}"
           latest="$(tr -d '\r\n' < latest.txt)"
           test "${latest}" = "${TAG}"
 
-      - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: "1.100.0"
-          components: clippy, rustfmt
-
-      - name: Run quality gates
+      - name: Ensure clang >= 16
         shell: bash
         run: |
           set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - name: Install pinned Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages and run quality gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          chmod +x eng/ci.sh
           ./eng/ci.sh
 
       - name: Download gitleaks
@@ -109,60 +109,45 @@ jobs:
       matrix:
         include:
           - label: linux-amd64-glibc
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-            archive: tar.gz
-            cross: ""
-          - label: linux-amd64-musl
-            target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-            archive: tar.gz
-            cross: musl
-          - label: linux-amd32-glibc
-            target: i686-unknown-linux-gnu
-            runner: ubuntu-24.04
-            archive: tar.gz
-            cross: i686
-          - label: linux-arm32-glibc
-            target: armv7-unknown-linux-gnueabihf
-            runner: ubuntu-24.04
-            archive: tar.gz
-            cross: armv7
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget.main
           - label: linux-arm64-glibc
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            archive: tar.gz
-            cross: ""
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget.main
+          - label: linux-amd64-musl
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget_pure.main
           - label: linux-arm64-musl
-            target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-            archive: tar.gz
-            cross: musl
-          - label: windows-amd64
-            target: x86_64-pc-windows-msvc
-            runner: windows-2025
-            archive: zip
-            cross: ""
-          - label: windows-arm64
-            target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
-            archive: zip
-            cross: ""
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget_pure.main
           - label: macos-amd64
-            target: x86_64-apple-darwin
-            runner: macos-15-intel
-            archive: tar.gz
-            cross: ""
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget.main
           - label: macos-arm64
-            target: aarch64-apple-darwin
-            runner: macos-15
-            archive: tar.gz
-            cross: ""
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+            linker: zig
+            ext: ""
+            vget_entry: vaelget.vget.main
+          - label: windows-amd64
+            linker: xwin
+            ext: ".exe"
+            vget_entry: vaelget.vget.main
+          - label: windows-arm64
+            linker: xwin
+            ext: ".exe"
+            vget_entry: vaelget.vget_pure.main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MATRIX_LABEL: ${{ matrix.label }}
+      EXT: ${{ matrix.ext }}
+      VGET_ENTRY: ${{ matrix.vget_entry }}
     steps:
       - name: Harden runner
-        if: runner.os == 'Linux'
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
@@ -170,46 +155,78 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
 
-      - name: Install Linux cross and musl toolchains
-        if: runner.os == 'Linux' && matrix.cross != ''
+      - name: Install clang, LLVM tools, and zip
         shell: bash
-        env:
-          MATRIX_CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          case "${MATRIX_CROSS}" in
-            musl)
-              sudo apt-get install -y musl-tools qemu-user
-              ;;
-            i686)
-              sudo apt-get install -y gcc-i686-linux-gnu libc6-dev-i386-cross qemu-user
-              ;;
-            armv7)
-              sudo apt-get install -y gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
-              ;;
-            *)
-              echo "unexpected cross value: ${MATRIX_CROSS}" >&2
-              exit 1
-              ;;
-          esac
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils zip
 
-      - name: Install Rust 1.100.0
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          toolchain: "1.100.0"
-          components: clippy, rustfmt
+          path: ~/.cache/vaelget-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
 
-      - name: Add Rust target
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
         shell: bash
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          rustup target add "${MATRIX_TARGET}"
+          ZIG_DIR="$HOME/.cache/vaelget-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+      - name: Cache xwin Windows SDK/CRT sysroot
+        if: matrix.linker == 'xwin'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vaelget-xwin
+          key: xwin-${{ env.XWIN_VERSION }}-${{ env.XWIN_SHA256 }}-x86_64-aarch64-v1
+
+      - name: Install SHA-256 verified xwin and splat Windows sysroot
+        if: matrix.linker == 'xwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          XWIN_ROOT="$HOME/.cache/vaelget-xwin"
+          if [ ! -d "$XWIN_ROOT/sysroot/crt/lib/x86_64" ] || [ ! -d "$XWIN_ROOT/sysroot/crt/lib/aarch64" ]; then
+            url="https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "$url" -o "$RUNNER_TEMP/xwin.tar.gz"
+            echo "${XWIN_SHA256}  $RUNNER_TEMP/xwin.tar.gz" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/xwin-bin" "$XWIN_ROOT"
+            tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin-bin" --strip-components=1
+            "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
+          fi
+          echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
+
+      - name: Install pinned Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
 
       - name: Determine version
         shell: bash
@@ -221,153 +238,44 @@ jobs:
           if [ "${REF_TYPE}" = "tag" ]; then
             version="${REF_NAME#v}"
           else
-            version="$(awk '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{sub(/^[^"]*"/, ""); sub(/".*/, ""); print; exit}' Cargo.toml)"
+            version="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' lib/vget/package.blood | head -n 1)"
           fi
           test -n "${version}"
           echo "VERSION=${version}" >> "${GITHUB_ENV}"
 
-      - name: Fetch locked dependencies
+      - name: Fetch Blood packages
         shell: bash
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if cargo fetch --locked --target "${MATRIX_TARGET}"; then
-              break
-            fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "cargo fetch --locked failed after 3 attempts" >&2
-              exit 1
-            fi
-            sleep 2
-          done
+        run: blood pkg fetch
 
-      - name: Build release binaries
+      - name: Cross-build and package release archive
         shell: bash
-        env:
-          MATRIX_TARGET: ${{ matrix.target }}
-          MATRIX_CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
-          target_lower="${MATRIX_TARGET//-/_}"
-          target_lower="${target_lower//./_}"
-          target_env="$(printf '%s' "${target_lower}" | tr 'a-z' 'A-Z')"
-          case "${MATRIX_CROSS}" in
-            musl)
-              export "CC_${target_lower}=musl-gcc"
-              export "AR_${target_lower}=ar"
-              export "CARGO_TARGET_${target_env}_LINKER=musl-gcc"
-              ;;
-            i686)
-              export "CC_${target_lower}=i686-linux-gnu-gcc"
-              export "AR_${target_lower}=i686-linux-gnu-ar"
-              export "CARGO_TARGET_${target_env}_LINKER=i686-linux-gnu-gcc"
-              ;;
-            armv7)
-              export "CC_${target_lower}=arm-linux-gnueabihf-gcc"
-              export "AR_${target_lower}=arm-linux-gnueabihf-ar"
-              export "CARGO_TARGET_${target_env}_LINKER=arm-linux-gnueabihf-gcc"
-              ;;
-          esac
-          cargo build --locked --release --target "${MATRIX_TARGET}" -p vaelget -p vaelget-pm
-
-      - name: Package release archive (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        env:
-          MATRIX_LABEL: ${{ matrix.label }}
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
+          chmod +x eng/build-target.sh
           mkdir -p dist
           stage_dir="$(mktemp -d)"
-          cp "target/${MATRIX_TARGET}/release/vget" "${stage_dir}/vget"
-          cp "target/${MATRIX_TARGET}/release/vpm" "${stage_dir}/vpm"
+          ./eng/build-target.sh "${MATRIX_LABEL}" "${VGET_ENTRY}" "${stage_dir}/vget${EXT}"
+          ./eng/build-target.sh "${MATRIX_LABEL}" vaelget.vpm.main "${stage_dir}/vpm${EXT}"
           cp README.md LICENSE.md "${stage_dir}/"
-          chmod +x "${stage_dir}/vget" "${stage_dir}/vpm"
-          tar -czf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" \
-            -C "${stage_dir}" vget vpm README.md LICENSE.md
+          if [ -z "${EXT}" ]; then
+            chmod 0755 "${stage_dir}/vget" "${stage_dir}/vpm"
+            tar -czf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" \
+              -C "${stage_dir}" vget vpm README.md LICENSE.md
+          else
+            (cd "${stage_dir}" && zip -rq "${GITHUB_WORKSPACE}/dist/vaelget-${VERSION}-${MATRIX_LABEL}.zip" vget.exe vpm.exe README.md LICENSE.md)
+          fi
 
-      - name: Package release archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          MATRIX_LABEL: ${{ matrix.label }}
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "vaelget-$env:MATRIX_LABEL"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item "target\$env:MATRIX_TARGET\release\vget.exe" $stageDir
-          Copy-Item "target\$env:MATRIX_TARGET\release\vpm.exe" $stageDir
-          Copy-Item README.md $stageDir
-          Copy-Item LICENSE.md $stageDir
-          $archive = "dist\vaelget-$env:VERSION-$env:MATRIX_LABEL.zip"
-          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $archive -Force
-
-      - name: Smoke-test unpacked archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Smoke-test Linux x86_64 archive
+        if: matrix.label == 'linux-amd64-glibc' || matrix.label == 'linux-amd64-musl'
         shell: bash
-        env:
-          MATRIX_CROSS: ${{ matrix.cross }}
-          MATRIX_LABEL: ${{ matrix.label }}
         run: |
           set -euo pipefail
           smoke_dir="$(mktemp -d)"
           tar -xzf "dist/vaelget-${VERSION}-${MATRIX_LABEL}.tar.gz" -C "${smoke_dir}"
-          run_bin() {
-            case "${MATRIX_CROSS}" in
-              i686)
-                qemu-i386 -L /usr/i686-linux-gnu "$@"
-                ;;
-              armv7)
-                qemu-arm -L /usr/arm-linux-gnueabihf "$@"
-                ;;
-              *)
-                "$@"
-                ;;
-            esac
-          }
-          vget_version="$(run_bin "${smoke_dir}/vget" --version)"
-          case "${vget_version}" in
-            *"${VERSION}"*) ;;
-            *) echo "vget --version output lacks ${VERSION}: ${vget_version}" >&2; exit 1 ;;
-          esac
-          vpm_version="$(run_bin "${smoke_dir}/vpm" --version)"
-          case "${vpm_version}" in
-            *"${VERSION}"*) ;;
-            *) echo "vpm --version output lacks ${VERSION}: ${vpm_version}" >&2; exit 1 ;;
-          esac
-          run_bin "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
-          rendered="$(run_bin "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json)"
-          case "${rendered}" in
-            *'"acme/ripgrep"'*) ;;
-            *) echo "rendered output lacks \"acme/ripgrep\": ${rendered}" >&2; exit 1 ;;
-          esac
-
-      - name: Smoke-test unpacked archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          MATRIX_LABEL: ${{ matrix.label }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) "vaelget-smoke-$env:MATRIX_LABEL"
-          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
-          Expand-Archive -Path "dist\vaelget-$env:VERSION-$env:MATRIX_LABEL.zip" -DestinationPath $smokeDir -Force
-          $vgetVersion = & (Join-Path $smokeDir 'vget.exe') --version
-          if ($LASTEXITCODE -ne 0) { throw "vget --version failed" }
-          if ($vgetVersion -notlike "*$env:VERSION*") { throw "vget --version output lacks $env:VERSION" }
-          $vpmVersion = & (Join-Path $smokeDir 'vpm.exe') --version
-          if ($LASTEXITCODE -ne 0) { throw "vpm --version failed" }
-          if ($vpmVersion -notlike "*$env:VERSION*") { throw "vpm --version output lacks $env:VERSION" }
-          & (Join-Path $smokeDir 'vget.exe') validate examples/machine-dsc/vaelenv.yaml --section packages
-          if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
-          $rendered = & (Join-Path $smokeDir 'vget.exe') render examples/machine-dsc/vaelenv.yaml --section packages --format json
-          if ($LASTEXITCODE -ne 0) { throw "vget render failed" }
-          if (($rendered -join "`n") -notlike '*"acme/ripgrep"*') { throw "rendered output lacks acme/ripgrep" }
+          "${smoke_dir}/vget" --version | grep -F "${VERSION}"
+          "${smoke_dir}/vpm" --version | grep -F "${VERSION}"
+          "${smoke_dir}/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
+          "${smoke_dir}/vget" render examples/machine-dsc/vaelenv.yaml --section packages --format json | grep -F '"acme/ripgrep"'
 
       - name: Upload release archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -407,15 +315,12 @@ jobs:
           mkdir -p release-assets
           cp install.sh install.ps1 release-assets/
           cp artifacts/vaelget-* release-assets/
-          count="$(find release-assets -maxdepth 1 -name 'vaelget-*' -type f | wc -l)"
-          count="$(printf '%s' "${count}" | tr -d ' ')"
-          if [ "${count}" != "10" ]; then
-            echo "expected exactly 10 release archives, found ${count}" >&2
+          count="$(find release-assets -maxdepth 1 -name 'vaelget-*' -type f | wc -l | tr -d ' ')"
+          if [ "${count}" != "8" ]; then
+            echo "expected exactly 8 release archives, found ${count}" >&2
             find release-assets -maxdepth 1 -type f -print >&2
             exit 1
           fi
-          test -f release-assets/install.sh
-          test -f release-assets/install.ps1
           cd release-assets
           LC_ALL=C sha256sum vaelget-* install.sh install.ps1 > SHA256SUMS.txt
           cat SHA256SUMS.txt

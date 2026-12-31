@@ -1,0 +1,234 @@
+namespace vaelget.installer;
+
+/// Serializable Windows ACL grant stored inside [[PermissionSnapshot]].
+@derive(Eq, Show, std.Json)
+pub struct WindowsAclGrantSnapshot {
+    pub principal: str,
+    pub access: str,
+}
+
+/// Serializable Windows ACL specification stored inside [[PermissionSnapshot]].
+@derive(Eq, Show, std.Json)
+pub struct WindowsAclSnapshot {
+    pub protected: bool,
+    pub grants: Vec<WindowsAclGrantSnapshot>,
+}
+
+/// Snapshot recorded in `installed_artifacts` (`kind = "perm"`) before modifying
+/// permissions so rollback and uninstall restore exact prior modes.
+@derive(Eq, Show, std.Json)
+pub struct PermissionSnapshot {
+    pub path: str,
+    pub prev_unix_mode: Option<u32>,
+    pub prev_readonly: bool,
+    pub windows_acl: Option<WindowsAclSnapshot>,
+}
+
+/// Parameters for applying bounded permissions to an owned package-private path.
+@derive(Eq, Show)
+pub struct PermissionRequest {
+    pub root: vaelget.core.SafeRoot,
+    pub root_dir: str,
+    pub rel_path: str,
+    pub preset: Option<vaelget.manifest.PermissionPreset>,
+    pub unix_mode: Option<u32>,
+    pub windows_acl: Option<vaelget.manifest.WindowsAclSpec>,
+    pub recursive: bool,
+}
+
+/// Maps a portable [[vaelget.manifest.PermissionPreset]] to a POSIX mode bitmask.
+pub fn preset_to_unix_mode(preset: vaelget.manifest.PermissionPreset, is_dir: bool) -> u32 {
+    match (preset, is_dir) {
+        (.Private, true) => 0o700u32,
+        (.Private, false) => 0o600u32,
+        (.ReadOnly, true) => 0o555u32,
+        (.ReadOnly, false) => 0o444u32,
+        (.PrivateReadOnly, true) => 0o500u32,
+        (.PrivateReadOnly, false) => 0o400u32,
+        (.Standard, true) => 0o755u32,
+        (.Standard, false) => 0o644u32,
+    }
+}
+
+/// Validates a structured Windows ACL specification before recording or applying it.
+pub fn validate_windows_acl(spec: vaelget.manifest.WindowsAclSpec) fails { vaelget.core.CoreError } {
+    if spec.grants.is_empty() {
+        fail installer_err("windows_acl must declare at least one grant")
+    }
+    let has_owner_or_system = false
+    for grant in spec.grants {
+        match grant.principal {
+            .CurrentUser | .Administrators | .System => { has_owner_or_system = true },
+            .Users => {},
+        }
+    }
+    if spec.protected && !has_owner_or_system {
+        fail installer_err("protected windows_acl must grant access to current_user, administrators, or system")
+    }
+}
+
+/// Converts a manifest `WindowsAclSpec` into a JSON-serializable snapshot.
+pub fn snapshot_windows_acl(spec: vaelget.manifest.WindowsAclSpec) -> WindowsAclSnapshot {
+    let grants: Vec<WindowsAclGrantSnapshot> = []
+    for g in spec.grants {
+        grants.push(WindowsAclGrantSnapshot {
+            principal: g.principal.as_str(),
+            access: g.access.as_str(),
+        })
+    }
+    WindowsAclSnapshot {
+        protected: spec.protected,
+        grants: grants,
+    }
+}
+
+/// Applies bounded permissions on `req.rel_path` (and optionally owned descendants
+/// when `recursive` is `true`), enforcing:
+/// 1. `req.root` is package-private.
+/// 2. Target and any recursive descendants are owned (`owned_paths`) and symlink-free.
+/// 3. Hardlinked regular files (`nlink > 1`) are rejected.
+pub fn apply_permissions(
+    req: PermissionRequest,
+    owned_paths: Set<str>,
+) -> Vec<PermissionSnapshot> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !req.root.is_package_private() {
+        let root_name = req.root.as_str()
+        fail installer_err("set_permissions forbidden on shared root $root_name")
+    }
+    if req.windows_acl is .Some(acl) {
+        validate_windows_acl(acl)?
+    }
+    if req.unix_mode is .Some(mode) {
+        if (mode & 0o7000u32) != 0u32 {
+            fail installer_err("set_permissions forbids setuid/setgid/sticky bits")
+        }
+    }
+
+    let target = if req.rel_path == "." {
+        req.root_dir.clone()
+    } else {
+        std.path.join(req.root_dir, req.rel_path)
+    }
+    verify_no_symlinks_path(.Some(req.root_dir.clone()), target)?
+
+    let st = std.sys.Fs.lstat(target) catch {
+        err => fail installer_err("set_permissions target $target missing: ${std.text.show(err)}"),
+    }
+    if is_symlink_or_reparse(st) {
+        fail installer_err("refusing set_permissions on symlink $target")
+    }
+
+    let targets: Vec<(str, bool)> = []
+    if req.recursive && st.kind is .Dir {
+        collect_owned_tree(target, owned_paths, mut targets)?
+    } else {
+        ensure_owned(target, owned_paths)?
+        targets.push((target, st.kind is .Dir))
+    }
+
+    let snapshots: Vec<PermissionSnapshot> = []
+    for (item_path, is_dir) in targets {
+        let snap = apply_single(
+            item_path,
+            is_dir,
+            req.preset,
+            req.unix_mode,
+            req.windows_acl,
+        )?
+        snapshots.push(snap)
+    }
+    snapshots
+}
+
+priv fn ensure_owned(path: str, owned_paths: Set<str>) fails { vaelget.core.CoreError } {
+    if !owned_paths.contains(path) {
+        fail installer_err("refusing set_permissions on unowned path $path")
+    }
+}
+
+priv fn collect_owned_tree(
+    dir: str,
+    owned_paths: Set<str>,
+    mut out: Vec<(str, bool)>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    ensure_owned(dir, owned_paths)?
+    let entries = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let p = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.lstat(p) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing symlink inside set_permissions tree: $p")
+        }
+        if st.kind is .Dir {
+            collect_owned_tree(p, owned_paths, mut out)?
+        } else if st.kind is .File {
+            ensure_owned(p, owned_paths)?
+            out.push((p, false))
+        }
+    }
+    // Push directory AFTER children so bottom-up / top-down handling stays explicit.
+    out.push((dir.clone(), true))
+}
+
+priv fn apply_single(
+    path: str,
+    is_dir: bool,
+    preset: Option<vaelget.manifest.PermissionPreset>,
+    unix_mode: Option<u32>,
+    windows_acl: Option<vaelget.manifest.WindowsAclSpec>,
+) -> PermissionSnapshot needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) {
+        fail installer_err("refusing set_permissions on symlink $path")
+    }
+    if !is_dir && st.nlink > 1 {
+        fail installer_err("refusing set_permissions on hardlinked file $path (nlink=${st.nlink})")
+    }
+    let prev_mode_raw = st.mode.to_u32() & 0o7777u32
+    let prev_unix_mode: Option<u32> = if st.mode != 0u16 { .Some(prev_mode_raw) } else { .None }
+    let prev_readonly = (prev_mode_raw & 0o222u32) == 0u32 && st.mode != 0u16
+
+    let target_mode: Option<u32> = match unix_mode {
+        .Some(explicit) => .Some(explicit & 0o777u32),
+        .None => match preset {
+            .Some(p) => .Some(preset_to_unix_mode(p, is_dir)),
+            .None => Option.None,
+        },
+    }
+    if target_mode is .Some(m) {
+        set_path_mode_nofollow(path, m)?
+    }
+
+    let acl_snap: Option<WindowsAclSnapshot> = match windows_acl {
+        .Some(spec) => .Some(snapshot_windows_acl(spec)),
+        .None => .None,
+    }
+    PermissionSnapshot {
+        path: path.clone(),
+        prev_unix_mode: prev_unix_mode,
+        prev_readonly: prev_readonly,
+        windows_acl: acl_snap,
+    }
+}
+
+/// Restores a recorded [[PermissionSnapshot]] without following symlinks.
+pub fn restore_permission_snapshot(
+    snap: PermissionSnapshot,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let Ok(st) = (try std.sys.Fs.lstat(snap.path)) else { return }
+    if is_symlink_or_reparse(st) {
+        fail installer_err("refusing permission restore on symlink ${snap.path}")
+    }
+    if snap.prev_unix_mode is .Some(mode) {
+        set_path_mode_nofollow(snap.path, mode)?
+    } else if !snap.prev_readonly {
+        ensure_removable_permissions(snap.path)
+    }
+}

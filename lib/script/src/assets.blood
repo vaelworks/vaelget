@@ -1,0 +1,2308 @@
+namespace vaelget.script;
+
+/// Embedded installer lifecycle SDK module exposed as `"vaelget:sdk"` / `"vaelget:internal"`.
+pub const SDK_JS: str = r##"import { getContextJson } from "vaelget:internal";
+
+// Capture primordials before any package script executes to resist prototype pollution.
+const hasOwn = Object.hasOwn;
+const freeze = Object.freeze;
+const createNull = () => Object.create(null);
+const objectKeys = Object.keys;
+const isArray = Array.isArray;
+const jsonStringify = JSON.stringify;
+const jsonParse = JSON.parse;
+const pushArray = Array.prototype.push;
+const mapArray = Array.prototype.map;
+const joinArray = Array.prototype.join;
+
+const rawContext = getContextJson();
+const parsedContext = jsonParse(rawContext);
+
+const frozenVars = createNull();
+if (parsedContext.vars && typeof parsedContext.vars === "object") {
+  for (const key of Object.keys(parsedContext.vars)) {
+    frozenVars[key] = String(parsedContext.vars[key]);
+  }
+}
+
+export const context = freeze({
+  packageId: parsedContext.package_id,
+  version: parsedContext.version,
+  name: parsedContext.name,
+  os: parsedContext.os,
+  arch: parsedContext.arch,
+  scope: parsedContext.scope,
+  stagingFiles: freeze(
+    isArray(parsedContext.staging_files)
+      ? mapArray.call(parsedContext.staging_files, (v) => String(v))
+      : [],
+  ),
+  vars: freeze(frozenVars),
+});
+
+const actions = [];
+
+function own(obj, key) {
+  return obj !== null && typeof obj === "object" && hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function assertString(value, field) {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new TypeError(`${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function stringList(val) {
+  if (!isArray(val)) return [];
+  return mapArray.call(val, (v) => String(v));
+}
+
+function cloneNullValue(value) {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (isArray(value)) {
+    const out = [];
+    for (let i = 0; i < value.length; i++) {
+      pushArray.call(out, cloneNullValue(value[i]));
+    }
+    return freeze(out);
+  }
+  const cloned = createNull();
+  const keys = objectKeys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const prop = value[key];
+    if (prop !== undefined) {
+      cloned[key] = cloneNullValue(prop);
+    }
+  }
+  return freeze(cloned);
+}
+
+function record(obj) {
+  pushArray.call(actions, cloneNullValue(obj));
+}
+
+export function mkdir(root, path) {
+  record({
+    action: "create_dir",
+    root: assertString(root, "root"),
+    path: assertString(path, "path"),
+  });
+}
+
+export function copyFile(src, root, dest, opts) {
+  record({
+    action: "copy_file",
+    src: assertString(src, "src"),
+    root: assertString(root, "root"),
+    dest: assertString(dest, "dest"),
+    executable: Boolean(own(opts, "executable")),
+    overwrite: Boolean(own(opts, "overwrite")),
+  });
+}
+
+export function copyDir(src, root, dest, opts) {
+  record({
+    action: "copy_dir",
+    src: assertString(src, "src"),
+    root: assertString(root, "root"),
+    dest: assertString(dest, "dest"),
+    overwrite: Boolean(own(opts, "overwrite")),
+    allow_relative_symlinks: Boolean(own(opts, "allowRelativeSymlinks")),
+  });
+}
+
+export function writeFile(root, dest, content, opts) {
+  if (typeof content !== "string") {
+    throw new TypeError("content must be a string");
+  }
+  record({
+    action: "write_file",
+    root: assertString(root, "root"),
+    dest: assertString(dest, "dest"),
+    content,
+    executable: Boolean(own(opts, "executable")),
+    overwrite: Boolean(own(opts, "overwrite")),
+  });
+}
+
+export function writeConfig(dest, content, opts) {
+  writeFile("config", dest, content, opts);
+}
+
+// Accepts `<rel>`, `tmp:<rel>`, or `app:<rel>` (trampoline shim into SafeRoot::App).
+export function installBin(src, name) {
+  const entry = {
+    action: "install_bin",
+    src: assertString(src, "src"),
+  };
+  if (name !== undefined && name !== null) {
+    entry.name = assertString(name, "name");
+  }
+  record(entry);
+}
+
+export function installFont(src, name) {
+  const entry = {
+    action: "install_font",
+    src: assertString(src, "src"),
+  };
+  if (name !== undefined && name !== null) {
+    entry.name = assertString(name, "name");
+  }
+  record(entry);
+}
+
+export function installIcon(src, name, size) {
+  const entry = {
+    action: "install_icon",
+    src: assertString(src, "src"),
+    name: assertString(name, "name"),
+  };
+  if (size !== undefined && size !== null) {
+    entry.size = assertString(size, "size");
+  }
+  record(entry);
+}
+
+export function installDesktopIcon(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("installDesktopIcon requires an options object");
+  }
+  const entry = {
+    action: "install_desktop_icon",
+    name: assertString(own(opts, "name"), "name"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    categories: stringList(own(opts, "categories")),
+    terminal: Boolean(own(opts, "terminal")),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const comment = own(opts, "comment");
+  if (comment !== undefined && comment !== null) entry.comment = assertString(comment, "comment");
+  record(entry);
+}
+
+export function installMenuEntry(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("installMenuEntry requires an options object");
+  }
+  const entry = {
+    action: "install_menu_entry",
+    name: assertString(own(opts, "name"), "name"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    categories: stringList(own(opts, "categories")),
+    terminal: Boolean(own(opts, "terminal")),
+    mime_types: stringList(own(opts, "mimeTypes")),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const comment = own(opts, "comment");
+  if (comment !== undefined && comment !== null) entry.comment = assertString(comment, "comment");
+  record(entry);
+}
+
+export function registerFileExtension(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("registerFileExtension requires an options object");
+  }
+  const entry = {
+    action: "register_file_extension",
+    extension: assertString(own(opts, "extension"), "extension"),
+    mime_type: assertString(own(opts, "mimeType"), "mimeType"),
+    app_name: assertString(own(opts, "appName"), "appName"),
+    exec: assertString(own(opts, "exec"), "exec"),
+  };
+  const icon = own(opts, "icon");
+  if (icon !== undefined && icon !== null) entry.icon = assertString(icon, "icon");
+  const description = own(opts, "description");
+  if (description !== undefined && description !== null) {
+    entry.description = assertString(description, "description");
+  }
+  record(entry);
+}
+
+export function extractArchive(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("extractArchive requires an options object");
+  }
+  const strip = own(opts, "stripComponents");
+  const entry = {
+    action: "extract_archive",
+    src: assertString(own(opts, "src"), "src"),
+    format: assertString(own(opts, "format"), "format"),
+    root: assertString(own(opts, "root"), "root"),
+    dest: assertString(own(opts, "dest"), "dest"),
+    strip_components: typeof strip === "number" ? strip : 0,
+    members: stringList(own(opts, "members")),
+    overwrite: Boolean(own(opts, "overwrite")),
+    allow_relative_symlinks: Boolean(own(opts, "allowRelativeSymlinks")),
+  };
+  const sha = own(opts, "sha256");
+  if (sha !== undefined && sha !== null) entry.sha256 = assertString(sha, "sha256");
+  record(entry);
+}
+
+export function setPermissions(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("setPermissions requires an options object");
+  }
+  const entry = {
+    action: "set_permissions",
+    root: assertString(own(opts, "root"), "root"),
+    path: assertString(own(opts, "path"), "path"),
+    recursive: Boolean(own(opts, "recursive")),
+  };
+  const preset = own(opts, "preset");
+  if (preset !== undefined && preset !== null) entry.preset = assertString(preset, "preset");
+  const unixMode = own(opts, "unixMode");
+  if (typeof unixMode === "number") entry.unix_mode = unixMode;
+  const winAcl = own(opts, "windowsAcl");
+  if (winAcl && typeof winAcl === "object") {
+    const rawGrants = own(winAcl, "grants");
+    const grants = isArray(rawGrants)
+      ? mapArray.call(rawGrants, (g) => ({
+          principal: assertString(own(g, "principal"), "principal"),
+          access: assertString(own(g, "access"), "access"),
+        }))
+      : [];
+    entry.windows_acl = {
+      protected: Boolean(own(winAcl, "protected")),
+      grants,
+    };
+  }
+  record(entry);
+}
+
+function buildTrigger(opts, fnName) {
+  const trigger = own(opts, "trigger");
+  if (!trigger || typeof trigger !== "object") {
+    throw new TypeError(`${fnName} requires trigger`);
+  }
+  const kind = assertString(own(trigger, "kind"), "trigger.kind");
+  if (kind === "always") {
+    return { kind: "always", keep_alive: Boolean(own(trigger, "keepAlive")) };
+  }
+  if (kind === "on_boot") {
+    return { kind: "on_boot" };
+  }
+  if (kind === "on_logon") {
+    return { kind: "on_logon" };
+  }
+  if (kind === "interval") {
+    return { kind: "interval", seconds: Number(own(trigger, "seconds")) };
+  }
+  if (kind === "daily") {
+    return {
+      kind: "daily",
+      hour: Number(own(trigger, "hour")),
+      minute: Number(own(trigger, "minute")),
+    };
+  }
+  if (kind === "weekly") {
+    return {
+      kind: "weekly",
+      weekday: Number(own(trigger, "weekday")),
+      hour: Number(own(trigger, "hour")),
+      minute: Number(own(trigger, "minute")),
+    };
+  }
+  throw new TypeError(`unsupported service trigger kind: ${kind}`);
+}
+
+function buildServiceSpec(opts, actionName, fnName) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError(`${fnName} requires an options object`);
+  }
+  const rawEnv = own(opts, "env");
+  const env = createNull();
+  if (rawEnv && typeof rawEnv === "object") {
+    for (const k of Object.keys(rawEnv)) {
+      env[k] = String(rawEnv[k]);
+    }
+  }
+  const entry = {
+    action: actionName,
+    name: assertString(own(opts, "name"), "name"),
+    description: assertString(own(opts, "description"), "description"),
+    exec: assertString(own(opts, "exec"), "exec"),
+    args: stringList(own(opts, "args")),
+    env,
+    trigger: buildTrigger(opts, fnName),
+    enable: own(opts, "enable") === undefined ? true : Boolean(own(opts, "enable")),
+    start_now: Boolean(own(opts, "startNow")),
+  };
+  const wd = own(opts, "workingDir");
+  if (wd !== undefined && wd !== null) entry.working_dir = assertString(wd, "workingDir");
+  return entry;
+}
+
+export function installService(opts) {
+  record(buildServiceSpec(opts, "install_service", "installService"));
+}
+
+export function installScheduledTask(opts) {
+  record(buildServiceSpec(opts, "install_scheduled_task", "installScheduledTask"));
+}
+
+export function killProcess(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("killProcess requires an options object");
+  }
+  const timeout = own(opts, "gracefulTimeoutMs");
+  record({
+    action: "kill_process",
+    name: assertString(own(opts, "name"), "name"),
+    graceful_timeout_ms: typeof timeout === "number" ? timeout : 5000,
+    force: Boolean(own(opts, "force")),
+  });
+}
+
+export function setRegistryValue(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("setRegistryValue requires an options object");
+  }
+  const val = own(opts, "value");
+  if (!val || typeof val !== "object") {
+    throw new TypeError("setRegistryValue requires value");
+  }
+  const valType = assertString(own(val, "type"), "value.type");
+  const rawData = own(val, "data");
+  let cleanVal;
+  if (valType === "string" || valType === "expand_string") {
+    cleanVal = { type: valType, data: String(rawData ?? "") };
+  } else if (valType === "dword" || valType === "qword") {
+    cleanVal = { type: valType, data: Number(rawData) };
+  } else if (valType === "multi_string") {
+    cleanVal = { type: valType, data: stringList(rawData) };
+  } else if (valType === "binary") {
+    cleanVal = {
+      type: valType,
+      data: isArray(rawData) ? mapArray.call(rawData, (n) => Number(n)) : [],
+    };
+  } else {
+    throw new TypeError(`unsupported registry value type: ${valType}`);
+  }
+
+  const name = own(opts, "name");
+  record({
+    action: "set_registry_value",
+    hive: assertString(own(opts, "hive"), "hive"),
+    subkey: assertString(own(opts, "subkey"), "subkey"),
+    name: typeof name === "string" ? name : "",
+    value: cleanVal,
+    overwrite: Boolean(own(opts, "overwrite")),
+  });
+}
+
+export function setEnv(opts) {
+  if (!opts || typeof opts !== "object" || isArray(opts)) {
+    throw new TypeError("setEnv requires an options object");
+  }
+  const key = assertString(own(opts, "key"), "key");
+  const val = own(opts, "value");
+  const root = own(opts, "root");
+  const rel = own(opts, "path");
+  const op = own(opts, "op");
+  const entry = {
+    action: "set_env",
+    key,
+  };
+  if (val !== undefined && val !== null) {
+    if (typeof val !== "string") {
+      throw new TypeError("value must be a string");
+    }
+    entry.value = val;
+  }
+  if (root !== undefined && root !== null) {
+    entry.root = assertString(root, "root");
+  }
+  if (rel !== undefined && rel !== null) {
+    entry.rel_path = assertString(rel, "path");
+  }
+  if (
+    (val === undefined || val === null) &&
+    (root === undefined || root === null) &&
+    rel !== undefined &&
+    rel !== null
+  ) {
+    entry.root = "system";
+  }
+  if (op !== undefined && op !== null) {
+    entry.op = assertString(op, "op");
+  }
+  record(entry);
+}
+
+export function addToPath(opts) {
+  if (opts === undefined) {
+    record({
+      action: "add_to_path",
+      root: "bin",
+    });
+    return;
+  }
+  if (!opts || typeof opts !== "object" || isArray(opts)) {
+    throw new TypeError("addToPath requires an options object");
+  }
+  const root = own(opts, "root");
+  const rel = own(opts, "path");
+  const entry = {
+    action: "add_to_path",
+    root: root !== undefined && root !== null ? assertString(root, "root") : "bin",
+  };
+  if (rel !== undefined && rel !== null) {
+    entry.rel_path = assertString(rel, "path");
+  }
+  record(entry);
+}
+
+export function getActions() {
+  return mapArray.call(actions, (entry) => entry);
+}
+
+function serializeValue(value) {
+  if (value === null || typeof value !== "object") {
+    return jsonStringify(value);
+  }
+  if (isArray(value)) {
+    const parts = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      pushArray.call(parts, item === undefined ? "null" : serializeValue(item));
+    }
+    return `[${joinArray.call(parts, ",")}]`;
+  }
+  const keys = objectKeys(value);
+  const parts = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const prop = value[key];
+    if (prop !== undefined) {
+      pushArray.call(parts, `${jsonStringify(key)}:${serializeValue(prop)}`);
+    }
+  }
+  return `{${joinArray.call(parts, ",")}}`;
+}
+
+export function __serializeActions() {
+  // Serialize cloned null-prototype entries manually so `Object.prototype.toJSON`
+  // and `Array.prototype.toJSON` cannot intercept `JSON.stringify`.
+  return serializeValue(actions);
+}
+
+export const sdk = freeze({
+  context,
+  mkdir,
+  copyFile,
+  copyDir,
+  writeFile,
+  writeConfig,
+  installBin,
+  installFont,
+  installIcon,
+  installDesktopIcon,
+  installMenuEntry,
+  registerFileExtension,
+  extractArchive,
+  setPermissions,
+  installService,
+  installScheduledTask,
+  killProcess,
+  setRegistryValue,
+  setEnv,
+  addToPath,
+  getActions,
+});
+
+export default sdk;
+"##
+
+/// Embedded manifest and machine configuration SDK module exposed as `"vaelget:config"` / `"vaelget:vpkg"`.
+pub const CONFIG_SDK_JS: str = r##"// Vaelget manifest configuration SDK exposed via `"vaelget:config"`,
+// `"vaelget:vpkg"`, and `globalThis.defineConfig`.
+
+const freeze = Object.freeze;
+const objectKeys = Object.keys;
+const isArray = Array.isArray;
+const pushArray = Array.prototype.push;
+
+export const OS = freeze({
+  LINUX: "linux",
+  MACOS: "macos",
+  WINDOWS: "windows",
+  ANY: "any",
+});
+
+export const ARCH = freeze({
+  X86_64: "x86_64",
+  AARCH64: "aarch64",
+  X86: "x86",
+  ARM: "arm",
+  RISCV64: "riscv64",
+  ANY: "any",
+});
+
+export const KIND = freeze({
+  PACKAGE: "package",
+  META: "meta",
+  EXTERNAL: "external",
+});
+
+export const ENSURE = freeze({ PRESENT: "present", ABSENT: "absent", LATEST: "latest" });
+export const REBOOT_POLICY = freeze({ DEFER: "defer", PROMPT: "prompt", AUTO: "auto", NEVER: "never" });
+export const REBOOT = freeze({ NONE: "none", IF_REQUIRED: "if_required", REQUIRED: "required" });
+
+export function defineConfig(config) {
+  if (
+    config === null ||
+    (typeof config !== "object" && typeof config !== "function") ||
+    isArray(config)
+  ) {
+    throw new TypeError(
+      "defineConfig expects a manifest configuration object or (ctx) => config function",
+    );
+  }
+  return config;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !isArray(value);
+}
+
+export function defineMachineConfig(profileOrFactory) {
+  if (typeof profileOrFactory === "function") {
+    return async function (ctx) {
+      const profile = await profileOrFactory(ctx);
+      if (!isPlainObject(profile)) throw new TypeError("defineMachineConfig factory must return an object");
+      return { ...profile, __vaelgetKind: "machine_profile" };
+    };
+  }
+  if (!isPlainObject(profileOrFactory)) throw new TypeError("defineMachineConfig expects an object or factory");
+  return { ...profileOrFactory, __vaelgetKind: "machine_profile" };
+}
+
+function wrapMachinePackages(packages) {
+  return { __vaelgetKind: "machine_profile", packages };
+}
+
+export function definePackages(packagesOrFactory) {
+  if (typeof packagesOrFactory === "function") {
+    return async function (ctx) {
+      const out = await packagesOrFactory(ctx);
+      if (!isArray(out) && !isPlainObject(out)) {
+        throw new TypeError(
+          "definePackages factory must return a packages array or object",
+        );
+      }
+      // Unwrap a nested definePackages result instead of double-wrapping.
+      if (
+        isPlainObject(out) &&
+        out.__vaelgetKind === "machine_profile" &&
+        "packages" in out
+      ) {
+        return out;
+      }
+      return wrapMachinePackages(out);
+    };
+  }
+  if (!isArray(packagesOrFactory) && !isPlainObject(packagesOrFactory)) {
+    throw new TypeError(
+      "definePackages expects a packages array/object or (ctx) => packages function",
+    );
+  }
+  if (
+    isPlainObject(packagesOrFactory) &&
+    packagesOrFactory.__vaelgetKind === "machine_profile" &&
+    "packages" in packagesOrFactory
+  ) {
+    return packagesOrFactory;
+  }
+  return wrapMachinePackages(packagesOrFactory);
+}
+
+function resolveOptionValue(value, targetInfo, entry) {
+  return typeof value === "function" ? value(targetInfo, entry) : value;
+}
+
+function pickEntryField(entry, camel, snake) {
+  if (entry !== null && typeof entry === "object") {
+    if (camel && Object.prototype.hasOwnProperty.call(entry, camel) && entry[camel] !== undefined) {
+      return entry[camel];
+    }
+    if (snake && Object.prototype.hasOwnProperty.call(entry, snake) && entry[snake] !== undefined) {
+      return entry[snake];
+    }
+  }
+  return undefined;
+}
+
+function parseSourceTargetKey(raw, ctx) {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new TypeError(`${ctx} target must be a non-empty string`);
+  }
+  const parts = raw.split("-");
+  if (parts.length < 2) {
+    throw new TypeError(
+      `${ctx} target ${JSON.stringify(raw)} must be "<os>-<arch>" or "<os>-<arch>-<abi>"`,
+    );
+  }
+  const os = parts[0];
+  const arch = parts[1];
+  if (typeof os !== "string" || os.length === 0 || typeof arch !== "string" || arch.length === 0) {
+    throw new TypeError(
+      `${ctx} target ${JSON.stringify(raw)} must have non-empty os and arch`,
+    );
+  }
+  const abi = parts.length > 2 ? parts.slice(2).join("-") : undefined;
+  if (abi !== undefined && abi.length === 0) {
+    throw new TypeError(`${ctx} target ${JSON.stringify(raw)} has an empty abi`);
+  }
+  return { target: raw, os, arch, abi };
+}
+
+function buildSourceMatrixEntry(targetInfo, rawEntry, options, label) {
+  if (rawEntry === null || rawEntry === undefined || typeof rawEntry !== "object" || isArray(rawEntry)) {
+    throw new TypeError(`${label} must be an object`);
+  }
+  const entry = rawEntry;
+  const rawOptions = typeof options === "function" ? options(targetInfo, entry) : options;
+  const opts = rawOptions === undefined || rawOptions === null ? {} : rawOptions;
+  if (!isPlainObject(opts)) {
+    throw new TypeError("sourceMatrix options callback must return an object");
+  }
+
+  const opt = (camel, snake) => {
+    if (Object.prototype.hasOwnProperty.call(opts, camel) && opts[camel] !== undefined) {
+      return resolveOptionValue(opts[camel], targetInfo, entry);
+    }
+    if (snake && Object.prototype.hasOwnProperty.call(opts, snake) && opts[snake] !== undefined) {
+      return resolveOptionValue(opts[snake], targetInfo, entry);
+    }
+    return undefined;
+  };
+
+  const omitAbiRaw = isArray(opts.omitAbi)
+    ? opts.omitAbi
+    : isArray(opts.omit_abi)
+      ? opts.omit_abi
+      : [];
+  let abi = targetInfo.abi;
+  if (abi !== undefined && omitAbiRaw.indexOf(abi) !== -1) {
+    abi = undefined;
+  }
+
+  let url = pickEntryField(entry, "url");
+  if (url === undefined) {
+    url = opt("url");
+  }
+  if (url !== undefined && (typeof url !== "string" || url.length === 0)) {
+    throw new TypeError(`${label} url must be a non-empty string`);
+  }
+
+  const githubOpt = opt("github");
+  const entryGithub = pickEntryField(entry, "github");
+  const githubBase = entryGithub !== undefined ? entryGithub : githubOpt;
+  let github;
+  if (url === undefined) {
+    if (!isPlainObject(githubBase)) {
+      throw new TypeError(
+        `${label} requires a url or a github { repo, tag } reference (with asset)`,
+      );
+    }
+    const repo = githubBase.repo;
+    const tag = githubBase.tag;
+    if (typeof repo !== "string" || repo.length === 0) {
+      throw new TypeError(`${label} github.repo must be a non-empty string`);
+    }
+    if (typeof tag !== "string" || tag.length === 0) {
+      throw new TypeError(`${label} github.tag must be a non-empty string`);
+    }
+    let asset = pickEntryField(entry, "asset");
+    if (asset === undefined) {
+      asset = githubBase.asset;
+    }
+    if (typeof asset !== "string" || asset.length === 0) {
+      throw new TypeError(`${label} github source requires a non-empty asset`);
+    }
+    github = { repo, tag, asset };
+  }
+
+  let sha256 = pickEntryField(entry, "sha256");
+  if (sha256 === undefined) {
+    sha256 = opt("sha256");
+  }
+  if (typeof sha256 !== "string" || sha256.length === 0) {
+    throw new TypeError(`${label} requires a non-empty sha256 digest`);
+  }
+
+  let format = pickEntryField(entry, "format");
+  if (format === undefined) {
+    format = opt("format");
+  }
+  let extract = pickEntryField(entry, "extract");
+  if (extract === undefined) {
+    extract = opt("extract");
+  }
+  if (extract !== undefined && typeof extract !== "boolean") {
+    throw new TypeError(`${label} extract must be a boolean`);
+  }
+  const defaultArchiveFormat =
+    opts.defaultArchiveFormat !== undefined
+      ? opts.defaultArchiveFormat
+      : opts.default_archive_format !== undefined
+        ? opts.default_archive_format
+        : true;
+  if (format === undefined) {
+    if (extract === false) {
+      format = "raw";
+    } else if (defaultArchiveFormat === false) {
+      throw new TypeError(`${label} requires an explicit format`);
+    } else {
+      format = targetInfo.os === "windows" ? "zip" : "tar.gz";
+    }
+  }
+  if (typeof format !== "string" || format.length === 0) {
+    throw new TypeError(`${label} format must be a non-empty string`);
+  }
+
+  let strip = pickEntryField(entry, "stripComponents", "strip_components");
+  if (strip === undefined) {
+    strip = opt("stripComponents", "strip_components");
+  }
+  if (strip !== undefined && (typeof strip !== "number" || strip < 0 || strip % 1 !== 0)) {
+    throw new TypeError(`${label} strip_components must be a non-negative integer`);
+  }
+
+  let verifyBin = pickEntryField(entry, "verifyBin", "verify_bin");
+  if (verifyBin === undefined) {
+    verifyBin = opt("verifyBin", "verify_bin");
+  }
+  if (verifyBin !== undefined && (typeof verifyBin !== "string" || verifyBin.length === 0)) {
+    throw new TypeError(`${label} verify_bin must be a non-empty string`);
+  }
+
+  let allowRelativeSymlinks = pickEntryField(
+    entry,
+    "allowRelativeSymlinks",
+    "allow_relative_symlinks",
+  );
+  if (allowRelativeSymlinks === undefined) {
+    allowRelativeSymlinks = opt(
+      "allowRelativeSymlinks",
+      "allow_relative_symlinks",
+    );
+  }
+  if (allowRelativeSymlinks !== undefined && typeof allowRelativeSymlinks !== "boolean") {
+    throw new TypeError(`${label} allowRelativeSymlinks must be a boolean`);
+  }
+
+  let blake3 = pickEntryField(entry, "blake3");
+  if (blake3 === undefined) {
+    blake3 = opt("blake3");
+  }
+  let members = pickEntryField(entry, "members");
+  if (members === undefined) {
+    members = opt("members");
+  }
+
+  const source = { os: targetInfo.os, arch: targetInfo.arch };
+  if (abi !== undefined) source.abi = abi;
+  if (url !== undefined) {
+    source.url = url;
+  } else if (github !== undefined) {
+    source.github = github;
+  }
+  source.sha256 = sha256;
+  if (blake3 !== undefined) source.blake3 = blake3;
+  source.format = format;
+  if (strip !== undefined) source.strip_components = strip;
+  if (isArray(members) && members.length > 0) source.members = members;
+  if (verifyBin !== undefined) source.verify_bin = verifyBin;
+  if (allowRelativeSymlinks !== undefined) {
+    source.allow_relative_symlinks = allowRelativeSymlinks;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(opts, "map") && typeof opts.map === "function") {
+    const mapped = opts.map(source, targetInfo, entry);
+    if (mapped !== undefined && mapped !== null) {
+      if (!isPlainObject(mapped)) {
+        throw new TypeError(`${label} map callback must return an object`);
+      }
+      return { ...mapped };
+    }
+  }
+  return source;
+}
+
+export function sourceMatrix(entries, options) {
+  const out = [];
+  if (isArray(entries)) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!isPlainObject(entry)) {
+        throw new TypeError(`sourceMatrix entries[${i}] must be an object`);
+      }
+      const label = `sourceMatrix entries[${i}]`;
+      let parsed;
+      if (entry.target !== undefined && entry.target !== null) {
+        parsed = parseSourceTargetKey(entry.target, label);
+      }
+      const os = entry.os !== undefined ? entry.os : parsed ? parsed.os : undefined;
+      const arch = entry.arch !== undefined ? entry.arch : parsed ? parsed.arch : undefined;
+      let abi = entry.abi !== undefined ? entry.abi : parsed ? parsed.abi : undefined;
+      if (typeof os !== "string" || os.length === 0 || typeof arch !== "string" || arch.length === 0) {
+        throw new TypeError(`${label} requires non-empty string os and arch (or target)`);
+      }
+      if (abi !== undefined && (typeof abi !== "string" || abi.length === 0)) {
+        throw new TypeError(`${label} abi must be a non-empty string`);
+      }
+      const targetKey = abi ? `${os}-${arch}-${abi}` : `${os}-${arch}`;
+      const targetInfo = {
+        target:
+          entry.target !== undefined && entry.target !== null && typeof entry.target === "string"
+            ? entry.target
+            : targetKey,
+        os,
+        arch,
+        abi,
+      };
+      pushArray.call(out, buildSourceMatrixEntry(targetInfo, entry, options, label));
+    }
+    return out;
+  }
+  if (!isPlainObject(entries)) {
+    throw new TypeError(
+      "sourceMatrix expects an object keyed by target triple or an array of entries",
+    );
+  }
+  const keys = objectKeys(entries).sort();
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const label = `sourceMatrix entries[${JSON.stringify(key)}]`;
+    const targetInfo = parseSourceTargetKey(key, label);
+    pushArray.call(out, buildSourceMatrixEntry(targetInfo, entries[key], options, label));
+  }
+  return out;
+}
+
+function buildExternalReleases(spec) {
+  if (!isPlainObject(spec)) {
+    throw new TypeError("defineExternalReleases expects a specification object");
+  }
+  if (!isPlainObject(spec.package)) {
+    throw new TypeError("defineExternalReleases requires a `package` metadata object");
+  }
+  const baseId = spec.package.id;
+  if (typeof baseId !== "string" || baseId.length === 0) {
+    throw new TypeError("defineExternalReleases requires package.id");
+  }
+  if (spec.sources === undefined || (typeof spec.sources !== "function" && !isArray(spec.sources))) {
+    throw new TypeError(
+      "defineExternalReleases requires `sources` as a (rel, version) => ExternalSource[] function",
+    );
+  }
+  const schemaVersion = spec.schemaVersion ?? spec.schema_version ?? 1;
+  const latest = spec.latest;
+  if (latest !== undefined && (typeof latest !== "string" || latest.length === 0)) {
+    throw new TypeError("defineExternalReleases `latest` must be a non-empty string");
+  }
+
+  const entries = [];
+  const releases = spec.releases;
+  if (isArray(releases)) {
+    if (releases.length === 0) {
+      throw new TypeError("defineExternalReleases requires a non-empty `releases` array");
+    }
+    const seenVersions = Object.create(null);
+    for (let i = 0; i < releases.length; i += 1) {
+      const rel = releases[i];
+      if (!isPlainObject(rel)) {
+        throw new TypeError(`defineExternalReleases releases[${i}] must be an object`);
+      }
+      const version = rel.version;
+      if (typeof version !== "string" || version.length === 0) {
+        throw new TypeError(
+          `defineExternalReleases releases[${i}] requires a non-empty string version`,
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(seenVersions, version)) {
+        throw new TypeError(
+          `defineExternalReleases duplicate version ${JSON.stringify(version)} at releases[${i}]`,
+        );
+      }
+      seenVersions[version] = true;
+      pushArray.call(entries, { rel, version });
+    }
+  } else if (isPlainObject(releases)) {
+    const keys = objectKeys(releases).sort();
+    if (keys.length === 0) {
+      throw new TypeError("defineExternalReleases requires a non-empty `releases` object");
+    }
+    for (let i = 0; i < keys.length; i += 1) {
+      const version = keys[i];
+      const rel = releases[version];
+      if (!isPlainObject(rel)) {
+        throw new TypeError(
+          `defineExternalReleases releases[${JSON.stringify(version)}] must be an object`,
+        );
+      }
+      pushArray.call(entries, { rel, version });
+    }
+  } else {
+    throw new TypeError("defineExternalReleases requires `releases` as an object or array");
+  }
+
+  const packages = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const rel = entries[i].rel;
+    const version = entries[i].version;
+    const relCtx = isPlainObject(rel) && rel.version === undefined ? { ...rel, version } : rel;
+    const sources =
+      typeof spec.sources === "function" ? spec.sources(relCtx, version) : spec.sources;
+    if (!isArray(sources)) {
+      throw new TypeError(
+        `defineExternalReleases sources for ${JSON.stringify(version)} must be an array`,
+      );
+    }
+    const demands =
+      typeof spec.demands === "function" ? spec.demands(relCtx, version) : spec.demands;
+    const install =
+      typeof spec.install === "function" ? spec.install(relCtx, version) : spec.install;
+    const dependencies =
+      typeof spec.dependencies === "function"
+        ? spec.dependencies(relCtx, version)
+        : spec.dependencies;
+    const manifest = {
+      schemaVersion,
+      package: { ...spec.package, version, kind: KIND.EXTERNAL },
+      ...(demands !== undefined ? { demands } : {}),
+      ...(dependencies !== undefined ? { dependencies } : {}),
+      sources,
+      ...(install !== undefined ? { install } : {}),
+    };
+    pushArray.call(packages, { manifest });
+  }
+
+  const bundle = { __vaelgetKind: "bundle", packages };
+  if (latest !== undefined) {
+    bundle.latest = latest;
+  }
+  return bundle;
+}
+
+export function defineExternalReleases(specOrFactory) {
+  if (typeof specOrFactory === "function") {
+    return async function evaluatedExternalReleasesFactory(ctx) {
+      const spec = await specOrFactory(ctx);
+      return buildExternalReleases(spec);
+    };
+  }
+  return buildExternalReleases(specOrFactory);
+}
+
+export function defineBundle(bundleOrFactory) {
+  if (typeof bundleOrFactory === "function") {
+    return async function evaluatedBundleFactory(ctx) {
+      const out = await bundleOrFactory(ctx);
+      if (!isPlainObject(out)) {
+        throw new TypeError(
+          "defineBundle factory must return a bundle object with { packages, meta? }",
+        );
+      }
+      return { ...out, __vaelgetKind: "bundle" };
+    };
+  }
+  if (!isPlainObject(bundleOrFactory)) {
+    throw new TypeError(
+      "defineBundle expects a bundle object { packages, meta? } or (ctx) => bundle function",
+    );
+  }
+  return { ...bundleOrFactory, __vaelgetKind: "bundle" };
+}
+
+function buildTargetMatrix(spec) {
+  if (!isPlainObject(spec)) {
+    throw new TypeError(
+      "defineTargetMatrix expects a matrix specification object",
+    );
+  }
+  if (!isPlainObject(spec.package)) {
+    throw new TypeError(
+      "defineTargetMatrix requires a `package` metadata object",
+    );
+  }
+  if (!isArray(spec.targets) || spec.targets.length === 0) {
+    throw new TypeError(
+      "defineTargetMatrix requires a non-empty `targets` array",
+    );
+  }
+
+  const schemaVersion = spec.schemaVersion ?? spec.schema_version ?? 1;
+  const baseId = spec.package.id;
+  if (typeof baseId !== "string" || baseId.length === 0) {
+    throw new TypeError("defineTargetMatrix requires package.id");
+  }
+  const baseName = spec.package.name ?? baseId;
+  const version = spec.package.version;
+  if (typeof version !== "string" || version.length === 0) {
+    throw new TypeError("defineTargetMatrix requires package.version");
+  }
+  const defaultVersionReq =
+    spec.versionReq ?? spec.version_req ?? `=${version}`;
+  const sharedFilesDir = spec.filesDir ?? spec.files_dir;
+  const sharedScriptsDir = spec.scriptsDir ?? spec.scripts_dir;
+
+  const packages = [];
+  const metaTargets = [];
+
+  for (let i = 0; i < spec.targets.length; i += 1) {
+    const entry = spec.targets[i];
+    if (!isPlainObject(entry)) {
+      throw new TypeError(`defineTargetMatrix target[${i}] must be an object`);
+    }
+    if (typeof entry.os !== "string" || typeof entry.arch !== "string") {
+      throw new TypeError(
+        `defineTargetMatrix target[${i}] requires string \`os\` and \`arch\``,
+      );
+    }
+
+    const suffix = entry.abi
+      ? `${entry.os}-${entry.arch}-${entry.abi}`
+      : `${entry.os}-${entry.arch}`;
+    // Preserve the scoped `<scope>/` prefix: `<scope>/<name>-<os>-<arch>[-<abi>]`.
+    const targetSuffix = `-${suffix}`;
+    const baseSlash = baseId.indexOf("/");
+    const derivedTargetId =
+      baseSlash === -1
+        ? `${baseId}${targetSuffix}`
+        : `${baseId.slice(0, baseSlash + 1)}${baseId.slice(baseSlash + 1)}${targetSuffix}`;
+    const targetId = entry.id ?? derivedTargetId;
+    const targetName =
+      entry.name ??
+      (entry.abi
+        ? `${baseName} (${entry.os}/${entry.arch}/${entry.abi})`
+        : `${baseName} (${entry.os}/${entry.arch})`);
+
+    let install;
+    if (typeof spec.install === "function") {
+      const fromFn = spec.install(entry);
+      install =
+        entry.install !== undefined
+          ? { ...(fromFn ?? {}), ...entry.install }
+          : fromFn;
+    } else {
+      install = entry.install ?? spec.install;
+    }
+
+    const demands = entry.demands ?? spec.demands;
+    const dependencies = entry.dependencies ?? spec.dependencies;
+
+    const manifest = {
+      schemaVersion,
+      package: {
+        ...spec.package,
+        id: targetId,
+        name: targetName,
+        version,
+        kind: KIND.PACKAGE,
+      },
+      ...(demands !== undefined ? { demands } : {}),
+      ...(dependencies !== undefined ? { dependencies } : {}),
+      ...(install !== undefined ? { install } : {}),
+    };
+
+    const binDir = entry.binDir ?? entry.bin_dir;
+    const filesDir = entry.filesDir ?? entry.files_dir ?? sharedFilesDir;
+    const scriptsDir =
+      entry.scriptsDir ?? entry.scripts_dir ?? sharedScriptsDir;
+
+    pushArray.call(packages, {
+      manifest,
+      ...(binDir !== undefined ? { binDir } : {}),
+      ...(filesDir !== undefined ? { filesDir } : {}),
+      ...(scriptsDir !== undefined ? { scriptsDir } : {}),
+      ...(entry.bins !== undefined ? { bins: entry.bins } : {}),
+      ...(entry.files !== undefined ? { files: entry.files } : {}),
+      ...(entry.scripts !== undefined ? { scripts: entry.scripts } : {}),
+    });
+
+    pushArray.call(metaTargets, {
+      os: entry.os,
+      arch: entry.arch,
+      ...(entry.abi ? { abi: entry.abi } : {}),
+      package: targetId,
+      version: entry.versionReq ?? entry.version_req ?? defaultVersionReq,
+    });
+  }
+
+  const extraMeta = spec.extraMetaTargets ?? spec.extra_meta_targets;
+  if (extraMeta !== undefined) {
+    if (!isArray(extraMeta)) {
+      throw new TypeError(
+        "defineTargetMatrix extraMetaTargets must be an array",
+      );
+    }
+    for (let i = 0; i < extraMeta.length; i += 1) {
+      pushArray.call(metaTargets, extraMeta[i]);
+    }
+  }
+
+  const meta = {
+    schemaVersion,
+    package: {
+      ...spec.package,
+      id: baseId,
+      name: baseName,
+      version,
+      kind: KIND.META,
+    },
+    targets: metaTargets,
+  };
+
+  return {
+    __vaelgetKind: "bundle",
+    packages,
+    meta,
+  };
+}
+
+export function defineTargetMatrix(specOrFactory) {
+  if (typeof specOrFactory === "function") {
+    return async function evaluatedMatrixFactory(ctx) {
+      const spec = await specOrFactory(ctx);
+      return buildTargetMatrix(spec);
+    };
+  }
+  return buildTargetMatrix(specOrFactory);
+}
+
+export function matrix(axes, mapFn) {
+  if (axes === null || typeof axes !== "object" || isArray(axes)) {
+    throw new TypeError("matrix(axes, mapFn?) expects a plain object of arrays");
+  }
+  if (mapFn !== undefined && typeof mapFn !== "function") {
+    throw new TypeError("matrix(axes, mapFn?) expects mapFn to be a function");
+  }
+
+  const keys = objectKeys(axes);
+  for (let i = 0; i < keys.length; i += 1) {
+    if (!isArray(axes[keys[i]])) {
+      throw new TypeError(`matrix axis "${keys[i]}" must be an array`);
+    }
+  }
+
+  let combos = [{}];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const values = axes[key];
+    if (values.length === 0) {
+      return [];
+    }
+    const next = [];
+    for (let c = 0; c < combos.length; c += 1) {
+      const base = combos[c];
+      for (let v = 0; v < values.length; v += 1) {
+        const entry = {};
+        const baseKeys = objectKeys(base);
+        for (let b = 0; b < baseKeys.length; b += 1) {
+          const bk = baseKeys[b];
+          entry[bk] = base[bk];
+        }
+        entry[key] = values[v];
+        pushArray.call(next, entry);
+      }
+    }
+    combos = next;
+  }
+
+  if (!mapFn) {
+    return combos;
+  }
+
+  const results = [];
+  for (let i = 0; i < combos.length; i += 1) {
+    const produced = mapFn(combos[i], i);
+    if (produced === undefined || produced === null) {
+      continue;
+    }
+    if (isArray(produced)) {
+      for (let j = 0; j < produced.length; j += 1) {
+        if (produced[j] !== undefined && produced[j] !== null) {
+          pushArray.call(results, produced[j]);
+        }
+      }
+    } else {
+      pushArray.call(results, produced);
+    }
+  }
+  return results;
+}
+
+export default freeze({
+  defineConfig,
+  defineMachineConfig,
+  definePackages,
+  ENSURE,
+  REBOOT_POLICY,
+  REBOOT,
+  defineBundle,
+  defineTargetMatrix,
+  defineExternalReleases,
+  sourceMatrix,
+  matrix,
+  OS,
+  ARCH,
+  KIND,
+});
+"##
+
+/// Ambient TypeScript declarations (`vaelget.d.ts`) for `vpkg.ts`/`vpkg.vts` and `scripts/install.ts`.
+pub const CONFIG_TYPES_DTS: str = r##"// Type definitions for Vaelget `vpkg.ts` / `vpkg.vts` (`defineConfig`)
+// and optional `scripts/install.ts` (`install(vg)`).
+
+export {};
+
+export type TargetOs = "linux" | "macos" | "windows" | "any";
+export type TargetArch = "x86_64" | "aarch64" | "x86" | "arm" | "riscv64" | "any";
+export type PackageKind = "package" | "meta" | "external";
+/** Builder passed to lifecycle scripts. Actions remain subject to manifest demands. */
+export interface VaelgetContext {
+  readonly context: {
+    readonly packageId: string;
+    readonly version: string;
+    readonly name: string;
+    readonly os: string;
+    readonly arch: string;
+    readonly scope: string;
+    readonly stagingFiles: readonly string[];
+    readonly vars: Readonly<Record<string, string>>;
+  };
+  mkdir(root: SafeRoot, path: string): void;
+  /** Publish an executable into `SafeRoot::Bin` from staging, `tmp:<rel>`, or `app:<rel>` (e.g. `"app:bin/java"`). */
+  installBin(src: string, name?: string): void;
+  writeConfig(dest: string, content: string, opts?: { overwrite?: boolean }): void;
+}
+/** Optional uninstall lifecycle entry point in package scripts. */
+export function uninstall(vg: VaelgetContext): void | Promise<void>;
+export type SafeRoot =
+  | "bin"
+  | "app"
+  | "data"
+  | "config"
+  | "cache"
+  | "fonts"
+  | "icons"
+  | "desktop"
+  | "menu"
+  | "mime"
+  | "completions"
+  | "man"
+  | "env"
+  | "tmp";
+export type PackagePrivateRoot = "app" | "data" | "config" | "cache";
+export type PathRoot = "bin" | "app" | "data";
+export type ArchiveFormat = "raw" | "tar" | "tar.gz" | "tgz" | "tar.zst" | "tzst" | "tar.xz" | "zip";
+export type CompletionShell = "bash" | "zsh" | "fish" | "powershell" | "nushell";
+export type PermissionPreset = "private" | "read_only" | "private_read_only" | "standard";
+export type WindowsAclPrincipal = "current_user" | "administrators" | "system" | "users";
+export type WindowsAclAccess = "read" | "read_execute" | "modify" | "full_control";
+export type RegistryHive = "hkcu" | "hklm";
+
+export interface PackageMetadataConfig {
+  id: string;
+  name?: string;
+  version: string;
+  kind?: PackageKind;
+  description?: string;
+  homepage?: string;
+  license?: string;
+  authors?: string[];
+  aliases?: string[];
+  tags?: string[];
+}
+
+export interface FolderDemandConfig {
+  root: PackagePrivateRoot;
+  path: string;
+  allow_chmod?: boolean;
+  allowChmod?: boolean;
+  allow_acl?: boolean;
+  allowAcl?: boolean;
+  allow_extract?: boolean;
+  allowExtract?: boolean;
+}
+
+export interface ManifestDemandsConfig {
+  tmp?: boolean;
+  folders?: FolderDemandConfig[];
+  services?: boolean;
+  scheduled_tasks?: boolean;
+  scheduledTasks?: boolean;
+  kill_processes?: string[];
+  killProcesses?: string[];
+  win_registry?: string[];
+  winRegistry?: string[];
+  env?: boolean;
+  file_extensions?: boolean;
+  fileExtensions?: boolean;
+  desktop_shortcuts?: boolean;
+  desktopShortcuts?: boolean;
+  menu_entries?: boolean;
+  menuEntries?: boolean;
+  script?: boolean;
+  script_modules?: string[];
+  scriptModules?: string[];
+  network?: boolean;
+  machine?: boolean;
+}
+
+export interface DependencySpecConfig {
+  id: string;
+  version_req?: string;
+  versionReq?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+  optional?: boolean;
+}
+
+export interface OspmTargetConfig {
+  provider: string;
+  package: string;
+  version?: string;
+}
+
+export interface MetaTargetConfig {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  package?: string;
+  version?: string;
+  url?: string;
+  sha256?: string;
+  ospm?: OspmTargetConfig;
+}
+
+export interface GithubReleaseRefConfig {
+  repo: string;
+  tag: string;
+  asset: string;
+}
+
+export interface ExternalSourceConfig {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  url?: string;
+  github?: GithubReleaseRefConfig;
+  sha256: string;
+  blake3?: string;
+  format?: ArchiveFormat;
+  strip_components?: number;
+  stripComponents?: number;
+  members?: string[];
+  verify_bin?: string;
+  verifyBin?: string;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
+}
+
+export interface BinSpecConfig {
+  /** Source executable path in staging, `tmp:<rel>`, or `app:<rel>` trampoline shim (e.g. `"app:bin/java"`). */
+  src: string;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type BinEntryConfig = string | BinSpecConfig;
+
+export interface DirSpecConfig {
+  root: SafeRoot;
+  path: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FileCopySpecConfig {
+  src: string;
+  root: SafeRoot;
+  dest: string;
+  executable?: boolean;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface DirCopySpecConfig {
+  /** Source directory in staging, `tmp:<rel>`, or `"."` / `"tmp:."` for the root itself. */
+  src: string;
+  root: SafeRoot;
+  dest: string;
+  overwrite?: boolean;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FontSpecConfig {
+  src: string;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface IconSpecConfig {
+  src: string;
+  name: string;
+  size?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface DesktopEntrySpecConfig {
+  name: string;
+  exec: string;
+  icon?: string;
+  comment?: string;
+  categories?: string[];
+  terminal?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface MenuEntrySpecConfig {
+  name: string;
+  exec: string;
+  icon?: string;
+  comment?: string;
+  categories?: string[];
+  terminal?: boolean;
+  mime_types?: string[];
+  mimeTypes?: string[];
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface FileExtensionSpecConfig {
+  extension: string;
+  mime_type?: string;
+  mimeType?: string;
+  app_name?: string;
+  appName?: string;
+  exec: string;
+  icon?: string;
+  description?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface CompletionSpecConfig {
+  src: string;
+  shell: CompletionShell;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ManPageSpecConfig {
+  src: string;
+  section: number;
+  name?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+/** Operation applied when setting or updating a managed environment variable. */
+export type EnvVarOp = "set" | "default" | "prepend_path" | "append_path";
+
+/** Base filesystem or host-environment anchor for path-based `[[install.env]]` entries. */
+export type EnvPathRoot =
+  | "app"
+  | "bin"
+  | "data"
+  | "config"
+  | "cache"
+  | "system"
+  | "/"
+  | `\${${string}}`;
+
+/** Declarative `[[install.env]]` entry specifying either `value` or `root`/`path`. */
+export interface EnvVarSpecConfig {
+  key: string;
+  /** Literal or token-expanded value; mutually exclusive with `root` and `path`. */
+  value?: string;
+  /** Base path anchor (defaults to `"system"` when `path` is provided without `root`). */
+  root?: EnvPathRoot;
+  /** Relative path joined onto `root` (or `"system"` if `root` is omitted); mutually exclusive with `value`. */
+  path?: string;
+  /** How to apply the value to the target environment (defaults to `"set"`). */
+  op?: EnvVarOp;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface PathEntrySpecConfig {
+  root?: PathRoot;
+  path?: string;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ConfigFileSpecConfig {
+  path: string;
+  content: string;
+  template?: boolean;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface ExtractArchiveSpecConfig {
+  src: string;
+  format: Exclude<ArchiveFormat, "raw">;
+  root: SafeRoot;
+  dest: string;
+  strip_components?: number;
+  stripComponents?: number;
+  members?: string[];
+  sha256?: string;
+  overwrite?: boolean;
+  allow_relative_symlinks?: boolean;
+  /** Allow contained relative file symlinks on Unix targets (default: `false`). Rejects escaping, absolute, chained, directory, and dangling targets. */
+  allowRelativeSymlinks?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface WindowsAclGrantConfig {
+  principal: WindowsAclPrincipal;
+  access: WindowsAclAccess;
+}
+
+export interface WindowsAclSpecConfig {
+  protected?: boolean;
+  grants: WindowsAclGrantConfig[];
+}
+
+export interface PermissionSpecConfig {
+  root: PackagePrivateRoot;
+  path: string;
+  preset?: PermissionPreset;
+  unix_mode?: number;
+  unixMode?: number;
+  windows_acl?: WindowsAclSpecConfig;
+  windowsAcl?: WindowsAclSpecConfig;
+  recursive?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type ServiceTriggerConfig =
+  | { kind: "always"; keep_alive?: boolean; keepAlive?: boolean }
+  | { kind: "on_boot" }
+  | { kind: "on_logon" }
+  | { kind: "interval"; seconds: number }
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number };
+
+export interface ServiceSpecConfig {
+  name: string;
+  description: string;
+  exec: string;
+  args?: string[];
+  working_dir?: PackagePrivateRoot;
+  workingDir?: PackagePrivateRoot;
+  env?: Record<string, string>;
+  trigger: ServiceTriggerConfig;
+  enable?: boolean;
+  start_now?: boolean;
+  startNow?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface KillProcessSpecConfig {
+  name: string;
+  graceful_timeout_ms?: number;
+  gracefulTimeoutMs?: number;
+  force?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export type RegistryValueDataConfig =
+  | { type: "string"; data: string }
+  | { type: "expand_string"; data: string }
+  | { type: "dword"; data: number }
+  | { type: "qword"; data: number }
+  | { type: "multi_string"; data: string[] }
+  | { type: "binary"; data: number[] };
+
+export interface WinRegistrySpecConfig {
+  hive: RegistryHive;
+  subkey: string;
+  name: string;
+  value: RegistryValueDataConfig;
+  overwrite?: boolean;
+  os?: TargetOs[];
+  arch?: TargetArch[];
+}
+
+export interface InstallSpecConfig {
+  reboot_required?: boolean;
+  rebootRequired?: boolean;
+  reboot_reason?: string;
+  rebootReason?: string;
+  script?: string;
+  uninstall_script?: string;
+  uninstallScript?: string;
+  bin?: BinEntryConfig;
+  dirs?: DirSpecConfig[];
+  files?: FileCopySpecConfig[];
+  copy_dirs?: DirCopySpecConfig[];
+  copyDirs?: DirCopySpecConfig[];
+  bins?: BinEntryConfig[];
+  fonts?: FontSpecConfig[];
+  icons?: IconSpecConfig[];
+  desktop_icons?: DesktopEntrySpecConfig[];
+  desktopIcons?: DesktopEntrySpecConfig[];
+  menu_entries?: MenuEntrySpecConfig[];
+  menuEntries?: MenuEntrySpecConfig[];
+  file_extensions?: FileExtensionSpecConfig[];
+  fileExtensions?: FileExtensionSpecConfig[];
+  completions?: CompletionSpecConfig[];
+  man_pages?: ManPageSpecConfig[];
+  manPages?: ManPageSpecConfig[];
+  env?: EnvVarSpecConfig[];
+  add_to_path?: PathEntrySpecConfig[];
+  addToPath?: PathEntrySpecConfig[];
+  configs?: ConfigFileSpecConfig[];
+  extract_archives?: ExtractArchiveSpecConfig[];
+  extractArchives?: ExtractArchiveSpecConfig[];
+  permissions?: PermissionSpecConfig[];
+  services?: ServiceSpecConfig[];
+  scheduled_tasks?: ServiceSpecConfig[];
+  scheduledTasks?: ServiceSpecConfig[];
+  kill_processes?: KillProcessSpecConfig[];
+  killProcesses?: KillProcessSpecConfig[];
+  win_registry?: WinRegistrySpecConfig[];
+  winRegistry?: WinRegistrySpecConfig[];
+}
+
+export interface VaelManifestConfig {
+  schema_version?: 1;
+  schemaVersion?: 1;
+  package: PackageMetadataConfig;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+  targets?: MetaTargetConfig[];
+  sources?: ExternalSourceConfig[];
+  install?: InstallSpecConfig;
+}
+
+/**
+ * Project section of a `vaelenv.ts` file evaluated via `"vael:env"`.
+ * Extra tool-specific fields are allowed by the index signature.
+ */
+export interface VaelEnvProjectConfig extends Record<string, unknown | undefined> {
+  id?: string;
+  name?: string;
+  version?: string;
+  description?: string;
+}
+
+/**
+ * Shared multi-tool config object for `vaelenv.ts` files evaluated via
+ * `"vael:env"` (pure pass-through helpers; host sections such as `env`,
+ * `tasks`, and `vault` stay inert for `vget`, which extracts only
+ * `packages`). The index signature allows sibling tools' sections.
+ */
+export interface VaelEnvConfig extends Record<string, unknown | undefined> {
+  project?: VaelEnvProjectConfig;
+  packages?: DesiredPackagesConfig;
+  env?: Record<string, unknown | undefined>;
+  tasks?: Record<string, unknown | undefined>;
+  jobs?: Record<string, unknown | undefined>;
+  hooks?: Record<string, unknown | undefined>;
+  context?: Record<string, unknown | undefined>;
+  vault?: Record<string, unknown | undefined>;
+}
+
+export interface ConfigEvalContext {
+  vars: Record<string, string>;
+  dirFiles: string[];
+}
+
+export type InstallScope = "project" | "user" | "machine" | "global" | "system" | "host";
+export type EnsureState = "present" | "absent" | "latest";
+export type RebootPolicy = "defer" | "prompt" | "auto" | "never";
+export type RebootBehavior = "none" | "if_required" | "required";
+export type DesiredPackageSource =
+  | { type: "vpkg"; package?: string; path?: string; registry?: string }
+  | { type: "ospm"; provider: string; package: string };
+export interface DesiredPackageSpec {
+  /** Step/package identifier. Optional in map form (the key is the id) or when inferable. */
+  id?: string;
+  source?: DesiredPackageSource;
+  /** Flat OSPM provider shorthand (alternative to `source`). */
+  provider?: string;
+  /** Flat package name shorthand (alternative to `source`). */
+  package?: string;
+  /** Flat local package/manifest path shorthand (alternative to `source`). */
+  path?: string;
+  /** Flat registry name shorthand (alternative to `source`). */
+  registry?: string;
+  scope?: InstallScope;
+  /** Alias for `scope`. */
+  target?: InstallScope;
+  version?: string;
+  ensure?: EnsureState;
+  /** Single OS selector or list of selectors. */
+  os?: TargetOs | TargetOs[];
+  /** Single architecture selector or list of selectors. */
+  arch?: TargetArch | TargetArch[];
+  dependsOn?: string[];
+  depends_on?: string[];
+  reboot?: RebootBehavior;
+  rebootReason?: string;
+  reboot_reason?: string;
+  acceptDemands?: string[];
+  accept_demands?: string[];
+  sideBySide?: boolean;
+  side_by_side?: boolean;
+}
+/** Concise packages form: list of shorthand strings/objects, or a map keyed by id/provider shorthand. */
+export type DesiredPackagesConfig =
+  | Array<string | DesiredPackageSpec>
+  | Record<string, string | DesiredPackageSpec>;
+/** Concise registries form: list of entries, or a map of name to location. */
+export type MachineRegistriesConfig =
+  | Array<{ name: string; location: string }>
+  | Record<string, string>;
+export interface MachineProfileConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  /** Machine identity. Optional in concise host configs (derived from filename/fallback). */
+  machine?: { id: string; name?: string; version?: string; description?: string };
+  defaults?: {
+    scope?: InstallScope;
+    rebootPolicy?: RebootPolicy;
+    reboot_policy?: RebootPolicy;
+    allowMajorUpgrades?: boolean;
+    allow_major_upgrades?: boolean;
+  };
+  registries?: MachineRegistriesConfig;
+  packages?: DesiredPackagesConfig;
+  /** Alias for `packages`. */
+  tools?: DesiredPackagesConfig;
+  /** Embedded Vaelget section inside a host document. */
+  vaelget?: MachineProfileConfig;
+}
+/** Result of `definePackages`: a machine profile carrying only `packages`. */
+export interface DefinePackagesResult {
+  __vaelgetKind: "machine_profile";
+  packages: DesiredPackagesConfig;
+}
+/** Identity/factory helper for a concise desired-packages list or map. */
+export function definePackages(
+  packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>),
+): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
+export type MachineConfigFactory<T extends MachineProfileConfig = MachineProfileConfig> =
+  (ctx: ConfigEvalContext) => T | Promise<T>;
+
+export type ConfigFactory<T extends VaelManifestConfig = VaelManifestConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export interface BundleFileMapping {
+  src: string;
+  dest?: string;
+  executable?: boolean;
+}
+
+export interface BundlePackageConfig {
+  manifest: VaelManifestConfig;
+  binDir?: string;
+  bin_dir?: string;
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  bins?: BundleFileMapping[];
+  files?: BundleFileMapping[];
+  scripts?: BundleFileMapping[];
+}
+
+export interface VaelBundleConfig {
+  packages: BundlePackageConfig[];
+  meta?: VaelManifestConfig;
+  latest?: string;
+}
+
+export interface SourceMatrixTargetInfo {
+  readonly target: string;
+  readonly os: TargetOs | string;
+  readonly arch: TargetArch | string;
+  readonly abi?: string;
+}
+
+export interface SourceMatrixEntry {
+  target?: string;
+  os?: TargetOs | string;
+  arch?: TargetArch | string;
+  abi?: string;
+  url?: string;
+  asset?: string;
+  sha256?: string;
+  sha512?: string;
+  blake3?: string;
+  format?: ArchiveFormat;
+  strip_components?: number;
+  stripComponents?: number;
+  verify_bin?: string;
+  verifyBin?: string;
+  allow_relative_symlinks?: boolean;
+  allowRelativeSymlinks?: boolean;
+  extract?: boolean;
+  members?: string[];
+  github?: GithubReleaseRefConfig;
+  [key: string]: unknown;
+}
+
+export interface SourceMatrixGithubOptions {
+  repo: string;
+  tag: string;
+  asset?: string;
+}
+
+export interface SourceMatrixOptions {
+  github?:
+    | { repo: string; tag: string }
+    | ((
+        target: SourceMatrixTargetInfo,
+        entry: SourceMatrixEntry,
+      ) => SourceMatrixGithubOptions | undefined);
+  url?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  format?:
+    | ArchiveFormat
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => ArchiveFormat | string | undefined);
+  stripComponents?:
+    | number
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => number | undefined);
+  strip_components?:
+    | number
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => number | undefined);
+  verifyBin?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  verify_bin?:
+    | string
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => string | undefined);
+  extract?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  allowRelativeSymlinks?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  allow_relative_symlinks?:
+    | boolean
+    | ((target: SourceMatrixTargetInfo, entry: SourceMatrixEntry) => boolean | undefined);
+  omitAbi?: string[];
+  defaultArchiveFormat?: boolean;
+  map?: (
+    source: ExternalSourceConfig,
+    target: SourceMatrixTargetInfo,
+    entry: SourceMatrixEntry,
+  ) => ExternalSourceConfig;
+}
+
+export type SourceMatrixOptionsFactory = (
+  target: SourceMatrixTargetInfo,
+  entry: SourceMatrixEntry,
+) => Partial<ExternalSourceConfig> | SourceMatrixOptions | undefined;
+
+export function sourceMatrix(
+  entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+  options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+): ExternalSourceConfig[];
+
+export type ExternalReleaseData = Record<string, unknown>;
+
+export interface ExternalReleasesConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  package: Omit<PackageMetadataConfig, "version" | "kind">;
+  latest?: string;
+  demands?:
+    | ManifestDemandsConfig
+    | ((rel: ExternalReleaseData, version: string) => ManifestDemandsConfig);
+  releases:
+    | Record<string, ExternalReleaseData>
+    | Array<ExternalReleaseData & { version: string }>;
+  sources: (rel: ExternalReleaseData, version: string) => ExternalSourceConfig[];
+  install?:
+    | InstallSpecConfig
+    | ((rel: ExternalReleaseData, version: string) => InstallSpecConfig);
+  dependencies?:
+    | DependencySpecConfig[]
+    | ((rel: ExternalReleaseData, version: string) => DependencySpecConfig[]);
+}
+
+export type ExternalReleasesFactory<T extends ExternalReleasesConfig = ExternalReleasesConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export function defineExternalReleases<T extends ExternalReleasesConfig>(
+  spec: T | ExternalReleasesFactory<T>,
+): VaelBundleConfig | ExternalReleasesFactory<T>;
+
+export type BundleFactory<T extends VaelBundleConfig = VaelBundleConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export interface TargetMatrixEntry {
+  os: TargetOs;
+  arch: TargetArch;
+  abi?: string;
+  id?: string;
+  name?: string;
+  versionReq?: string;
+  version_req?: string;
+  binDir?: string;
+  bin_dir?: string;
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  bins?: BundleFileMapping[];
+  files?: BundleFileMapping[];
+  scripts?: BundleFileMapping[];
+  install?: InstallSpecConfig;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+}
+
+export interface TargetMatrixConfig {
+  schemaVersion?: 1;
+  schema_version?: 1;
+  package: Omit<PackageMetadataConfig, "kind">;
+  demands?: ManifestDemandsConfig;
+  dependencies?: DependencySpecConfig[];
+  filesDir?: string;
+  files_dir?: string;
+  scriptsDir?: string;
+  scripts_dir?: string;
+  install?: InstallSpecConfig | ((target: TargetMatrixEntry) => InstallSpecConfig);
+  versionReq?: string;
+  version_req?: string;
+  targets: TargetMatrixEntry[];
+  extraMetaTargets?: MetaTargetConfig[];
+  extra_meta_targets?: MetaTargetConfig[];
+}
+
+export type TargetMatrixFactory<T extends TargetMatrixConfig = TargetMatrixConfig> = (
+  ctx: ConfigEvalContext,
+) => T | Promise<T>;
+
+export interface VaelInstallSdk {
+  readonly context: {
+    readonly packageId: string;
+    readonly version: string;
+    readonly name: string;
+    readonly os: string;
+    readonly arch: string;
+    readonly scope: string;
+    readonly stagingFiles: readonly string[];
+    readonly vars: Readonly<Record<string, string>>;
+  };
+  mkdir(root: SafeRoot, path: string): void;
+  copyFile(
+    src: string,
+    root: SafeRoot,
+    dest: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  /**
+   * Copy a directory from staging or `tmp:` (including `"."` or `"tmp:."` for the root) into a target root.
+   *
+   * `opts.allowRelativeSymlinks` defaults to `false` and is Unix-only; escaping, absolute, chained, directory, and dangling symlinks are rejected.
+   */
+  copyDir(
+    src: string,
+    root: SafeRoot,
+    dest: string,
+    opts?: { overwrite?: boolean; allowRelativeSymlinks?: boolean },
+  ): void;
+  writeFile(
+    root: SafeRoot,
+    dest: string,
+    content: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  writeConfig(
+    dest: string,
+    content: string,
+    opts?: { executable?: boolean; overwrite?: boolean },
+  ): void;
+  /** Publish an executable into `SafeRoot::Bin` from staging, `tmp:<rel>`, or `app:<rel>` trampoline shim (e.g. `"app:bin/java"`). */
+  installBin(src: string, name?: string): void;
+  installFont(src: string, name?: string): void;
+  installIcon(src: string, name: string, size?: string): void;
+  installDesktopIcon(opts: {
+    name: string;
+    exec: string;
+    icon?: string;
+    comment?: string;
+    categories?: string[];
+    terminal?: boolean;
+  }): void;
+  installMenuEntry(opts: {
+    name: string;
+    exec: string;
+    icon?: string;
+    comment?: string;
+    categories?: string[];
+    terminal?: boolean;
+    mimeTypes?: string[];
+  }): void;
+  registerFileExtension(opts: {
+    extension: string;
+    mimeType: string;
+    appName: string;
+    exec: string;
+    icon?: string;
+    description?: string;
+  }): void;
+  /**
+   * Extract a bounded archive into a target root.
+   *
+   * `opts.allowRelativeSymlinks` defaults to `false` and is Unix-only; escaping, absolute, chained, directory, and dangling symlinks are rejected.
+   */
+  extractArchive(opts: {
+    src: string;
+    format: Exclude<ArchiveFormat, "raw">;
+    root: SafeRoot;
+    dest: string;
+    stripComponents?: number;
+    members?: string[];
+    sha256?: string;
+    overwrite?: boolean;
+    allowRelativeSymlinks?: boolean;
+  }): void;
+  setPermissions(opts: {
+    root: PackagePrivateRoot;
+    path: string;
+    preset?: PermissionPreset;
+    unixMode?: number;
+    windowsAcl?: WindowsAclSpecConfig;
+    recursive?: boolean;
+  }): void;
+  installService(opts: ServiceSpecConfig): void;
+  installScheduledTask(opts: ServiceSpecConfig): void;
+  killProcess(opts: { name: string; gracefulTimeoutMs?: number; force?: boolean }): void;
+  setRegistryValue(opts: {
+    hive: RegistryHive;
+    subkey: string;
+    name?: string;
+    value: RegistryValueDataConfig;
+    overwrite?: boolean;
+  }): void;
+  /**
+   * Set or update a managed environment variable (`demands.env = true`).
+   *
+   * `value` is mutually exclusive with `root` and `path`, and at least one of
+   * `value`, `root`, or `path` is required. Providing `path` without `root`
+   * defaults `root` to `"system"` (`/` on Unix, `%SystemDrive%\\` on Windows);
+   * `op` defaults to `"set"`. Blocked keys (`PATH`, `LD_*`, `PROMPT_COMMAND`,
+   * etc.) and empty `prepend_path`/`append_path` values fail validation.
+   * `{{project_dir}}` expands only in `project` scope, and unset `${ENV_VAR}`
+   * roots are skipped at activation.
+   */
+  setEnv(
+    opts:
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          /** Literal or token-expanded value (`{{project_dir}}` in `project` scope); mutually exclusive with `root` and `path`. */
+          value: string;
+          root?: never;
+          path?: never;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        }
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          value?: never;
+          /** Base path anchor (`"app"`, `"bin"`, `"data"`, `"config"`, `"cache"`, `"system"`, `"/"`, or `"${ENV_VAR}"`). */
+          root: EnvPathRoot;
+          /** Relative path joined onto `root`; mutually exclusive with `value`. */
+          path?: string;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        }
+      | {
+          /** Environment variable name (blocked keys such as `PATH`, `LD_*`, and `PROMPT_COMMAND` are rejected). */
+          key: string;
+          value?: never;
+          root?: never;
+          /** Relative path joined onto `"system"` when `root` is omitted; mutually exclusive with `value`. */
+          path: string;
+          /** How to apply the value to the target environment (defaults to `"set"`). */
+          op?: EnvVarOp;
+        },
+  ): void;
+  /**
+   * Prepend a package directory (`"bin"`, `"app"`, or `"data"`) to `PATH` (`demands.env = true`).
+   *
+   * Omitting `opts` or `opts.root` defaults `root` to `"bin"`.
+   */
+  addToPath(opts?: {
+    /** Package directory anchor (`"bin"`, `"app"`, or `"data"`; defaults to `"bin"`). */
+    root?: PathRoot;
+    /** Optional relative subdirectory joined onto `root`. */
+    path?: string;
+  }): void;
+  getActions(): readonly unknown[];
+}
+
+declare module "vaelget:config" {
+  export const ENSURE: { readonly PRESENT: "present"; readonly ABSENT: "absent"; readonly LATEST: "latest" };
+  export const REBOOT_POLICY: { readonly DEFER: "defer"; readonly PROMPT: "prompt"; readonly AUTO: "auto"; readonly NEVER: "never" };
+  export const REBOOT: { readonly NONE: "none"; readonly IF_REQUIRED: "if_required"; readonly REQUIRED: "required" };
+  export function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
+  export function definePackages(packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>)): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
+  export const OS: {
+    readonly LINUX: "linux";
+    readonly MACOS: "macos";
+    readonly WINDOWS: "windows";
+    readonly ANY: "any";
+  };
+  export const ARCH: {
+    readonly X86_64: "x86_64";
+    readonly AARCH64: "aarch64";
+    readonly X86: "x86";
+    readonly ARM: "arm";
+    readonly RISCV64: "riscv64";
+    readonly ANY: "any";
+  };
+  export const KIND: {
+    readonly PACKAGE: "package";
+    readonly META: "meta";
+    readonly EXTERNAL: "external";
+  };
+  export function defineConfig<T extends VaelManifestConfig>(config: T | ConfigFactory<T>): T | ConfigFactory<T>;
+  export function defineBundle<T extends VaelBundleConfig>(
+    bundle: T | BundleFactory<T>,
+  ): T | BundleFactory<T>;
+  export function defineTargetMatrix<T extends TargetMatrixConfig>(
+    spec: T | TargetMatrixFactory<T>,
+  ): VaelBundleConfig | TargetMatrixFactory<T>;
+  export function defineExternalReleases<T extends ExternalReleasesConfig>(
+    spec: T | ExternalReleasesFactory<T>,
+  ): VaelBundleConfig | ExternalReleasesFactory<T>;
+  export function sourceMatrix(
+    entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+    options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+  ): ExternalSourceConfig[];
+  export function matrix<Axes extends Record<string, readonly unknown[]>>(
+    axes: Axes,
+  ): Array<{ [K in keyof Axes]: Axes[K][number] }>;
+  export function matrix<Axes extends Record<string, readonly unknown[]>, Out>(
+    axes: Axes,
+    mapFn: (combo: { [K in keyof Axes]: Axes[K][number] }, index: number) => Out | readonly Out[] | null | undefined,
+  ): Out[];
+  const _default: {
+    defineConfig: typeof defineConfig;
+    defineMachineConfig: typeof defineMachineConfig;
+    definePackages: typeof definePackages;
+    ENSURE: typeof ENSURE;
+    REBOOT_POLICY: typeof REBOOT_POLICY;
+    REBOOT: typeof REBOOT;
+    defineBundle: typeof defineBundle;
+    defineTargetMatrix: typeof defineTargetMatrix;
+    defineExternalReleases: typeof defineExternalReleases;
+    sourceMatrix: typeof sourceMatrix;
+    matrix: typeof matrix;
+    OS: typeof OS;
+    ARCH: typeof ARCH;
+    KIND: typeof KIND;
+  };
+  export default _default;
+}
+
+declare module "vaelget:vpkg" {
+  export * from "vaelget:config";
+  export { default } from "vaelget:config";
+}
+
+/**
+ * Canonical shared multi-tool config shim for `vaelenv.ts` files.
+ * Zero-privilege pure pass-through helpers: each returns its input
+ * unchanged so declarative files evaluate inside `vaelget-script` and
+ * only the `packages` section is extracted by `vget`.
+ */
+declare module "vael:env" {
+  export function defineConfig<T extends VaelEnvConfig = VaelEnvConfig>(config: T): T;
+  export function defineProject<T extends VaelEnvProjectConfig = VaelEnvProjectConfig>(project: T): T;
+  export function definePackages(packages: DesiredPackagesConfig): DesiredPackagesConfig;
+  export function defineTask<T extends Record<string, unknown | undefined>>(task: T): T;
+  export function defineJob<T extends Record<string, unknown | undefined>>(job: T): T;
+  export function defineContext<T extends Record<string, unknown | undefined>>(context: T): T;
+  export function defineEnv<T extends Record<string, unknown | undefined>>(env: T): T;
+  export function defineVault<T extends Record<string, unknown | undefined>>(vault: T): T;
+  const _default: {
+    defineConfig: typeof defineConfig;
+    defineProject: typeof defineProject;
+    definePackages: typeof definePackages;
+    defineTask: typeof defineTask;
+    defineJob: typeof defineJob;
+    defineContext: typeof defineContext;
+    defineEnv: typeof defineEnv;
+    defineVault: typeof defineVault;
+  };
+  export default _default;
+}
+
+declare global {
+  function defineMachineConfig<T extends MachineProfileConfig>(profile: T | MachineConfigFactory<T>): T | MachineConfigFactory<T>;
+  function definePackages(packages: DesiredPackagesConfig | ((ctx: ConfigEvalContext) => DesiredPackagesConfig | Promise<DesiredPackagesConfig>)): DefinePackagesResult | ((ctx: ConfigEvalContext) => Promise<DefinePackagesResult>);
+  function defineConfig<T extends VaelManifestConfig>(
+    config: T | ConfigFactory<T>,
+  ): T | ConfigFactory<T>;
+  function defineBundle<T extends VaelBundleConfig>(
+    bundle: T | BundleFactory<T>,
+  ): T | BundleFactory<T>;
+  function defineTargetMatrix<T extends TargetMatrixConfig>(
+    spec: T | TargetMatrixFactory<T>,
+  ): VaelBundleConfig | TargetMatrixFactory<T>;
+  function defineExternalReleases<T extends ExternalReleasesConfig>(
+    spec: T | ExternalReleasesFactory<T>,
+  ): VaelBundleConfig | ExternalReleasesFactory<T>;
+  function sourceMatrix(
+    entries: Record<string, SourceMatrixEntry> | SourceMatrixEntry[],
+    options?: SourceMatrixOptions | SourceMatrixOptionsFactory,
+  ): ExternalSourceConfig[];
+}
+"##
+
+/// Alias for [[CONFIG_TYPES_DTS]] exposing the full `vaelget.d.ts` ambient declaration asset.
+pub const VAELGET_DTS: str = CONFIG_TYPES_DTS
+
+/// Canonical portable `vael:env` module specifier re-exported from the `vaelenv` package.
+pub const VAELENV_MODULE_SPECIFIER: str = vaelenv.MODULE_SPECIFIER
+
+/// Inert portable `vael:env` ESM shim re-exported from the `vaelenv` package.
+pub const VAELENV_MODULE_JS: str = vaelenv.MODULE_JS
+
+/// Standalone ambient TypeScript declarations for `vael:env` re-exported from the `vaelenv` package.
+pub const VAELENV_TYPES_DTS: str = vaelenv.MODULE_DTS

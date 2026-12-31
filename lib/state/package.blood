@@ -1,0 +1,11 @@
+/// Strict SQLite state store for sources, exact pins, bundle plans, and installed artifact journals.
+Package {
+    name: "vaelget.state"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

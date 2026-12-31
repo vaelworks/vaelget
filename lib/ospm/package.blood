@@ -1,0 +1,15 @@
+/// Universal OS package manager integration powered by neotales.ospm and extended cross-platform adapters.
+Package {
+    name: "vaelget.ospm"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "neotales.ospm", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/ospm/facade" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.ospm.core", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/ospm/core" } }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

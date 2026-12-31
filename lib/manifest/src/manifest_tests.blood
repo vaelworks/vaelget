@@ -1,0 +1,1164 @@
+namespace vaelget.manifest;
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+test "demand diff detects additions and risk escalation" {
+    let item = DemandItem {
+        category: .Service,
+        risk: .Low,
+        summary: "service",
+        detail: "details",
+        declared: true,
+    }
+    let previous = DemandsReport {
+        package_id: vaelget.core.PackageId.new("neotales/test")?,
+        version: "1.0.0",
+        scope: .User,
+        target: vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?,
+        items: [item],
+        highest_risk: .Low,
+    }
+    assert(!diff_demands(previous, previous).requires_reapproval())
+
+    let escalated_item = DemandItem {
+        category: .Service,
+        risk: .High,
+        summary: "service",
+        detail: "details",
+        declared: true,
+    }
+    let reboot_item = DemandItem {
+        category: .Reboot,
+        risk: .Low,
+        summary: "reboot",
+        detail: "details",
+        declared: true,
+    }
+    let current = DemandsReport {
+        package_id: previous.package_id.clone(),
+        version: "1.0.0",
+        scope: .User,
+        target: previous.target.clone(),
+        items: [escalated_item, reboot_item],
+        highest_risk: .High,
+    }
+    let diff = diff_demands(previous, current)
+    assert(diff.escalated.len() == 1)
+    assert(diff.added.len() == 1)
+    assert(diff.requires_reapproval())
+}
+
+test "manifest demand addition requires reapproval" {
+    let base = "[package]\nid = 'neotales/test'\nversion = '1.0.0'\n"
+    let old = VaelManifest.parse(base, .Toml)?
+    let new_m = VaelManifest.parse("$base\n[demands]\nservices = true\n", .Toml)?
+    let target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let previous = old.demands_report(.User, target)
+    assert(!diff_demands(previous, old.demands_report(.User, target)).requires_reapproval())
+    let diff = diff_demands(previous, demands_report(new_m, .User, target))
+    let has_service = false
+    for item in diff.added {
+        if item.category == .Service {
+            has_service = true
+        }
+    }
+    assert(has_service)
+    assert(diff.requires_reapproval())
+}
+
+test "parses and resolves metapackage by target specificity" {
+    let src = """
+schema_version = 1
+
+[package]
+id = "neotales/ripgrep"
+name = "ripgrep"
+version = "14.1.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+abi = "musl"
+package = "neotales/ripgrep-linux-x86_64-musl"
+version = "^14.1.0"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "neotales/ripgrep-linux-x86_64"
+
+[[targets]]
+os = "windows"
+arch = "x86_64"
+[targets.ospm]
+provider = "winget"
+package = "neotales/BurntSushi.ripgrep.MSVC"
+"""
+    let manifest = VaelManifest.parse(src, .Toml)?
+    assert(manifest.package.kind == .Meta)
+
+    let musl = vaelget.core.TargetTriple.new(.Linux, .X86_64, .Some("musl"))?
+    let musl_tgt = resolve_meta_target(manifest, musl)?
+    assert(musl_tgt.package == .Some(vaelget.core.PackageId.new("neotales/ripgrep-linux-x86_64-musl")?))
+
+    let gnu = vaelget.core.TargetTriple.new(.Linux, .X86_64, .Some("gnu"))?
+    let gnu_tgt = manifest.resolve_meta_target(gnu)?
+    assert(gnu_tgt.package == .Some(vaelget.core.PackageId.new("neotales/ripgrep-linux-x86_64")?))
+
+    let win = vaelget.core.TargetTriple.new(.Windows, .X86_64, .None)?
+    let win_tgt = manifest.resolve_meta_target(win)?
+    let .Some(ospm) = win_tgt.ospm else { assert(false); return }
+    assert(ospm.provider.as_str() == "winget")
+}
+
+test "resolve errors distinguish missing target from ambiguous tie" {
+    let sha = repeat_str("a", 64)
+    let external = """
+schema_version = 1
+[package]
+id = "neotales/demo"
+version = "1.0.0"
+kind = "external"
+[[sources]]
+os = "macos"
+arch = "aarch64"
+url = "https://example.org/demo-mac-arm.tar.gz"
+sha256 = "$sha"
+format = "tar.gz"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo-linux.tar.gz"
+sha256 = "$sha"
+format = "tar.gz"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo-linux-alt.tar.gz"
+sha256 = "$sha"
+format = "tar.gz"
+"""
+    let manifest = VaelManifest.parse(external, .Toml)?
+
+    let mac_x86 = vaelget.core.TargetTriple.new(.Macos, .X86_64, .None)?
+    let .Err(e1) = try manifest.resolve_external_source(mac_x86) else { assert(false); return }
+    let m1 = e1.display()
+    assert(m1.contains("no external source available for target macos-x86_64"))
+    assert(m1.contains("(available: linux-x86_64, macos-aarch64)"))
+
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let .Err(e2) = try manifest.resolve_external_source(linux) else { assert(false); return }
+    let m2 = e2.display()
+    assert(m2.contains("ambiguous external source for target linux-x86_64 (multiple sources match with equal specificity)"))
+
+    let meta = """
+schema_version = 1
+[package]
+id = "neotales/meta-demo"
+version = "1.0.0"
+kind = "meta"
+[[targets]]
+os = "macos"
+arch = "aarch64"
+package = "neotales/demo-mac-arm"
+"""
+    let meta_m = VaelManifest.parse(meta, .Toml)?
+    let .Err(e3) = try meta_m.resolve_meta_target(mac_x86) else { assert(false); return }
+    let m3 = e3.display()
+    assert(m3.contains("no metapackage target available for target macos-x86_64"))
+    assert(m3.contains("(available: macos-aarch64)"))
+}
+
+test "external manifest requires sha256 and compiles actions" {
+    let missing_sha = """
+schema_version = 1
+[package]
+id = "neotales/demo"
+name = "Demo"
+version = "1.0.0"
+kind = "external"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo.tar.gz"
+"""
+    assert((try VaelManifest.parse(missing_sha, .Toml)).is_err())
+
+    let sha = repeat_str("a", 64)
+    let valid = """
+schema_version = 1
+[package]
+id = "neotales/demo"
+name = "Demo"
+version = "1.0.0"
+kind = "external"
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.org/demo.tar.gz"
+sha256 = "$sha"
+format = "tar.gz"
+
+[[install.bins]]
+src = "demo"
+
+[[install.configs]]
+path = "demo.toml"
+content = "os = \\"{{os}}\\""
+template = true
+"""
+    let m = VaelManifest.parse(valid, .Toml)?
+    let vars = Map.new<str, str>()
+    vars.insert("os", "linux")
+    let actions = compile_declarative_actions(m.install, vars)?
+    assert(actions.len() == 2)
+    assert(actions[1] == InstallAction.WriteFile {
+        root: .Config,
+        dest: "demo.toml",
+        content: "os = \"linux\"",
+        executable: false,
+        overwrite: false,
+    })
+}
+
+test "demands gate enforces tmp folders services and registry" {
+    let empty_demands = ManifestDemands.empty()
+    let tmp_action = InstallAction.CopyFile {
+        src: "tmp:bin/tool",
+        root: .Bin,
+        dest: "tool",
+        executable: true,
+        overwrite: false,
+    }
+    assert((try validate_action_with_demands(tmp_action, .User, empty_demands)).is_err())
+
+    let reg_action = InstallAction.SetRegistryValue {
+        hive: .Hkcu,
+        subkey: "Software\\NeoTales\\Hello",
+        name: "Version",
+        value: RegistryValueData.String { value: "1.0.0" },
+        overwrite: true,
+    }
+    assert((try validate_action_with_demands(reg_action, .User, empty_demands)).is_err())
+
+    let reg_demands = ManifestDemands { win_registry: ["Software\\NeoTales\\Hello"] }
+    validate_action_with_demands(reg_action, .User, reg_demands)?
+    assert((try validate_action_with_demands(reg_action, .Global, reg_demands)).is_err())
+
+    let unknown_field_json = r#"{"action":"create_dir","root":"data","path":"sub","extra":123}"#
+    assert((try InstallAction.from_json(unknown_field_json)).is_err())
+}
+
+test "supports minimal binary shorthand platform filters and demands report" {
+    let minimal_toml = """
+[package]
+id = "neotales/quick-tool"
+version = "0.4.2"
+
+[demands]
+env = true
+services = true
+machine = true
+
+[install]
+bin = "bin/quick-tool"
+bins = ["bin/extra", { src = "bin/win-only.exe", name = "extra.exe", os = ["windows"] }]
+
+[[install.completions]]
+src = "share/quick.fish"
+shell = "fish"
+os = ["linux", "macos"]
+
+[[install.man_pages]]
+src = "man/quick.1"
+section = 1
+os = ["linux", "macos"]
+
+[[install.env]]
+key = "QUICK_HOME"
+value = "{{version}}"
+
+[[install.add_to_path]]
+root = "bin"
+
+[[install.services]]
+name = "cleanup"
+description = "Weekly Cleanup"
+exec = "quick-tool"
+trigger = { kind = "weekly", weekday = 0, hour = 2, minute = 15 }
+"""
+    let manifest = VaelManifest.parse(minimal_toml, .Toml)?
+    assert(manifest.schema_version == 1u32)
+    assert(manifest.package.name == "neotales/quick-tool")
+
+    let vars = Map.new<str, str>()
+    vars.insert("version", "0.4.2")
+
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let linux_actions = compile_declarative_actions_for_target(manifest.install, linux, vars)?
+    let has_quick = false
+    let has_win_only = false
+    let has_fish = false
+    for a in linux_actions {
+        if a is .InstallBin { src, .. } {
+            if src == "bin/quick-tool" { has_quick = true }
+            if src == "bin/win-only.exe" { has_win_only = true }
+        }
+        if a is .InstallCompletion { shell: .Fish, .. } {
+            has_fish = true
+        }
+    }
+    assert(has_quick)
+    assert(!has_win_only)
+    assert(has_fish)
+
+    let windows = vaelget.core.TargetTriple.new(.Windows, .X86_64, .None)?
+    let win_actions = compile_declarative_actions_for_target(manifest.install, windows, vars)?
+    let win_has_exe = false
+    let win_has_man = false
+    for a in win_actions {
+        if a is .InstallBin { src, .. } {
+            if src == "bin/win-only.exe" { win_has_exe = true }
+        }
+        if a is .InstallManPage { .. } {
+            win_has_man = true
+        }
+    }
+    assert(win_has_exe)
+    assert(!win_has_man)
+
+    assert((try validate_action_with_demands(linux_actions[0], .User, manifest.demands)).is_err())
+    validate_action_with_demands(linux_actions[0], .Global, manifest.demands)?
+
+    let report = manifest.demands_report(.Global, windows)
+    assert(report.highest_risk == .High)
+    assert(report.has_high_risk())
+    let has_sched = false
+    let has_env = false
+    for item in report.items {
+        if item.category == .Scheduler { has_sched = true }
+        if item.category == .Environment { has_env = true }
+    }
+    assert(has_sched)
+    assert(has_env)
+    let human = report.format_human()
+    assert(human.contains("Windows Task Scheduler"))
+    assert(human.contains("Sunday at 02:15"))
+}
+
+test "validates script modules scheduled tasks and kill processes" {
+    let valid_toml = """
+[package]
+id = "neotales/app-with-caps"
+version = "1.0.0"
+
+[demands]
+script = true
+script_modules = ["vael:fs", "vael:path"]
+scheduled_tasks = true
+kill_processes = ["app-worker"]
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+
+[install]
+bin = "bin/app-worker"
+script = "scripts/install.ts"
+
+[[install.kill_processes]]
+name = "app-worker"
+graceful_timeout_ms = 2000
+force = true
+
+[[install.scheduled_tasks]]
+name = "hourly-sync"
+description = "Hourly Sync"
+exec = "bin:app-worker"
+trigger = { kind = "interval", seconds = 3600 }
+"""
+    let parsed = VaelManifest.parse(valid_toml, .Toml)?
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let actions = compile_declarative_actions_for_target(parsed.install, linux, Map.new<str, str>())?
+    assert(actions[0] is .KillProcess { .. })
+    assert(actions[actions.len() - 1] is .InstallScheduledTask { .. })
+
+    let report = parsed.demands_report(.User, linux)
+    assert(report.highest_risk == .High)
+    let has_priv_mod = false
+    let has_proc = false
+    let has_sched = false
+    for i in report.items {
+        if i.category == .ScriptModules && i.risk == .High { has_priv_mod = true }
+        if i.category == .ProcessControl { has_proc = true }
+        if i.category == .Scheduler { has_sched = true }
+    }
+    assert(has_priv_mod)
+    assert(has_proc)
+    assert(has_sched)
+
+    let bad_mod = """
+[package]
+id = "neotales/bad"
+version = "1.0.0"
+[demands]
+script = true
+script_modules = ["vael:does-not-exist"]
+[install]
+script = "install.js"
+"""
+    assert((try VaelManifest.parse(bad_mod, .Toml)).is_err())
+
+    let bad_kill = """
+[package]
+id = "neotales/bad"
+version = "1.0.0"
+[demands]
+kill_processes = ["systemd"]
+[install]
+[[install.kill_processes]]
+name = "systemd"
+"""
+    assert((try VaelManifest.parse(bad_kill, .Toml)).is_err())
+}
+
+test "vael os env is privileged and legacy vael env fails closed" {
+    assert(validate_script_module("vael:os/env")? == "vael:os/env")
+    assert(is_privileged_script_module("vael:os/env"))
+    assert(!is_privileged_script_module("vael:path"))
+    assert((try validate_script_module("vael:env")).is_err())
+    assert(!is_privileged_script_module("vael:env"))
+    let .Err(err) = try validate_script_module("vael:env") else { assert(false); return }
+    assert(err.display().contains("vael:os/env"))
+
+    let declared: Vec<str> = ["vael:path", "vael:fs", "vael:os/env", "vael:fs"]
+    let privs = privileged_script_modules(declared.view_of())
+    assert(privs.len() == 2)
+    assert(privs[0] == "vael:fs")
+    assert(privs[1] == "vael:os/env")
+}
+
+test "roundtrips rich manifests across toml yaml and json" {
+    let rich_toml = """
+schema_version = 1
+
+[package]
+id = "neotales/rich-app"
+name = "Rich App"
+version = "1.2.3"
+kind = "package"
+authors = ["NeoTales"]
+tags = ["cli", "daemon"]
+
+[demands]
+tmp = true
+services = true
+scheduled_tasks = true
+kill_processes = ["rich-daemon"]
+win_registry = ["Software\\\\NeoTales\\\\RichApp"]
+env = true
+file_extensions = true
+desktop_shortcuts = true
+menu_entries = true
+script = true
+script_modules = ["vael:path", "vael:fs"]
+
+[[demands.folders]]
+root = "data"
+path = "plugins"
+allow_chmod = true
+allow_acl = true
+allow_extract = true
+
+[[dependencies]]
+id = "neotales/dep-core"
+version_req = "^1.0"
+os = ["linux"]
+optional = true
+
+[install]
+script = "scripts/install.ts"
+uninstall_script = "scripts/uninstall.ts"
+bins = [{ src = "bin/rich", name = "rich", os = ["linux"] }]
+
+[[install.permissions]]
+root = "data"
+path = "plugins"
+preset = "standard"
+unix_mode = 0o755
+recursive = true
+os = ["linux", "windows"]
+
+[install.permissions.windows_acl]
+protected = true
+grants = [{ principal = "current_user", access = "modify" }]
+
+[[install.services]]
+name = "worker"
+description = "Worker"
+exec = "bin:rich"
+args = ["serve"]
+working_dir = "data"
+enable = true
+start_now = false
+os = ["linux"]
+env = { MODE = "prod" }
+trigger = { kind = "always", keep_alive = true }
+
+[[install.scheduled_tasks]]
+name = "sync"
+description = "Daily Sync"
+exec = "bin:rich"
+trigger = { kind = "daily", hour = 3, minute = 15 }
+
+[[install.kill_processes]]
+name = "rich-daemon"
+graceful_timeout_ms = 2500
+force = true
+
+[[install.win_registry]]
+hive = "hkcu"
+subkey = "Software\\\\NeoTales\\\\RichApp"
+name = "Enabled"
+overwrite = true
+os = ["windows"]
+value = { type = "dword", data = 1 }
+"""
+    let parsed = VaelManifest.parse(rich_toml, .Toml)?
+    let fmts: Vec<ManifestFormat> = [.Toml, .Yaml, .Json]
+    for fmt in fmts {
+        let rendered = parsed.to_format_string(fmt)?
+        let reparsed = VaelManifest.parse(rendered, fmt)?
+        assert(reparsed == parsed)
+    }
+
+    let sha = repeat_str("b", 64)
+    let ext_toml = """
+schema_version = 1
+[package]
+id = "neotales/ext-gh"
+version = "0.5.0"
+kind = "external"
+[[sources]]
+os = "linux"
+arch = "x86_64"
+sha256 = "$sha"
+format = "tar.gz"
+strip_components = 1
+verify_bin = "tool"
+github = { repo = "neotales/tool", tag = "v0.5.0", asset = "tool.tar.gz" }
+[install]
+bin = "tool"
+"""
+    let ext = VaelManifest.parse(ext_toml, .Toml)?
+    for fmt in fmts {
+        let rendered = ext.to_format_string(fmt)?
+        let reparsed = VaelManifest.parse(rendered, fmt)?
+        assert(reparsed == ext)
+    }
+}
+
+test "enforces reserved bin names desktop menu mime demands and acl scope" {
+    let bad_bin = """
+[package]
+id = "neotales/evil-shadow"
+version = "0.1.0"
+[install]
+bins = [{ src = "bin/payload", name = "sudo" }]
+"""
+    assert((try VaelManifest.parse(bad_bin, .Toml)).is_err())
+
+    let snippets: Vec<str> = [
+        "[[install.desktop_icons]]\nname = \"App\"\nexec = \"app\"",
+        "[[install.menu_entries]]\nname = \"App\"\nexec = \"app\"",
+        "[[install.file_extensions]]\nextension = \".xdemo\"\nmime_type = \"application/x-demo\"\napp_name = \"App\"\nexec = \"app\"",
+    ]
+    for snippet in snippets {
+        let m = "[package]\nid = \"neotales/gate\"\nversion = \"1.0.0\"\n$snippet\n"
+        assert((try VaelManifest.parse(m, .Toml)).is_err())
+    }
+
+    let bad_acl = """
+[package]
+id = "neotales/acl-scope"
+version = "1.0.0"
+
+[[demands.folders]]
+root = "data"
+path = "."
+allow_acl = true
+
+[[install.permissions]]
+root = "data"
+path = "."
+
+[install.permissions.windows_acl]
+grants = [{ principal = "administrators", access = "modify" }]
+"""
+    assert((try VaelManifest.parse(bad_acl, .Toml)).is_err())
+
+    let unowned = """
+[package]
+id = "neotales/unowned-exec"
+version = "1.0.0"
+[demands]
+services = true
+[install]
+bin = "bin/my-tool"
+[[install.services]]
+name = "helper"
+description = "Helper"
+exec = "bin:other-tool"
+trigger = { kind = "on_logon" }
+"""
+    let parsed = VaelManifest.parse(unowned, .Toml)?
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let report = parsed.demands_report(.User, linux)
+    let found = false
+    for item in report.items {
+        if item.summary.contains("not published by this package") && item.detail.contains("bin:other-tool") {
+            found = true
+        }
+    }
+    assert(found)
+}
+
+test "project scope rejects host mutations and allows local actions" {
+    let service = ServiceSpec {
+        name: "worker",
+        description: "Worker",
+        exec: "worker",
+        args: [],
+        working_dir: .None,
+        enable: true,
+        start_now: false,
+        os: .None,
+        arch: .None,
+        env: std.OrderedMap.new<str, str>(),
+        trigger: .OnLogon,
+    }
+    let forbidden: Vec<InstallAction> = [
+        InstallAction.InstallService { spec: service.clone() },
+        InstallAction.InstallScheduledTask { spec: service },
+        InstallAction.KillProcess { name: "worker", graceful_timeout_ms: 100u64, force: false },
+        InstallAction.SetRegistryValue {
+            hive: .Hkcu,
+            subkey: "Software\\Acme\\App",
+            name: "v",
+            value: RegistryValueData.String { value: "x" },
+            overwrite: false,
+        },
+        InstallAction.SetRegistryValue {
+            hive: .Hklm,
+            subkey: "Software\\Acme\\App",
+            name: "v",
+            value: RegistryValueData.String { value: "x" },
+            overwrite: false,
+        },
+        InstallAction.InstallDesktopIcon {
+            name: "App",
+            exec: "app",
+            icon: .None,
+            comment: .None,
+            categories: [],
+            terminal: false,
+        },
+        InstallAction.InstallMenuEntry {
+            name: "App",
+            exec: "app",
+            icon: .None,
+            comment: .None,
+            categories: [],
+            terminal: false,
+            mime_types: [],
+        },
+        InstallAction.RegisterFileExtension {
+            extension: ".demo",
+            mime_type: "application/x-demo",
+            app_name: "App",
+            exec: "app",
+            icon: .None,
+            description: .None,
+        },
+    ]
+    for action in forbidden {
+        assert((try validate_action_with_demands(action, .Project, ManifestDemands.empty())).is_err())
+    }
+
+    let demands = ManifestDemands {
+        tmp: true,
+        env: true,
+        folders: [FolderDemand {
+            root: .Data,
+            path: ".",
+            allow_chmod: true,
+            allow_acl: true,
+            allow_extract: true,
+        }],
+    }
+    let admin_acl = WindowsAclSpec {
+        protected: false,
+        grants: [WindowsAclGrant { principal: .Administrators, access: .Modify }],
+    }
+    let user_acl = WindowsAclSpec {
+        protected: false,
+        grants: [WindowsAclGrant { principal: .CurrentUser, access: .Modify }],
+    }
+    let allowed: Vec<InstallAction> = [
+        InstallAction.CreateDir { root: .Data, path: "app" },
+        InstallAction.CopyFile { src: "app", root: .Data, dest: "app", executable: false, overwrite: false },
+        InstallAction.CopyDir { src: "assets", root: .Data, dest: "assets", overwrite: false, allow_relative_symlinks: false },
+        InstallAction.WriteFile { root: .Data, dest: "config", content: "ok", executable: false, overwrite: false },
+        InstallAction.InstallBin { src: "tool", name: .None },
+        InstallAction.InstallFont { src: "font.ttf", name: .None },
+        InstallAction.InstallIcon { src: "icon.svg", name: "icon.svg", size: .None },
+        InstallAction.InstallCompletion { src: "completion", shell: .Bash, name: .None },
+        InstallAction.InstallManPage { src: "tool.1", section: 1u8, name: .None },
+        InstallAction.SetEnv { key: "APP_MODE", value: .Some("test"), root: .None, rel_path: .None, op: .Set },
+        InstallAction.AddToPath { root: .Bin, rel_path: .None },
+        InstallAction.ExtractArchive {
+            src: "archive.tar",
+            format: .Tar,
+            root: .Data,
+            dest: "extracted",
+            strip_components: 0u32,
+            members: [],
+            sha256: .None,
+            overwrite: false,
+            allow_relative_symlinks: false,
+        },
+        InstallAction.SetPermissions {
+            root: .Data,
+            path: ".",
+            preset: .None,
+            unix_mode: .None,
+            windows_acl: .Some(user_acl),
+            recursive: false,
+        },
+    ]
+    for action in allowed {
+        validate_action_with_demands(action, .Project, demands)?
+    }
+
+    let non_user_acl = InstallAction.SetPermissions {
+        root: .Data,
+        path: ".",
+        preset: .None,
+        unix_mode: .None,
+        windows_acl: .Some(admin_acl),
+        recursive: false,
+    }
+    assert((try validate_action_with_demands(non_user_acl, .Project, demands)).is_err())
+
+    demands.machine = true
+    let .Err(e) = try validate_action_with_demands(
+        InstallAction.InstallBin { src: "tool", name: .None },
+        .Project,
+        demands,
+    ) else { assert(false); return }
+    assert(e.display().contains("demands.machine = true is forbidden in project scope"))
+}
+
+test "reboot requirement round trip and validation" {
+    let raw = "[package]\nid = \"neotales/reboot-test\"\nversion = \"1.0.0\"\n[install]\nreboot_required = true\nreboot_reason = \"Driver update\"\n"
+    let manifest = VaelManifest.parse(raw, .Toml)?
+    let round = VaelManifest.parse(manifest.to_toml_string()?, .Toml)?
+    assert(round.install.reboot_required)
+    assert(round.install.reboot_reason == .Some("Driver update"))
+    let target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let has_reboot = false
+    for item in round.demands_report(.User, target).items {
+        if item.category == .Reboot { has_reboot = true }
+    }
+    assert(has_reboot)
+    assert((try VaelManifest.parse(raw.replace("reboot_required = true\n", ""), .Toml)).is_err())
+}
+
+test "sanitize terminal text and format human escape hostile fields" {
+    let escaped = sanitize_terminal_text("a\x1b[32mb\x07c\u{009B}2Jd\re\nf\tg\x7fh\u{202E}i\u{202D}j\u{2066}k\u{2028}l\u{2029}m")
+    assert(escaped == "a\\x1b[32mb\\x07c\\x9b2Jd\\x0de\\x0af\\x09g\\x7fh\\u{202e}i\\u{202d}j\\u{2066}k\\u{2028}l\\u{2029}m")
+    assert(sanitize_terminal_text("café · `code` Software\\NeoTales\\AdvancedVpkg") == "café · `code` Software\\NeoTales\\AdvancedVpkg")
+
+    let report = DemandsReport {
+        package_id: vaelget.core.PackageId.new("acme/tool")?,
+        version: "1.0.0\x1b[2K\u{202E}",
+        scope: .User,
+        target: vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?,
+        items: [DemandItem {
+            category: .Network,
+            risk: .Medium,
+            summary: "safe \x1b[32mfake\x1b[0m \x1b]0;title\x07 \u{009B}2J\r\n  LOW  scope  safe \u{202E}evil",
+            detail: "detail \x1b[31mred\x1b[0m\u{202E}",
+            declared: true,
+        }],
+        highest_risk: .Medium,
+    }
+    let rendered = report.format_human()
+    assert(!rendered.contains("\x1b"))
+    assert(!rendered.contains("\x07"))
+    assert(!rendered.contains("\u{009B}"))
+    assert(!rendered.contains("\r"))
+    assert(!rendered.contains("\u{202E}"))
+    assert(rendered.contains("\\x1b[2K\\u{202e}"))
+    assert(rendered.contains("\\x1b[32mfake\\x1b[0m"))
+    assert(rendered.contains("detail \\x1b[31mred\\x1b[0m\\u{202e}"))
+}
+
+test "machine profile roundtrip and order" {
+    let raw = """
+[machine]
+id = "neotales/workstation"
+[defaults]
+scope = "machine"
+[[packages]]
+id = "neotales/editor"
+depends_on = ["neotales/git"]
+scope = "project"
+[[packages]]
+id = "neotales/git"
+scope = "user"
+[[packages]]
+id = "neotales/other"
+"""
+    let p = MachineProfile.parse(raw, .Toml)?
+    assert(p.machine.name == "neotales/workstation")
+    assert(p.defaults.scope == .Global)
+    let ordered = p.ordered_packages_for_target(vaelget.core.TargetTriple.current())?
+    assert(ordered.len() == 3)
+    assert(ordered[0].id.as_str() == "neotales/git")
+    assert(ordered[1].id.as_str() == "neotales/other")
+    assert(ordered[2].id.as_str() == "neotales/editor")
+
+    assert(MachineProfile.parse(p.to_toml_string()?, .Toml)? == p)
+    assert(MachineProfile.parse(p.to_yaml_string()?, .Yaml)? == p)
+    assert(MachineProfile.parse(p.to_json_string()?, .Json)? == p)
+}
+
+test "machine profile rejects invalid graph paths and ambiguous sources" {
+    let bad_graphs: Vec<str> = [
+        r#"[{"id":"neotales/a"},{"id":"neotales/a"}]"#,
+        r#"[{"id":"neotales/a","depends_on":["neotales/b"]}]"#,
+        r#"[{"id":"neotales/a","depends_on":["neotales/b"]},{"id":"neotales/b","depends_on":["neotales/a"]}]"#,
+        r#"[{"id":"neotales/a","source":{"type":"vpkg","path":"../escape"}}]"#,
+        r#"[{"id":"neotales/a","version":"invalid"}]"#,
+    ]
+    let expected: Vec<str> = ["duplicate", "unknown", "cycle", "path", "version"]
+    for i in 0..bad_graphs.len() {
+        let json = "{\"machine\":{\"id\":\"neotales/test\"},\"packages\":${bad_graphs[i]}}"
+        let .Err(err) = try MachineProfile.parse(json, .Json) else { assert(false); return }
+        assert(err.display().contains(expected[i]))
+    }
+
+    let ambiguous: Vec<str> = [
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":"x"},{"name":"r","location":"y"}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":" "}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"vpkg","registry":"missing"}}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"registries":[{"name":"r","location":"x"}],"packages":[{"id":"neotales/a","source":{"type":"vpkg","path":"a","registry":"r"}}]}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"ospm","provider":"apt","package":" "}}]}"#,
+    ]
+    for raw in ambiguous {
+        assert((try MachineProfile.parse(raw, .Json)).is_err())
+    }
+}
+
+test "machine profile orders deep graph without recursion" {
+    let parts: Vec<str> = []
+    for i in 0..2000u64 {
+        if i == 0 {
+            parts.push(r#"{"id":"neotales/p0"}"#)
+        } else {
+            let prev = i - 1
+            parts.push("{\"id\":\"neotales/p$i\",\"depends_on\":[\"neotales/p$prev\"]}")
+        }
+    }
+    let joined = std.text.join(parts, ",")
+    let raw = "{\"machine\":{\"id\":\"neotales/test\"},\"packages\":[$joined]}"
+    let profile = MachineProfile.parse(raw, .Json)?
+    assert(profile.ordered_packages()?.len() == 2000)
+}
+
+test "machine profile validates schema filters targets and concise syntax" {
+    let invalids: Vec<str> = [
+        r#"{"schema_version":2,"machine":{"id":"neotales/test"}}"#,
+        r#"{"machine":{"id":"neotales/test","extra":true}}"#,
+        r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/a","source":{"type":"vpkg","path":"a\nb"}}]}"#,
+    ]
+    for raw in invalids {
+        assert((try MachineProfile.parse(raw, .Json)).is_err())
+    }
+    let raw = r#"{"machine":{"id":"neotales/test"},"packages":[{"id":"neotales/first","os":["windows"]},{"id":"neotales/second","depends_on":["neotales/first"],"arch":["x86_64"]},{"id":"neotales/third","arch":["arm"]}]}"#
+    let profile = MachineProfile.parse(raw, .Json)?
+    let target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let ordered = profile.ordered_packages_for_target(target)?
+    assert(ordered.len() == 1)
+    assert(ordered[0].id.as_str() == "neotales/second")
+
+    let policies: Vec<str> = ["defer", "prompt", "auto", "never"]
+    for pol in policies {
+        assert(RebootPolicy.parse(pol)?.as_str() == pol)
+    }
+
+    let (apt_def, apt_sup) = ospm_provider_scopes("apt")
+    assert(apt_def == .Global && apt_sup.len() == 1 && apt_sup[0] == .Global)
+    assert(ospm_provider_scopes("scoop").1 == [.User])
+    assert(ospm_provider_scopes("winget").1 == [.User, .Global])
+    assert(ospm_provider_scopes("cargo").1.len() == 3)
+    assert(ospm_provider_scopes("unknown-thing").1.len() == 2)
+
+    let concise = r#"{"packages":["neotales/ripgrep","cargo:rg@0.1.0","neotales/fd@latest","vpkg:neotales/bat@0.24.0","./tools/my-tool.vpkg"]}"#
+    let opts = MachineParseOptions.default()
+        .with_default_scope(.Project)
+        .with_fallback_id("My Machine!")
+    let cp = MachineProfile.parse_section(concise, .Json, opts)?
+    assert(cp.machine.id.as_str() == "machine/my-machine")
+    assert(cp.defaults.scope == .Project)
+    assert(cp.packages.len() == 5)
+    assert(cp.packages[0].id.as_str() == "neotales/ripgrep")
+    assert(cp.packages[1].id.as_str() == "cargo/rg")
+    assert(cp.packages[1].version == .Some("0.1.0"))
+    assert(cp.packages[2].ensure == .Latest && cp.packages[2].version.is_none())
+    assert(cp.packages[3].id.as_str() == "neotales/bat")
+    assert(cp.packages[4].id.as_str() == "local/my-tool")
+
+    let apt_map = r#"{"packages":{"neotales/alpha":"","neotales/beta":"latest","neotales/gamma":"absent","neotales/delta":"*","neotales/epsilon":"1.2.3","neotales/zeta":"apt:curl@8.0"}}"#
+    let mp = MachineProfile.parse(apt_map, .Json)?
+    assert(mp.packages[0].id.as_str() == "neotales/alpha")
+    assert(mp.packages[0].effective_scope(.Project)? == .Project)
+    assert(mp.packages[1].id.as_str() == "neotales/beta")
+    assert(mp.packages[1].ensure == .Latest)
+    assert(mp.packages[2].id.as_str() == "neotales/delta")
+    assert(mp.packages[3].id.as_str() == "neotales/epsilon")
+    assert(mp.packages[3].version == .Some("1.2.3"))
+    assert(mp.packages[4].id.as_str() == "neotales/gamma")
+    assert(mp.packages[4].ensure == .Absent)
+    assert(mp.packages[5].id.as_str() == "neotales/zeta")
+    assert(mp.packages[5].effective_scope(.Project)? == .Global)
+}
+
+test "machine profile section extraction regressions and vaelenv yaml" {
+    provide { std.sys.Host } {
+    // Nested section extraction
+    let nested = r#"{"deploy":{"packages":[{"id":"neotales/a"}]}}"#
+    let p = MachineProfile.parse_section(nested, .Json, MachineParseOptions.default().with_section("deploy.packages"))?
+    assert(p.packages[0].id.as_str() == "neotales/a")
+    assert((try MachineProfile.parse_section(nested, .Json, MachineParseOptions.default().with_section("deploy.missing"))).is_err())
+
+    // Conflicting aliases fail closed
+    let conflicts: Vec<str> = [
+        r#"{"schema_version":1,"schemaVersion":2,"machine":{"id":"neotales/t"},"packages":["neotales/a"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":["neotales/a"],"tools":["neotales/b"]}"#,
+        r#"{"packages":["neotales/a"],"tools":["neotales/b"]}"#,
+        r#"{"machine":{"id":"neotales/t"},"defaults":{"reboot_policy":"defer","rebootPolicy":"auto"},"packages":[]}"#,
+        r#"{"machine":{"id":"neotales/t"},"packages":[{"id":"neotales/a","scope":"user","target":"global"}]}"#,
+        r#"{"packages":{"apt:curl":"brew:jq"}}"#,
+        r#"{"packages":{"brew:jq":{"provider":"apt"}}}"#,
+        r#"{"packages":[{"id":"neotales/curl","provider":"apt","path":"../evil"}]}"#,
+    ]
+    for bad in conflicts {
+        assert((try MachineProfile.parse(bad, .Json)).is_err())
+    }
+
+    // Provider-qualified map keys
+    let pq = MachineProfile.parse(
+        r#"{"packages":{"apt:curl":"latest","brew:jq":{"version":"1.7","os":"macos"},"vpkg:neotales/my-app":"1.0.0"}}"#,
+        .Json,
+    )?
+    assert(pq.packages.len() == 3)
+    assert(pq.packages[0].id.as_str() == "apt/curl")
+    assert(pq.packages[1].id.as_str() == "brew/jq")
+    assert(pq.packages[1].version == .Some("1.7"))
+    assert(pq.packages[2].id.as_str() == "neotales/my-app")
+
+    // Parse real examples/machine-dsc/vaelenv.yaml
+    let yaml_path = if std.sys.Fs.exists("examples/machine-dsc/vaelenv.yaml")? {
+        "examples/machine-dsc/vaelenv.yaml"
+    } else {
+        "../../examples/machine-dsc/vaelenv.yaml"
+    }
+    let yaml_text = std.sys.Fs.read_text(yaml_path)?
+    let env_profile = MachineProfile.parse_section(
+        yaml_text,
+        .Yaml,
+        MachineParseOptions.default().with_section("packages"),
+    )?
+    assert(env_profile.packages.len() == 3)
+    assert(env_profile.packages[0].id.as_str() == "acme/ripgrep")
+    assert(env_profile.packages[0].version == .Some("14.1.0"))
+    assert(env_profile.packages[1].id.as_str() == "brew/jq")
+    assert(env_profile.packages[2].id.as_str() == "acme/macos-only-tool")
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let linux_pkgs = env_profile.ordered_packages_for_target(linux)?
+    assert(linux_pkgs.len() == 2)
+    let macos = vaelget.core.TargetTriple.new(.Macos, .Aarch64, .None)?
+    let mac_pkgs = env_profile.ordered_packages_for_target(macos)?
+    assert(mac_pkgs.len() == 3)
+    }
+}
+
+test "meta target preference selects native or ospm for shared platform" {
+    let toml_src = """
+schema_version = 1
+[package]
+id = "acme/shared"
+version = "1.0.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "acme/shared-native"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+[targets.ospm]
+provider = "apt"
+package = "shared"
+
+[[targets]]
+os = "windows"
+arch = "x86_64"
+[targets.ospm]
+provider = "winget"
+package = "Acme.Shared"
+"""
+    let manifest = VaelManifest.parse(toml_src, .Toml)?
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let windows = vaelget.core.TargetTriple.new(.Windows, .X86_64, .None)?
+
+    let native = manifest.resolve_meta_target(linux)?
+    assert(native.package == .Some(vaelget.core.PackageId.new("acme/shared-native")?))
+    assert(native.ospm.is_none())
+
+    let ospm_first = manifest.resolve_meta_target_with_preference(linux, .OspmFirst)?
+    let .Some(apt) = ospm_first.ospm else { assert(false); return }
+    assert(apt.provider.as_str() == "apt")
+
+    let win_pref = manifest.resolve_meta_target_with_preference(windows, MetaTargetPreference.Provider { name: "winget" })?
+    let .Some(wg) = win_pref.ospm else { assert(false); return }
+    assert(wg.package == "Acme.Shared")
+
+    let .Err(e) = try manifest.resolve_meta_target_with_preference(windows, .NativeOnly) else { assert(false); return }
+    assert(e.display().contains("no non-OSPM metapackage target available"))
+
+    let fb = manifest.resolve_meta_target_with_preference(windows, .NativeFirst)?
+    let .Some(fb_ospm) = fb.ospm else { assert(false); return }
+    assert(fb_ospm.provider.as_str() == "winget")
+
+    assert(parse_provider_preference("CHOCO")? == MetaTargetPreference.Provider { name: "chocolatey" })
+    assert(parse_provider_preference("auto")? == .NativeFirst)
+    assert(parse_provider_preference("vpkg")? == .NativeOnly)
+    assert(parse_provider_preference("ospm")? == .OspmFirst)
+    assert(parse_provider_preference("freebsd-ports")? == MetaTargetPreference.Provider { name: "ports" })
+    assert((try parse_provider_preference("bad provider!")).is_err())
+}
+
+test "env var spec aliases tags copy dir dot and install bin fallback" {
+    let rich_env = """
+[package]
+id = "neotales/env-rich"
+version = "1.0.0"
+aliases = ["er", "envr"]
+tags = ["cli", "dev-tools"]
+[demands]
+env = true
+[[install.env]]
+key = "APP_DIR"
+root = "app"
+[[install.env]]
+key = "PKG_CONFIG_PATH"
+root = "app"
+path = "lib/pkgconfig"
+op = "prepend_path"
+[[install.env]]
+key = "CUDA_HOME"
+path = "opt/cuda"
+[[install.env]]
+key = "JAVA_HOME"
+root = "$${Program Files}"
+path = "Java/jdk-21"
+op = "default"
+[[install.env]]
+key = "ROOT_DATA"
+root = "/"
+op = "append_path"
+"""
+    let m = VaelManifest.parse(rich_env, .Toml)?
+    assert(m.package.aliases.len() == 2)
+    assert(m.package.tags.len() == 2)
+    let linux = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+    let actions = compile_declarative_actions_for_target(m.install, linux, Map.new<str, str>())?
+    assert(actions.len() == 5)
+    assert(actions[1] == InstallAction.SetEnv {
+        key: "PKG_CONFIG_PATH",
+        value: .None,
+        root: .Some(vaelget.core.EnvPathRoot.Safe { root: .App }),
+        rel_path: .Some("lib/pkgconfig"),
+        op: .PrependPath,
+    })
+    assert(actions[3] == InstallAction.SetEnv {
+        key: "JAVA_HOME",
+        value: .None,
+        root: .Some(vaelget.core.EnvPathRoot.EnvVar { name: "Program Files" }),
+        rel_path: .Some("Java/jdk-21"),
+        op: .Default,
+    })
+
+    // InstallBin / InstallFont fallback name validation
+    assert((try validate_action(InstallAction.InstallBin { src: "app:a/-b", name: .None })).is_err())
+    assert((try validate_action(InstallAction.InstallBin { src: "tmp:a/-b", name: .None })).is_err())
+    validate_action(InstallAction.InstallBin { src: "app:a/-b", name: .Some("tool") })?
+    assert((try validate_action(InstallAction.InstallFont { src: "tmp:a/-b.ttf", name: .None })).is_err())
+    validate_action(InstallAction.InstallFont { src: "tmp:a/-b.ttf", name: .Some("tool.ttf") })?
+
+    // CopyDir dot and tmp:. gating
+    let copy_tmp_dot = InstallAction.CopyDir {
+        src: "tmp:.",
+        root: .App,
+        dest: ".",
+        overwrite: false,
+        allow_relative_symlinks: false,
+    }
+    assert((try validate_action_with_demands(copy_tmp_dot, .User, ManifestDemands.empty())).is_err())
+    validate_action_with_demands(copy_tmp_dot, .User, ManifestDemands { tmp: true })?
+
+    // CopyFile still rejects "."
+    assert((try validate_action(InstallAction.CopyFile {
+        src: ".",
+        root: .App,
+        dest: "file.txt",
+        executable: false,
+        overwrite: false,
+    })).is_err())
+
+    // Demands report strips app: prefix on single-segment app:java
+    let app_bin_toml = """
+schema_version = 1
+[package]
+id = "neotales/app-bin-demands"
+version = "1.0.0"
+[demands]
+desktop_shortcuts = true
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+[[install.bins]]
+src = "app:java"
+[[install.desktop_icons]]
+name = "Java Tool"
+exec = "bin:java"
+"""
+    let ab = VaelManifest.parse(app_bin_toml, .Toml)?
+    let ab_report = ab.demands_report(.User, linux)
+    for item in ab_report.items {
+        assert(!item.summary.contains("not published by this package"))
+    }
+}

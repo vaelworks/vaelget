@@ -1,0 +1,43 @@
+namespace vaelget.vpm;
+
+/// Runs `vpm` with injected OS/provider/output services and returns the exit status code.
+pub fn run_cli_with_services(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } {
+    match parse_cli(args.view_of()) {
+        .Version => {
+            CliOutput.write_stdout("vpm $VERSION\n")
+            0
+        },
+        .Help { text } => {
+            CliOutput.write_stdout(text)
+            0
+        },
+        .Error { message } => {
+            CliOutput.write_stderr("error: ${sanitize_line(message)}\n")
+            2
+        },
+        .Run { cli } => dispatch_cli(cli),
+    }
+}
+
+/// Testable CLI entry point backed by host environment, filesystem, process, and stdio layers.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide {
+        vaelget.ospm.ExecutableProbe.Path,
+        vaelget.ospm.ProcessRunner.Live,
+        vaelget.ospm.HttpTransport.Denied,
+        CliOutput.Live,
+    } {
+        run_cli_with_services(args)
+    }
+}
+
+/// Vaelget vpm CLI binary entry point.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

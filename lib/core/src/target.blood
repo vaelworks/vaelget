@@ -1,0 +1,180 @@
+namespace vaelget.core;
+
+/// Target operating system for packages, manifests, and metapackages.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum TargetOs {
+    Linux,
+    Macos,
+    Windows,
+    Any,
+}
+
+/// Returns the host operating system at compile time.
+pub fn TargetOs.current() -> TargetOs {
+    match std.os.target_os() {
+        0 => .Linux,
+        1 => .Macos,
+        2 => .Windows,
+        _ => .Any,
+    }
+}
+
+/// Returns the canonical lowercase name.
+pub fn TargetOs.as_str(os: TargetOs) -> str {
+    match os {
+        .Linux => "linux",
+        .Macos => "macos",
+        .Windows => "windows",
+        .Any => "any",
+    }
+}
+
+/// Returns true if `pattern` matches `host`.
+pub fn TargetOs.matches(pattern: TargetOs, host: TargetOs) -> bool {
+    if pattern == .Any || host == .Any {
+        true
+    } else {
+        pattern == host
+    }
+}
+
+/// Parses an OS name (`linux`, `macos`/`darwin`, `windows`/`win`, `any`/`*`).
+pub fn TargetOs.parse(s: str) -> TargetOs fails { CoreError } {
+    match to_ascii_lower(s.trim()) {
+        "linux" => .Linux,
+        "macos" | "darwin" => .Macos,
+        "windows" | "win" => .Windows,
+        "any" | "*" => .Any,
+        _ => fail CoreError.InvalidIdentity { message: "unknown target os" },
+    }
+}
+
+/// Target CPU architecture for packages, manifests, and metapackages.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum TargetArch {
+    X86_64,
+    Aarch64,
+    X86,
+    Arm,
+    Riscv64,
+    Any,
+}
+
+/// Returns the host CPU architecture.
+pub fn TargetArch.current() -> TargetArch {
+    match std.os.host_cpu() {
+        .X86_64 => .X86_64,
+        .Aarch64 => .Aarch64,
+    }
+}
+
+/// Returns the canonical lowercase name.
+pub fn TargetArch.as_str(arch: TargetArch) -> str {
+    match arch {
+        .X86_64 => "x86_64",
+        .Aarch64 => "aarch64",
+        .X86 => "x86",
+        .Arm => "arm",
+        .Riscv64 => "riscv64",
+        .Any => "any",
+    }
+}
+
+/// Returns true if `pattern` matches `host`.
+pub fn TargetArch.matches(pattern: TargetArch, host: TargetArch) -> bool {
+    if pattern == .Any || host == .Any {
+        true
+    } else {
+        pattern == host
+    }
+}
+
+/// Parses a CPU architecture name.
+pub fn TargetArch.parse(s: str) -> TargetArch fails { CoreError } {
+    match to_ascii_lower(s.trim()) {
+        "x86_64" | "amd64" | "x64" => .X86_64,
+        "aarch64" | "arm64" => .Aarch64,
+        "x86" | "i686" | "i386" => .X86,
+        "arm" | "armv7" => .Arm,
+        "riscv64" => .Riscv64,
+        "any" | "*" => .Any,
+        _ => fail CoreError.InvalidIdentity { message: "unknown target arch" },
+    }
+}
+
+/// Platform target triple (`os`, `arch`, optional `abi`).
+@derive(Eq, Hash, Ord, Show)
+pub struct TargetTriple {
+    pub os: TargetOs,
+    pub arch: TargetArch,
+    pub abi: Option<str>,
+}
+
+/// Constructs a validated target triple.
+pub fn TargetTriple.new(os: TargetOs, arch: TargetArch, abi: Option<str>) -> TargetTriple fails { CoreError } {
+    if abi is .Some(abi_val) {
+        if abi_val.is_empty() || abi_val.len() > 32 {
+            fail CoreError.InvalidIdentity { message: "invalid target abi" }
+        }
+        for i in 0..abi_val.len() {
+            let b = abi_val.byte(i)
+            if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' {
+                fail CoreError.InvalidIdentity { message: "invalid target abi" }
+            }
+        }
+    }
+    TargetTriple { os: os, arch: arch, abi: abi.clone() }
+}
+
+/// Returns the host target triple for the current build target.
+pub fn TargetTriple.current() -> TargetTriple {
+    let os = TargetOs.current()
+    let abi: Option<str> = match os {
+        .Linux => .Some("gnu"),
+        .Windows => .Some("msvc"),
+        _ => .None,
+    }
+    TargetTriple { os: os, arch: TargetArch.current(), abi: abi }
+}
+
+/// Computes match specificity when `selector` is evaluated against `host`.
+/// Exact OS (+4), exact arch (+2), exact ABI (+1).
+pub fn TargetTriple.specificity(selector: TargetTriple, host: TargetTriple) -> Option<u8> {
+    let os_score: u8 = if selector.os == .Any {
+        0
+    } else if selector.os == host.os {
+        4
+    } else {
+        return .None
+    }
+    let arch_score: u8 = if selector.arch == .Any {
+        0
+    } else if selector.arch == host.arch {
+        2
+    } else {
+        return .None
+    }
+    let abi_score: u8 = match selector.abi {
+        .None => 0,
+        .Some(a) => match host.abi {
+            .Some(b) if a == b => 1,
+            _ => return .None,
+        },
+    }
+    .Some(os_score + arch_score + abi_score)
+}
+
+/// Returns true if `selector` matches `host`.
+pub fn TargetTriple.matches(selector: TargetTriple, host: TargetTriple) -> bool {
+    selector.specificity(host).is_some()
+}
+
+/// Formats as `<os>-<arch>` or `<os>-<arch>-<abi>`.
+pub fn TargetTriple.to_str(t: TargetTriple) -> str {
+    let os_s = t.os.as_str()
+    let arch_s = t.arch.as_str()
+    match t.abi {
+        .Some(abi) => "$os_s-$arch_s-$abi",
+        .None => "$os_s-$arch_s",
+    }
+}

@@ -24,11 +24,11 @@ The installer downloads over HTTPS, verifies `SHA256SUMS.txt` before extraction,
 
 ### From source
 
-With a Rust toolchain:
+With a Blood `0.0.28` toolchain and Clang 16+:
 
 ```sh
-cargo install vaelget      # installs the native package manager: vget
-cargo install vaelget-pm   # installs the OS/language package wrapper: vpm
+blood pkg fetch
+./eng/ci.sh --build          # builds dist/vget and dist/vpm
 ```
 
 ### Updating
@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/instal
 
 The scripts download the release archive over HTTPS, verify it against `SHA256SUMS.txt` before extraction, and replace both `vget` and `vpm` in the selected directory (`--version` / `-Version` or `VAELGET_VERSION` pins a specific release tag instead of the latest). `SHA256SUMS.txt` is fetched from the same HTTPS release origin as the archive: it detects corruption and checksum mismatches, but it is **not a publisher signature** and does not authenticate a compromised release origin. Afterwards verify by explicit path — `<dir>/vget --version` and `<dir>/vpm --version` (`vget.exe` / `vpm.exe` on Windows) — and re-check `PATH` resolution, since a bare `vget` may still resolve to a different, shadowing copy.
 
-Building from source is a separate path with its own install root, not a drop-in upgrade for a bootstrap or custom install: `cargo install vaelget` / `cargo install vaelget-pm` install into Cargo's root (`$CARGO_HOME/bin` by default, or the directory given to Cargo's own `--root` flag), do not replace binaries in the bootstrap-selected directory, and may skip a reinstall of the same version — use `cargo install --force` only when intentionally reinstalling an identical version into that Cargo root. Verify the explicit paths and `PATH` resolution afterwards, as above.
+Building from source is a separate path with its own output directory (`dist/vget` and `dist/vpm`), not a drop-in upgrade for a bootstrap or custom install. Verify the explicit paths and `PATH` resolution afterwards, as above.
 
 If an intervening build was interrupted mid-self-update, its install directory may still hold `.vaelget-self-update.json` (the transaction journal), `.vaelget-self-update.lock`, and journal-listed `.vget.*.old.*` / `.vpm.*.old.*` backups or `.new.` staging files. No current code reads that journal, and it must not be treated as automatic recovery instructions: the journal records file names, destinations, and a transaction-wide `committed` flag, not proof that any particular backup exists, is valid, or is the right version, and there may be multiple backups. Stop any still-running intervening-build updater process, then preserve the journal and every uncertain file as-is for manual inspection — do not automatically move a backup over a destination or delete journal-listed files. Any manual inspection that later considers moving or removing a file must first verify that the name is a plain file name inside the identified install directory, map it to its expected destination, confirm it exists as a regular file and not a symlink, and account for multiple backups. Recovery is to reinstall a verified known-good pair into the identified directory with the bootstrap selector above, then verify the explicit binary paths and `PATH` resolution; uncertain journal files stay preserved until that manual inspection is done.
 
@@ -93,7 +93,7 @@ vget shell activate bash             # emit enter/switch/leave diff for the curr
 vget shell deactivate bash           # emit restoration diff
 ```
 
-`vget shell hook <shell> --shims` also prepends the managed shims directory. The same diff-only engine is reusable from Rust as `vaelget-env::shell` (`compute_shell_activation_diff`, `render_shell_hook`).
+`vget shell hook <shell> --shims` also prepends the managed shims directory. The same diff-only engine is reusable from Blood as `vaelget.env` (`compute_shell_activation_diff`, `render_shell_hook`).
 
 Create a package, validate it, pack it, then install it in an isolated root:
 
@@ -133,22 +133,24 @@ vget sources list              # alias: vget sources ls; `vget registry ...` als
 
 Versioned packages live in `installs/vpkg/<scope>/<name>/<version>/`. Package IDs are scoped `<scope>/<name>`; short aliases are only usable when approved by the active feed. Project state lives in `projects/<key>/state.sqlite`. Project scope does not write binaries into the project or user bin directory. Use `vget --project <dir> env` or `vget --project <dir> exec <command>` to activate installed project tools. [Vaelhearth](https://github.com/neotales/vaelhearth) can also activate them.
 
-## Workspace crates
+## Workspace packages (`lib/`)
 
-| Package | Role and key features |
+| Package | Role |
 | --- | --- |
-| [`vaelget-core`](crates/vaelget-core) | Shared library; default `signing` feature is optional. |
-| [`vaelget-config`](crates/vaelget-config) | Config/root-resolution library; default `signing` feature is optional. |
-| [`vaelget-manifest`](crates/vaelget-manifest) | Manifest, profile, and install-action library. |
-| [`vaelget-env`](crates/vaelget-env) | Lightweight environment embedder library. |
-| [`vaelget-state`](crates/vaelget-state) | SQLite state-journal library; bundled SQLite. |
-| [`vaelget-vpkg`](crates/vaelget-vpkg) | `.vpkg` builder, inspector, and extractor library. |
-| [`vaelget-registry`](crates/vaelget-registry) | Feed library; `default = []`, opt-in `network`. |
-| [`vaelget-script`](crates/vaelget-script) | Constrained QuickJS config and lifecycle-script library. |
-| [`vaelget-ospm`](crates/vaelget-ospm) | OS and language package-manager adapter library. |
-| [`vaelget-installer`](crates/vaelget-installer) | Transactional installer library; `vpkg`, `script`, `network`, and per-format `archive-*` features. |
-| [`vaelget`](crates/vget) | Binary package: `cargo install vaelget` installs `vget`, the native `.vpkg`/manifest/registry/desired-state CLI. |
-| [`vaelget-pm`](crates/vpm) | Binary package: `cargo install vaelget-pm` installs `vpm`, the universal OS/language package-manager wrapper. |
+| [`vaelget.core`](lib/core) | Shared identities, target triples, checksums, Ed25519 signing, path safety, and journal contracts. |
+| [`vaelget.config`](lib/config) | Strict config validation, policy/trust/feed resolution, `vaelenv` discovery, and platform roots. |
+| [`vaelget.manifest`](lib/manifest) | Manifest, machine DSC profile, demands, metapackage resolver, and install-action IR. |
+| [`vaelget.env`](lib/env) | Lightweight managed environment and diff-only shell activation library. |
+| [`vaelget.state`](lib/state) | SQLite state-journal library over `bsqlite` (schema v1–v6). |
+| [`vaelget.vpkg`](lib/vpkg) | Deterministic `.vpkg` builder, inspector, and checksum/signature-verified extractor. |
+| [`vaelget.registry`](lib/registry) | Static-hostable signed feed and metapackage/DAG registry client. |
+| [`vaelget.script`](lib/script) | Capability-gated config and lifecycle-script evaluator. |
+| [`vaelget.ospm`](lib/ospm) | 37 cross-platform OS and language package-manager adapters over `neotales.ospm`. |
+| [`vaelget.installer`](lib/installer) | Transactional installer, hardened archive extractor, side-by-side shims, and verifier. |
+| [`vaelget.vget_app`](lib/vget_app) | Pure-Blood `vget` CLI implementation shared by `vaelget.vget` and `vaelget.vget_pure`. |
+| [`vaelget.vget`](lib/vget) | Default `vget` binary (`vaelget.vget.main`) backed by AWS-LC TLS (`tls.awslc`). |
+| [`vaelget.vget_pure`](lib/vget_pure) | Pure-Blood `vget` binary (`vaelget.vget_pure.main`, `tls.Unaudited`) for static musl and `windows-arm64`. |
+| [`vaelget.vpm`](lib/vpm) | Universal OS/language package-manager CLI binary (`vaelget.vpm.main`). |
 
 ## Documentation
 
@@ -164,16 +166,16 @@ Versioned packages live in `installs/vpkg/<scope>/<name>/<version>/`. Package ID
 
 ## Development and checks
 
-Work on the `prototypes` branch. The `dev` branch intentionally contains only `README.md` and `LICENSE.md`.
+Active Blood development lands on the `blood` branch (the prior Rust implementation is archived at the `rust-archive` tag on `prototypes`; `dev` intentionally contains only `README.md` and `LICENSE.md`).
 
-Initialize the required OSPM submodule, then run the full quality gate:
+Fetch locked dependencies and run the full quality gate:
 
 ```sh
-git submodule update --init
-./eng/ci.sh
+blood pkg fetch
+./eng/ci.sh --build
 ```
 
-The workspace requires Rust 1.100.0. The CI script runs formatting, Clippy, and the installer and workspace test suites.
+The workspace requires Blood `0.0.28` (pinned in `workspace.blood`) and Clang 16+. `./eng/ci.sh` runs `blood check`, `blood lint`, and `blood test` across all packages under `lib/`, and `--build` compiles `dist/vget` and `dist/vpm`.
 
 ## License
 

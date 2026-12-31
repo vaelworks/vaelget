@@ -1,0 +1,553 @@
+namespace vaelget.vget_app;
+
+/// Scoped CLI output sink enabling deterministic stdout/stderr capture in tests.
+pub service CliOutput {
+    fn write_stdout(text: str)
+    fn write_stderr(text: str)
+    fn is_stdout_tty() -> bool
+    fn is_stderr_tty() -> bool
+}
+
+/// Live terminal output layer backed by `std.sys.Stdio`.
+pub layer CliOutput.Live: CliOutput needs { std.sys.Stdio } {
+    fn write_stdout(text: str) {
+        let bytes = std.bytes.of_str(text)
+        let _ = try std.sys.Stdio.write_out(bytes.view_of())
+    }
+
+    fn write_stderr(text: str) {
+        let out = if text.ends_with("\n") {
+            text[0..text.len() - 1].clone()
+        } else {
+            text.clone()
+        }
+        std.sys.Stdio.eprintln(out)
+    }
+
+    fn is_stdout_tty() -> bool {
+        std.sys.Stdio.is_tty(1)
+    }
+
+    fn is_stderr_tty() -> bool {
+        std.sys.Stdio.is_tty(2)
+    }
+}
+
+/// Prompt shown when a package's unaccepted demands require explicit confirmation.
+pub const DEMAND_PROMPT: str = "Accept these demands and continue? [y/N]: "
+
+/// CLI `--color` output mode.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+/// Parses a `--color` CLI argument (`auto`, `always`, `never`).
+pub fn ColorMode.parse(raw: str) -> ColorMode fails { vaelget.core.CoreError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "auto" => .Auto,
+        "always" => .Always,
+        "never" => .Never,
+        _ => fail vaelget.core.CoreError.InvalidIdentity {
+            message: "invalid --color value '$raw' (expected auto, always, or never)",
+        },
+    }
+}
+
+/// Resolved ANSI color capability for an output stream.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ColorLevel {
+    None,
+    Ansi256,
+    TrueColor,
+}
+
+/// Semantic color role in the zero-cyan Vaelget CLI palette.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Role {
+    /// Package ID / brand accent (House Purple `#A855F7`, xterm `135`).
+    Brand,
+    /// Version / category label (Royal Cobalt `#60A5FA`, xterm `75`).
+    Version,
+    /// Success / low risk (Emerald Green `#4ADE80`, xterm `78`).
+    Success,
+    /// Warning / medium risk (Warm Amber `#FBBF24`, xterm `214`).
+    Warning,
+    /// Error / high risk (Crimson Rose `#F43F5E`, xterm `203`).
+    Danger,
+    /// Muted labels and details (Neutral Gray `#8A8A8A`, xterm `245`).
+    Muted,
+}
+
+/// Returns the 24-bit TrueColor RGB triplet for this role.
+pub fn Role.rgb(role: Role) -> (u8, u8, u8) {
+    match role {
+        .Brand => (168, 85, 247),
+        .Version => (96, 165, 250),
+        .Success => (74, 222, 128),
+        .Warning => (251, 191, 36),
+        .Danger => (244, 63, 94),
+        .Muted => (138, 138, 138),
+    }
+}
+
+/// Returns the 8-bit xterm-256 color index for this role.
+pub fn Role.ansi256(role: Role) -> u8 {
+    match role {
+        .Brand => 135,
+        .Version => 75,
+        .Success => 78,
+        .Warning => 214,
+        .Danger => 203,
+        .Muted => 245,
+    }
+}
+
+priv fn is_terminal_unsafe(ch: u32) -> bool {
+    if ch < 0x20 || ch == 0x7F || (ch >= 0x80 && ch <= 0x9F) {
+        return true
+    }
+    ch == 0x061C
+        || ch == 0x200E
+        || ch == 0x200F
+        || (ch >= 0x202A && ch <= 0x202E)
+        || (ch >= 0x2066 && ch <= 0x2069)
+        || ch == 0x2028
+        || ch == 0x2029
+}
+
+priv fn push_hex_digit(mut out: str, nibble: u32) {
+    let d: u32 = nibble & 0xF
+    let zero_ch: u32 = 0x30
+    let a_ch: u32 = 0x61
+    let ch: u32 = if d < 10 { zero_ch + d } else { a_ch + (d - 10) }
+    let bytes: Vec<u8> = [ch.to_u8()]
+    let s = std.text.from_utf8(bytes) catch {
+        std.Malformed {} => "?",
+    }
+    out.push(s)
+}
+
+pub fn push_utf8_scalar(mut b: std.bytes.Bytes, ch: u32) {
+    if ch <= 0x7F {
+        b.push_byte(ch.to_u8())
+    } else if ch <= 0x7FF {
+        b.push_byte((0xC0 | (ch >> 6)).to_u8())
+        b.push_byte((0x80 | (ch & 0x3F)).to_u8())
+    } else if ch <= 0xFFFF {
+        b.push_byte((0xE0 | (ch >> 12)).to_u8())
+        b.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (ch & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (ch >> 18)).to_u8())
+        b.push_byte((0x80 | ((ch >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((ch >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (ch & 0x3F)).to_u8())
+    }
+}
+
+/// Escapes terminal control and bidi-override characters in untrusted single-line text.
+pub fn sanitize_terminal_text(input: str) -> str {
+    let out = ""
+    for ch in input.chars() {
+        if is_terminal_unsafe(ch) {
+            if ch <= 0xFF {
+                out.push("\\x")
+                push_hex_digit(mut out, ch >> 4)
+                push_hex_digit(mut out, ch)
+            } else {
+                out.push("\\u{")
+                push_hex_digit(mut out, ch >> 12)
+                push_hex_digit(mut out, ch >> 8)
+                push_hex_digit(mut out, ch >> 4)
+                push_hex_digit(mut out, ch)
+                out.push("}")
+            }
+        } else {
+            let b = std.bytes.Bytes.new()
+            push_utf8_scalar(mut b, ch)
+            let s = b.to_str() catch {
+                std.Malformed {} => "?",
+            }
+            out.push(s)
+        }
+    }
+    out
+}
+
+/// Escapes terminal control and bidi-override characters while preserving line breaks.
+pub fn sanitize_multiline(input: str) -> str {
+    let lines = input.split("\n")
+    let out: Vec<str> = []
+    for line in lines {
+        out.push(sanitize_terminal_text(line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Detects the ANSI color level from CLI mode, TTY state, and environment variables.
+pub fn detect_color_level(mode: ColorMode, is_tty: bool) -> ColorLevel needs { std.sys.Env } {
+    if mode == .Never {
+        return .None
+    }
+    if mode == .Auto {
+        if std.sys.Env.var("NO_COLOR") is .Some(v) {
+            if !v.is_empty() {
+                return .None
+            }
+        }
+        if std.sys.Env.var("CLICOLOR") is .Some(v) {
+            if v == "0" {
+                return .None
+            }
+        }
+        if std.sys.Env.var("TERM") is .Some(v) {
+            if v.trim() == "dumb" {
+                return .None
+            }
+        }
+    }
+    let force_val: Option<str> = match std.sys.Env.var("FORCE_COLOR") {
+        .Some(v) if !v.is_empty() && v != "0" => .Some(v),
+        _ => .None,
+    }
+    let clicolor_force = match std.sys.Env.var("CLICOLOR_FORCE") {
+        .Some(v) if !v.is_empty() && v != "0" => true,
+        _ => false,
+    }
+    let forced = force_val.is_some() || clicolor_force
+    if mode == .Auto && !forced && !is_tty {
+        return .None
+    }
+    if force_val is .Some(fv) {
+        if fv == "3" {
+            return .TrueColor
+        }
+    }
+    if supports_truecolor() {
+        .TrueColor
+    } else {
+        .Ansi256
+    }
+}
+
+priv fn supports_truecolor() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("COLORTERM") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v)
+        if lower.contains("truecolor") || lower.contains("24bit") {
+            return true
+        }
+    }
+    if std.sys.Env.var("WT_SESSION") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("TERM_PROGRAM") is .Some(v) {
+        match std.text.ascii_lower_str(v.trim()) {
+            "wezterm" | "iterm.app" | "vscode" | "hyper" | "ghostty"
+            | "alacritty" | "kitty" | "rio" | "warpterminal" | "tabby"
+            | "contour" => return true,
+            _ => {},
+        }
+    }
+    if std.sys.Env.var("TERM") is .Some(v) {
+        let lower = std.text.ascii_lower_str(v)
+        if lower.contains("direct")
+            || lower.contains("kitty")
+            || lower.contains("alacritty")
+            || lower.contains("wezterm")
+            || lower.contains("ghostty")
+        {
+            return true
+        }
+    }
+    if std.sys.Env.var("KONSOLE_VERSION") is .Some(v) {
+        if !v.is_empty() {
+            return true
+        }
+    }
+    if std.sys.Env.var("VTE_VERSION") is .Some(v) {
+        let parsed = std.num.parse_u64(v.trim()) catch {
+            _ => 0,
+        }
+        if parsed >= 3600 {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves the active stdout color level.
+pub fn stdout_color(mode: ColorMode) -> ColorLevel needs { std.sys.Env, CliOutput } {
+    detect_color_level(mode, CliOutput.is_stdout_tty())
+}
+
+/// Resolves the active stderr color level.
+pub fn stderr_color(mode: ColorMode) -> ColorLevel needs { std.sys.Env, CliOutput } {
+    detect_color_level(mode, CliOutput.is_stderr_tty())
+}
+
+/// Styles `text` with a semantic `Role` and optional bold weight.
+pub fn paint(level: ColorLevel, role: Role, text: str, is_bold: bool) -> str {
+    let esc = "\x1b["
+    match level {
+        .None => text.clone(),
+        .Ansi256 => {
+            let prefix = if is_bold { "${esc}1m" } else { "" }
+            "${prefix}${esc}38;5;${role.ansi256()}m${text}${esc}0m"
+        },
+        .TrueColor => {
+            let rgb = role.rgb()
+            let prefix = if is_bold { "${esc}1m" } else { "" }
+            "${prefix}${esc}38;2;${rgb.0};${rgb.1};${rgb.2}m${text}${esc}0m"
+        },
+    }
+}
+
+/// Styles text as bold default foreground.
+pub fn bold(level: ColorLevel, text: str) -> str {
+    let esc = "\x1b["
+    match level {
+        .None => text.clone(),
+        _ => "${esc}1m${text}${esc}0m",
+    }
+}
+
+/// Writes a line to stdout via `CliOutput`.
+pub fn print_line(text: str) needs { CliOutput } {
+    let out = text.clone()
+    out.push("\n")
+    CliOutput.write_stdout(out)
+}
+
+/// Writes a line to stderr via `CliOutput`.
+pub fn eprint_line(text: str) needs { CliOutput } {
+    let out = text.clone()
+    out.push("\n")
+    CliOutput.write_stderr(out)
+}
+
+/// Formats a compact JSON string into indented pretty JSON (falls back to compact on error).
+pub fn pretty_json(raw: str) -> str {
+    std.json.format_pretty(raw) catch {
+        _ => raw.clone(),
+    }
+}
+
+/// Encodes and writes a JSON value followed by a newline to stdout.
+pub fn write_json<T: std.Json>(val: T) needs { CliOutput } {
+    let raw = std.json.encode(val)
+    print_line(pretty_json(raw))
+}
+
+/// Right-pads `text` with ASCII spaces to at least `width` bytes.
+pub fn pad_right(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = text.clone()
+    let i = text.len()
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+/// Escapes a string as a quoted JSON string literal (RFC 8259).
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() catch {
+        std.Malformed {} => "\"\"",
+    }
+}
+
+/// Returns uppercase label for a `DemandRisk`.
+pub fn risk_label(risk: vaelget.manifest.DemandRisk) -> str {
+    match risk {
+        .Low => "LOW",
+        .Medium => "MEDIUM",
+        .High => "HIGH",
+    }
+}
+
+/// Maps a `DemandRisk` to its palette `Role`.
+pub fn risk_role(risk: vaelget.manifest.DemandRisk) -> Role {
+    match risk {
+        .Low => .Success,
+        .Medium => .Warning,
+        .High => .Danger,
+    }
+}
+
+/// Computes category column width for aligned demands report output.
+pub fn demands_category_width(report: vaelget.manifest.DemandsReport) -> u64 {
+    let max_len: u64 = 0
+    for item in report.items {
+        let l = item.category.label().len()
+        if l > max_len {
+            max_len = l
+        }
+    }
+    std.num.clamp(max_len, 8, 18)
+}
+
+/// Renders a `DemandsReport` with aligned columns and palette-aware ANSI styling.
+pub fn render_demands_report(
+    report: vaelget.manifest.DemandsReport,
+    unaccepted_indices: Set<u64>,
+    level: ColorLevel,
+) -> str {
+    let lines: Vec<str> = []
+    let pkg_id = sanitize_terminal_text(report.package_id.as_str())
+    let ver = sanitize_terminal_text(report.version)
+    let target = sanitize_terminal_text(report.target.to_str())
+    lines.push("Demands for ${paint(level, .Brand, pkg_id, true)} ${paint(level, .Version, ver, false)}")
+    lines.push("  ${paint(level, .Muted, pad_right("Scope", 5), false)}  ${report.scope.display_label()} · $target")
+    lines.push("  ${paint(level, .Muted, pad_right("Risk", 5), false)}  ${paint(level, risk_role(report.highest_risk), risk_label(report.highest_risk), true)}")
+    lines.push("")
+
+    let cat_width = demands_category_width(report)
+    let indent_len = 2 + 6 + 2 + cat_width + 2
+    let detail_indent = pad_right("", indent_len)
+    let idx: u64 = 0
+    while idx < report.items.len() {
+        let item = report.items[idx]
+        let risk_text = pad_right(risk_label(item.risk), 6)
+        let cat = pad_right(sanitize_terminal_text(item.category.label()), cat_width)
+        let summary = sanitize_terminal_text(item.summary)
+        let line = "  ${paint(level, risk_role(item.risk), risk_text, true)}  ${paint(level, .Version, cat, false)}  $summary"
+        if !item.declared {
+            line.push(paint(level, .Muted, " (inferred)", false))
+        }
+        if unaccepted_indices.contains(idx) {
+            line.push(" ")
+            line.push(paint(level, .Warning, "[approval required]", true))
+        }
+        lines.push(line)
+        if !item.detail.is_empty() && item.detail != item.summary {
+            let detail = sanitize_terminal_text(item.detail)
+            lines.push("$detail_indent${paint(level, .Muted, detail, false)}")
+        }
+        idx += 1
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+/// Serializes a `DemandsReport` as pretty JSON.
+pub fn demands_report_to_json(report: vaelget.manifest.DemandsReport) -> str {
+    let items_json: Vec<str> = []
+    for item in report.items {
+        let obj = "{\"category\":${json_quote(item.category.label())},\"risk\":${json_quote(item.risk.as_str())},\"summary\":${json_quote(item.summary)},\"detail\":${json_quote(item.detail)},\"declared\":${item.declared}}"
+        items_json.push(obj)
+    }
+    let raw = "{\"package_id\":${json_quote(report.package_id.as_str())},\"version\":${json_quote(report.version)},\"scope\":${json_quote(report.scope.as_str())},\"target\":${json_quote(report.target.to_str())},\"highest_risk\":${json_quote(report.highest_risk.as_str())},\"items\":[${std.text.join(items_json, ",")}]}"
+    pretty_json(raw)
+}
+
+/// Renders the bold crimson warning block for unaccepted privileged `vael:*` script modules.
+pub fn render_demands_warning(modules: [str], level: ColorLevel) -> str {
+    if modules.is_empty() {
+        return ""
+    }
+    let clean: Vec<str> = []
+    for m in modules {
+        clean.push(sanitize_terminal_text(m))
+    }
+    let joined = std.text.join(clean, ", ")
+    "\n${paint(level, .Danger, "WARNING", true)}: privileged `vael:*` script modules (${paint(level, .Danger, joined, true)}) run with host access outside SafeRoot and are not tracked or rolled back by vaelget-state.\n"
+}
+
+/// Renders the stderr acceptance summary for interactive demand confirmation.
+pub fn render_approval_prompt(modules: [str], categories: [str], level: ColorLevel) -> str {
+    let lines: Vec<str> = ["Acceptance required for package demands:"]
+    for m in modules {
+        lines.push("  * privileged script module: ${sanitize_terminal_text(m)}")
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    if !modules.is_empty() {
+        out.push(render_demands_warning(modules, level))
+    }
+    for cat in categories {
+        out.push("  * ${sanitize_terminal_text(cat)}\n")
+    }
+    out
+}
+
+/// Formats an `error: <message>` line for stderr with a bold crimson prefix.
+pub fn style_error(message: str, level: ColorLevel) -> str {
+    "${paint(level, .Danger, "error:", true)} ${sanitize_terminal_text(message)}"
+}
+
+/// Formats a `warning: <message>` line with a bold amber prefix.
+pub fn style_warning(message: str, level: ColorLevel) -> str {
+    "${paint(level, .Warning, "warning:", true)} ${sanitize_terminal_text(message)}"
+}
+
+/// Formats a concise progress/status line (`<verb> <subject>`).
+pub fn status_line(level: ColorLevel, role: Role, verb: str, subject: str) -> str {
+    "${paint(level, role, verb, true)} ${sanitize_terminal_text(subject)}"
+}
+
+/// Formats one `vget registry list` row.
+pub fn render_registry_row(name: str, location: str, is_default: bool, level: ColorLevel) -> str {
+    let clean_name = sanitize_terminal_text(name)
+    let clean_loc = sanitize_terminal_text(location)
+    let line = "${paint(level, .Brand, clean_name, true)} ${paint(level, .Muted, "->", false)} $clean_loc"
+    if is_default {
+        line.push(" ")
+        line.push(paint(level, .Success, "(default)", false))
+    }
+    line
+}
+
+/// Formats one `vget list` row with sanitized package id, version, and scope.
+pub fn render_package_status(id: str, version: str, scope: str) -> str {
+    "${sanitize_terminal_text(id)} ${sanitize_terminal_text(version)} (${sanitize_terminal_text(scope)})"
+}
+
+/// Formats one `vget list` row, appending an amber `[pinned]` marker when pinned.
+pub fn render_package_status_with_pin(
+    id: str,
+    version: str,
+    scope: str,
+    pinned: bool,
+    level: ColorLevel,
+) -> str {
+    let base = render_package_status(id, version, scope)
+    if pinned {
+        "$base ${paint(level, .Warning, "[pinned]", true)}"
+    } else {
+        base
+    }
+}
+
+/// Formats one compact `id|version|scope|pinned` row with no ANSI escapes.
+pub fn render_compact_package_row(id: str, version: str, scope: str, pinned: bool) -> str {
+    let clean_id = sanitize_terminal_text(id).replace("|", "_")
+    let clean_ver = sanitize_terminal_text(version).replace("|", "_")
+    let clean_scope = sanitize_terminal_text(scope).replace("|", "_")
+    let pin_str = if pinned { "true" } else { "false" }
+    "$clean_id|$clean_ver|$clean_scope|$pin_str"
+}
+
+/// Styles a `NEW` / `ESCALATED` demand-change line for interactive upgrade output.
+pub fn style_demand_change(change: str, level: ColorLevel) -> str {
+    let clean = sanitize_terminal_text(change)
+    if clean.starts_with("NEW ") {
+        let rest = clean[4..clean.len()].clone()
+        "${paint(level, .Warning, "NEW", true)} $rest"
+    } else if clean.starts_with("ESCALATED ") {
+        let rest = clean[10..clean.len()].clone()
+        "${paint(level, .Danger, "ESCALATED", true)} $rest"
+    } else {
+        clean
+    }
+}

@@ -1,0 +1,23 @@
+/// Shared pure-Blood implementation of the `vget` CLI (`args`, `dsc`, `registry_index`, `ui`, dispatch).
+Package {
+    name: "vaelget.vget_app"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.config", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.env", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.installer", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "vaelget.manifest", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.ospm", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "vaelget.registry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vaelget.script", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "vaelget.state", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "vaelget.vpkg", caps: [.Env, .Fs] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/args" } }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

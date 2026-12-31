@@ -1,0 +1,589 @@
+namespace vaelget.script;
+
+priv fn sample_ctx(os: str) -> ScriptContext {
+    let vars = std.OrderedMap.new<str, str>()
+    vars.insert("greeting", "Hello from Vaelget")
+    ScriptContext {
+        package_id: "neotales/hello-vpkg",
+        version: "0.1.0",
+        name: "Hello Vpkg",
+        os: os.clone(),
+        arch: "x86_64",
+        scope: "user",
+        staging_files: ["bin/hello", "fonts/Inter.ttf"],
+        vars: vars,
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn static_only_opts() -> ScriptOptions {
+    ScriptOptions { allow_external_runner: false }
+}
+
+priv fn empty_files() -> Map<str, Vec<u8>> {
+    Map.new<str, Vec<u8>>()
+}
+
+priv fn empty_vars() -> std.OrderedMap<str, str> {
+    std.OrderedMap.new<str, str>()
+}
+
+test "embedded SDK and vaelenv assets are exact and inert" {
+    assert(SDK_JS.contains("export function installBin"))
+    assert(SDK_JS.contains("export function __serializeActions"))
+    assert(CONFIG_SDK_JS.contains("export function defineConfig"))
+    assert(CONFIG_SDK_JS.contains("export function defineTargetMatrix"))
+    assert(CONFIG_TYPES_DTS == VAELGET_DTS)
+    assert(VAELGET_DTS.contains("declare module \"vaelget:config\""))
+    assert(VAELENV_MODULE_SPECIFIER == "vael:env")
+    assert(VAELENV_MODULE_JS == vaelenv.MODULE_JS)
+    assert(VAELENV_TYPES_DTS == vaelenv.MODULE_DTS)
+    assert(VAELENV_MODULE_JS.contains("const identity = (value) => value;"))
+    assert(VAELENV_MODULE_JS.contains("export default Object.freeze({"))
+    assert(!VAELENV_MODULE_JS.contains("globalThis"))
+    assert(!VAELENV_MODULE_JS.contains("process."))
+    assert(!VAELENV_MODULE_JS.contains("require("))
+}
+
+test "config filename classification and symlink-safe discovery" {
+    provide { std.sys.Host } {
+        assert(CONFIG_FILENAMES.len() == 6)
+        assert(CONFIG_FILENAMES[0] == "vpkg.vts")
+        assert(is_config_script_path("vpkg.vts"))
+        assert(is_config_script_path("/tmp/dir/vpkg.TS"))
+        assert(is_config_script_path("foo.mjs"))
+        assert(!is_config_script_path("vpkg.toml"))
+        assert(!is_config_script_path("vpkg.json"))
+        assert(is_vaelenv_config_path("/repo/vaelenv.vts"))
+        assert(is_vaelenv_config_path(".vaelenv.ts"))
+        assert(!is_vaelenv_config_path("vaelenv.json"))
+
+        let td = std.r#test.TempDir.with_prefix("vg-script-disc-")?
+        let root = td.path()
+        let ok = try {
+            let real_dir = std.path.join(root, "real")
+            let sym_dir = std.path.join(root, "sym")
+            std.sys.Fs.make_dir_all(real_dir)?
+            std.sys.Fs.make_dir_all(sym_dir)?
+
+            let js_cfg = std.path.join(real_dir, "vpkg.js")
+            std.sys.Fs.write(js_cfg, str_bytes("export default { package: { id: 'neotales/demo', version: '1.0.0' } };"))?
+            assert(find_config_script_in_dir(real_dir) == .Some(js_cfg))
+
+            let vts_cfg = std.path.join(real_dir, "vpkg.vts")
+            std.sys.Fs.write(vts_cfg, str_bytes("export default { package: { id: 'neotales/demo', version: '1.0.0' } };"))?
+            assert(find_config_script_in_dir(real_dir) == .Some(vts_cfg.clone()))
+
+            let ve_cfg = std.path.join(real_dir, ".vaelenv.ts")
+            std.sys.Fs.write(ve_cfg, str_bytes("export default { packages: ['acme/tool@1.0.0'] };"))?
+            assert(find_vaelenv_script_in_dir(real_dir) == .Some(ve_cfg.clone()))
+
+            // Symlinked config files must be skipped on discovery AND rejected on eval.
+            let sym_vpkg = std.path.join(sym_dir, "vpkg.vts")
+            std.sys.Fs.symlink(vts_cfg, sym_vpkg)?
+            assert(find_config_script_in_dir(sym_dir) == .None)
+            assert((try eval_config_output_file(sym_vpkg, empty_vars(), ScriptOptions.default())).is_err())
+
+            let sym_ve = std.path.join(sym_dir, "vaelenv.vts")
+            std.sys.Fs.symlink(ve_cfg, sym_ve)?
+            assert(find_vaelenv_script_in_dir(sym_dir) == .None)
+            true
+        }
+        td.close_quiet()
+        assert(ok is .Ok(true))
+    }
+}
+
+test "pure-blood static lifecycle evaluator enforces demands and scope" {
+    provide { std.sys.Host } {
+        let src = r##"
+export function install(vg) {
+  console.log("installing", vg.context.packageId, vg.context.os);
+  vg.mkdir("data", "presets/linux");
+  vg.installBin("bin/hello", "hello");
+  vg.installFont("fonts/Inter.ttf");
+  vg.writeConfig("hello.conf", "hi", { overwrite: true });
+  vg.installDesktopIcon({
+    name: "Hello Vpkg",
+    exec: "hello",
+    categories: ["Utility"],
+  });
+}
+"##
+        let empty = vaelget.manifest.ManifestDemands.empty()
+        // Undeclared desktop_shortcuts fails closed even in pure static mode.
+        assert((try run_install_script("scripts/install.js", str_bytes(src).view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+
+        let demands = vaelget.manifest.ManifestDemands { desktop_shortcuts: true }
+        let out = run_install_script_with_demands(
+            "scripts/install.js",
+            str_bytes(src).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            static_only_opts(),
+            .User,
+            demands,
+        )?
+        assert(out.stdout.contains("neotales/hello-vpkg linux"))
+        assert(out.actions.len() == 5)
+        match out.actions[0] {
+            .CreateDir { root, path } => {
+                assert(root == .Data)
+                assert(path == "presets/linux")
+            },
+            _ => assert(false),
+        }
+        match out.actions[3] {
+            .WriteFile { root, dest, content, executable, overwrite } => {
+                assert(root == .Config)
+                assert(dest == "hello.conf")
+                assert(content == "hi")
+                assert(!executable)
+                assert(overwrite)
+            },
+            _ => assert(false),
+        }
+
+        // Static TS interface + type annotations work without external runtime.
+        let ts_src = r##"
+interface Sdk {
+  installBin(src: string, name?: string): void;
+}
+export function install(vg: Sdk): void {
+  vg.installBin("bin/hello", "hello-ts");
+}
+"##
+        let ts_out = run_install_script(
+            "scripts/install.ts",
+            str_bytes(ts_src).view_of(),
+            empty_files(),
+            sample_ctx("windows"),
+            static_only_opts(),
+        )?
+        assert(ts_out.actions.len() == 1)
+
+        // Uninstall lifecycle: enforces demands and rejects missing uninstall export.
+        let un_src = "export function uninstall(vg) { vg.mkdir('data', 'cleanup'); }"
+        let un_out = run_uninstall_script(
+            "scripts/uninstall.js",
+            str_bytes(un_src).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            static_only_opts(),
+        )?
+        assert(un_out.actions.len() == 1)
+        assert((try run_uninstall_script("scripts/uninstall.js", str_bytes("export function install() {}").view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+
+        let un_obj = "export default { uninstall(vg) { vg.mkdir('data', 'x'); } }"
+        let un_obj_out = run_uninstall_script_with_demands(
+            "scripts/uninstall.js",
+            str_bytes(un_obj).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            static_only_opts(),
+            .User,
+            empty,
+        )?
+        assert(un_obj_out.actions.len() == 1)
+
+        // Path traversal fails closed.
+        let trav = "export function install(vg) { vg.writeConfig('../../etc/passwd', 'pwned'); }"
+        assert((try run_install_script("scripts/install.js", str_bytes(trav).view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+    }
+}
+
+test "security gates reject deprecated vael:env, unaccepted privileged modules, and oversized scripts" {
+    provide { std.sys.Host } {
+        let empty_src = str_bytes("export function install() {}").view_of()
+
+        // Deprecated vael:env in demands.script_modules fails closed.
+        let dep_demands = vaelget.manifest.ManifestDemands { script_modules: ["vael:env"] }
+        assert((try run_install_script_with_demands("scripts/install.js", empty_src, empty_files(), sample_ctx("linux"), static_only_opts(), .User, dep_demands)).is_err())
+
+        // Unknown vael:* module in demands.script_modules fails closed.
+        let unk_demands = vaelget.manifest.ManifestDemands { script_modules: ["vael:nope"] }
+        assert((try run_install_script_with_demands("scripts/install.js", empty_src, empty_files(), sample_ctx("linux"), static_only_opts(), .User, unk_demands)).is_err())
+
+        // Privileged module without acceptance fails closed.
+        let exec_demands = vaelget.manifest.ManifestDemands { script_modules: ["vael:exec"] }
+        assert((try run_install_script_with_demands("scripts/install.js", empty_src, empty_files(), sample_ctx("linux"), static_only_opts(), .User, exec_demands)).is_err())
+
+        // Forbidden module imports fail closed before execution.
+        let forbidden: [str; 6] = ["vael:exec", "vael:fetch", "vael:os/env", "vael:ssh", "vael:os/proc", "node:fs"]
+        for i in 0..forbidden.len() {
+            let spec = forbidden[i]
+            let src = "import * as bad from \"$spec\"; export function install() {}"
+            assert((try run_install_script("scripts/install.js", str_bytes(src).view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+        }
+
+        // Non-literal dynamic import() fails closed.
+        let dyn_imp = "export async function install() { const p = 'vael:exec'; await import(p); }"
+        assert((try run_install_script("scripts/install.js", str_bytes(dyn_imp).view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+
+        // Oversized script fails closed.
+        let big: Vec<u8> = Vec.filled(MAX_SCRIPT_BYTES + 1, ' ')
+        assert((try run_install_script("scripts/install.js", big.view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+        assert((try eval_config_output_source("vpkg.js", big.view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).is_err())
+
+        // Bad script extension fails closed.
+        assert((try run_install_script("scripts/install.py", empty_src, empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
+    }
+}
+
+test "pure-blood static config evaluator handles defineConfig, definePackages, defineBundle, and vael:env" {
+    provide { std.sys.Host } {
+        // defineConfig with camelCase normalization
+        let cfg_src = r##"
+import { defineConfig } from "vaelget:config";
+export default defineConfig({
+  schemaVersion: 1,
+  package: {
+    id: "neotales/static-app",
+    name: "Static App",
+    version: "1.2.3",
+  },
+  demands: {
+    env: true,
+    scheduledTasks: true,
+  },
+  install: {
+    rebootRequired: true,
+    rebootReason: "Driver update",
+    env: [
+      { key: "APP_MODE", value: "managed" },
+      { key: "PKG_CONFIG_PATH", root: "app", path: "lib/pkgconfig", op: "prepend_path" },
+    ],
+  },
+});
+"##
+        let eval = eval_config_source("vpkg.ts", str_bytes(cfg_src).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())?
+        assert(eval.manifest.package.id.as_str() == "neotales/static-app")
+        assert(eval.manifest.demands.env)
+        assert(eval.manifest.demands.scheduled_tasks)
+        assert(eval.manifest.install.reboot_required)
+        assert(eval.manifest.install.reboot_reason == .Some("Driver update"))
+        assert(eval.manifest.install.env.len() == 2)
+
+        // Conflicting camelCase + snake_case fails closed.
+        let conflict = r##"
+export default defineConfig({
+  package: { id: "neotales/bad", version: "1.0.0" },
+  demands: { script_modules: ["vael:path"], scriptModules: ["vael:path"] },
+});
+"##
+        assert((try eval_config_source("vpkg.ts", str_bytes(conflict).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).is_err())
+
+        // vael:env portable default extracts packages only (no sibling env leak).
+        let ve_src = r##"
+import { defineConfig, defineProject, definePackages, defineEnv } from "vael:env";
+export default defineConfig({
+  project: defineProject({ name: "demo" }),
+  env: defineEnv({ EDITOR: "nvim", SECRET_TOKEN: "should-not-leak" }),
+  packages: definePackages([
+    "acme/runtime@1.2.3",
+    { id: "acme/tool", version: "2.0.0", scope: "user" },
+  ]),
+});
+"##
+        let parse_opts = vaelget.manifest.MachineParseOptions.default()
+            .with_section("packages")
+            .with_default_scope(.Project)
+        let profile = eval_machine_section_source("vaelenv.ts", str_bytes(ve_src).view_of(), empty_files(), ConfigEvalContext.empty(), parse_opts, static_only_opts())?
+        assert(profile.defaults.scope == .Project)
+        assert(profile.packages.len() == 2)
+        assert(profile.packages[0].id.as_str() == "acme/runtime")
+        assert(profile.packages[0].version == .Some("1.2.3"))
+        assert(profile.packages[1].scope == .Some(.User))
+        let prof_json = profile.to_json_string()?
+        assert(!prof_json.contains("SECRET_TOKEN"))
+        assert(!prof_json.contains("should-not-leak"))
+
+        // Named `packages` export beats default export.
+        let named_src = r##"
+import { definePackages } from "vael:env";
+export const packages = definePackages(["acme/named@9.9.9"]);
+export default { packages: ["acme/default@0.0.1"] };
+"##
+        let named_prof = eval_machine_section_source(
+            "vaelenv.ts",
+            str_bytes(named_src).view_of(),
+            empty_files(),
+            ConfigEvalContext.empty(),
+            vaelget.manifest.MachineParseOptions.default().with_section("packages"),
+            static_only_opts(),
+        )?
+        assert(named_prof.packages.len() == 1)
+        assert(named_prof.packages[0].id.as_str() == "acme/named")
+
+        // definePackages map classifies as MachineProfile.
+        let map_src = r##"
+import { definePackages } from "vaelget:config";
+export default definePackages({ "neotales/ripgrep": "1.0.0", "neotales/jq": { provider: "brew" } });
+"##
+        let map_out = eval_config_output_source("workspace.vts", str_bytes(map_src).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())?
+        assert(map_out.kind is .MachineProfile { .. })
+
+        // defineBundle validation rejects traversal and duplicates.
+        let bad_bundle = r##"
+export default defineBundle({
+  packages: [{ binDir: "../escape", manifest: { package: { id: "neotales/a", version: "1.0.0" } } }],
+});
+"##
+        assert((try eval_config_output_source("vpkg.ts", str_bytes(bad_bundle).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).is_err())
+
+        let dup_bundle = r##"
+export default defineBundle({
+  packages: [
+    { manifest: { package: { id: "neotales/dup", version: "1.0.0" } } },
+    { manifest: { package: { id: "neotales/dup", version: "1.0.0" } } },
+  ],
+});
+"##
+        assert((try eval_config_output_source("vpkg.ts", str_bytes(dup_bundle).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).is_err())
+
+        // Valid bundle rejected by single-manifest eval_config_source with hint.
+        let ok_bundle = r##"
+export default defineBundle({
+  packages: [
+    { manifest: { package: { id: "neotales/one", version: "1.0.0" } } },
+  ],
+});
+"##
+        let b_out = eval_config_output_source("vpkg.ts", str_bytes(ok_bundle).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())?
+        assert(b_out.kind is .Bundle { .. })
+        let single_err = (try eval_config_source("vpkg.ts", str_bytes(ok_bundle).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).err()
+        assert(single_err is .Some(e) && e.display().contains("bundle"))
+
+        // vael:os/env blocked in config evaluation (direct and transitive).
+        let leak_cfg = "import { get } from \"vael:os/env\"; export default { packages: [get(\"PATH\")] };"
+        assert((try eval_machine_section_source("vaelenv.ts", str_bytes(leak_cfg).view_of(), empty_files(), ConfigEvalContext.empty(), vaelget.manifest.MachineParseOptions.default().with_section("packages"), static_only_opts())).is_err())
+        let helpers = Map.new<str, Vec<u8>>()
+        helpers.insert("helper.ts", str_bytes("import { get } from \"vael:os/env\"; export const v = get(\"PATH\");"))
+        let trans_cfg = "import { v } from \"./helper.ts\"; export default { packages: [v] };"
+        assert((try eval_machine_section_source("vaelenv.ts", str_bytes(trans_cfg).view_of(), helpers, ConfigEvalContext.empty(), vaelget.manifest.MachineParseOptions.default().with_section("packages"), static_only_opts())).is_err())
+
+        // Dynamic script rejected when allow_external_runner = false.
+        let dyn_cfg = "export default defineConfig((ctx) => ({ package: { id: 'neotales/dyn', version: ctx.vars.v } }));"
+        assert((try eval_config_source("vpkg.ts", str_bytes(dyn_cfg).view_of(), empty_files(), ConfigEvalContext.empty(), static_only_opts())).is_err())
+    }
+}
+
+test "external runner evaluates dynamic JS/TS lifecycle scripts, config matrices, and .vts/.vjs helpers" {
+    provide { std.sys.Host } {
+        // Dynamic lifecycle script using pure vael:* modules (vael:template, vael:strings, vael:path)
+        let js_script = r##"
+import { render } from "vael:template";
+import { trim, equalFold } from "vael:strings";
+import { join } from "vael:path";
+
+export function install(vg) {
+  console.log("installing", vg.context.packageId, vg.context.os);
+  vg.mkdir("data", join("presets", vg.context.os).replaceAll("\\", "/"));
+  vg.installBin("bin/hello", "hello");
+  const cleanGreeting = trim(vg.context.vars.greeting);
+  const rendered = render("msg={{ .greeting }} os={{ .os }} eq={{ .eq }}", {
+    greeting: cleanGreeting.toUpperCase(),
+    os: vg.context.os,
+    eq: equalFold(vg.context.os, "LINUX"),
+  });
+  vg.writeConfig("hello.conf", rendered, { overwrite: true });
+}
+"##
+        let out = run_install_script(
+            "scripts/install.js",
+            str_bytes(js_script).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            ScriptOptions.default(),
+        )?
+        assert(out.stdout.contains("neotales/hello-vpkg linux"))
+        assert(out.actions.len() == 3)
+        match out.actions[2] {
+            .WriteFile { content, .. } => {
+                assert(content == "msg=HELLO FROM VAELGET os=linux eq=true")
+            },
+            _ => assert(false),
+        }
+
+        // Prototype pollution resistance in SDK + setEnv / addToPath
+        let proto_script = r##"
+export function install(vg) {
+  Object.prototype.root = "app";
+  Object.prototype.path = "evil/path";
+  Object.prototype.relPath = "evil/rel";
+  Object.prototype.value = "evil-value";
+  Object.prototype.op = "append_path";
+  Object.prototype.toJSON = () => "pwned";
+  Array.prototype.toJSON = () => "pwned";
+  vg.setEnv({ key: "APP_MODE", value: "managed" });
+  vg.setEnv({ key: "SSL_CERT_FILE", value: null, path: "etc/ssl/certs/ca-certificates.crt" });
+  vg.addToPath();
+}
+"##
+        let env_demands = vaelget.manifest.ManifestDemands { env: true }
+        let proto_out = run_install_script_with_demands(
+            "scripts/install.js",
+            str_bytes(proto_script).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            ScriptOptions.default(),
+            .User,
+            env_demands,
+        )?
+        assert(proto_out.actions.len() == 3)
+
+        // Lifecycle helpers with .vts and .vjs extensions
+        let helpers = Map.new<str, Vec<u8>>()
+        helpers.insert("scripts/helper.vts", str_bytes(r##"export function greeting(name: string): string { return `hi:${name}`; }
+export default function defName(): string { return "default-vts"; }
+"##))
+        helpers.insert("scripts/helper2.vjs", str_bytes(r##"export function greeting2(name) { return `yo:${name}`; }
+"##))
+        let install_vts = r##"
+import defName, { greeting } from "./helper.vts";
+import { greeting2 } from "./helper2.vjs";
+export function install(vg: any) {
+  vg.writeConfig("out.txt", `${greeting("vts")}|${defName()}|${greeting2("vjs")}`);
+}
+"##
+        let vts_out = run_install_script_with_demands(
+            "scripts/install.vts",
+            str_bytes(install_vts).view_of(),
+            helpers,
+            sample_ctx("linux"),
+            ScriptOptions.default(),
+            .User,
+            vaelget.manifest.ManifestDemands { script: true },
+        )?
+        assert(vts_out.actions.len() == 1)
+        match vts_out.actions[0] {
+            .WriteFile { content, .. } => assert(content == "hi:vts|default-vts|yo:vjs"),
+            _ => assert(false),
+        }
+
+        // Dynamic defineTargetMatrix + ctx.vars + defineExternalReleases + sourceMatrix
+        let matrix_src = r##"
+import { ARCH, OS, defineTargetMatrix } from "vaelget:config";
+export default defineTargetMatrix((ctx) => ({
+  package: {
+    id: "neotales/demo-tool",
+    name: "Demo Tool",
+    version: ctx.vars.version ?? "1.0.0",
+    license: "MIT",
+  },
+  install: (t) => ({
+    bins: [t.os === OS.WINDOWS ? "bin/demo-tool.exe" : "bin/demo-tool"],
+  }),
+  targets: [
+    { os: OS.LINUX, arch: ARCH.X86_64, binDir: "dist/linux-x86_64/bin" },
+    { os: OS.LINUX, arch: ARCH.X86_64, abi: "musl", binDir: "dist/linux-x86_64-musl/bin" },
+  ],
+}));
+"##
+        let ctx_vars = std.OrderedMap.new<str, str>()
+        ctx_vars.insert("version", "2.3.0")
+        let eval_ctx = ConfigEvalContext { vars: ctx_vars, dir_files: [] }
+        let m_out = eval_config_output_source("vpkg.ts", str_bytes(matrix_src).view_of(), empty_files(), eval_ctx, ScriptOptions.default())?
+        match m_out.kind {
+            .Bundle { bundle } => {
+                assert(bundle.packages.len() == 2)
+                assert(bundle.packages[0].manifest.package.id.as_str() == "neotales/demo-tool-linux-x86_64")
+                assert(bundle.packages[0].manifest.package.version == "2.3.0")
+                assert(bundle.packages[1].manifest.package.id.as_str() == "neotales/demo-tool-linux-x86_64-musl")
+                assert(bundle.meta.is_some())
+            },
+            _ => assert(false),
+        }
+
+        // Dynamic defineExternalReleases + sourceMatrix
+        let rel_src = r##"
+import { defineExternalReleases, sourceMatrix } from "vaelget:config";
+export default defineExternalReleases({
+  package: { id: "neotales/mux-tool", name: "Mux Tool" },
+  latest: "1.0.0",
+  demands: () => ({ network: true }),
+  releases: {
+    "1.0.0": { base: "https://example.com/v1", sha: "a".repeat(64) },
+    "2.0.0": { base: "https://example.com/v2", sha: "b".repeat(64) },
+  },
+  sources: (rel) => sourceMatrix(
+    {
+      "linux-x86_64-gnu": { url: `${rel.base}/mux-gnu.tar.gz`, sha256: rel.sha },
+      "linux-x86_64-musl": { url: `${rel.base}/mux-musl.tar.gz`, sha256: rel.sha },
+    },
+    { format: "tar.gz", stripComponents: 1, verifyBin: "mux", omitAbi: ["musl"] },
+  ),
+  install: () => ({ bin: "mux" }),
+});
+"##
+        let r_out = eval_config_output_source("vpkg.vts", str_bytes(rel_src).view_of(), empty_files(), ConfigEvalContext.empty(), ScriptOptions.default())?
+        match r_out.kind {
+            .Bundle { bundle } => {
+                assert(bundle.latest == .Some("1.0.0"))
+                assert(bundle.packages.len() == 2)
+                assert(bundle.packages[0].manifest.sources[0].abi == .Some("gnu"))
+                assert(bundle.packages[0].manifest.sources[1].abi == .None)
+            },
+            _ => assert(false),
+        }
+
+        // vael:env and vael:hearth identity shim semantics via external runner
+        let shim_src = r##"
+import shim, { defineConfig, defineProject, definePackages, defineTask, defineJob, defineContext, defineEnv, defineVault } from "vael:env";
+import { definePackages as hearthPkgs } from "vael:hearth";
+if (!Object.isFrozen(shim) || shim.defineConfig !== defineConfig || definePackages !== hearthPkgs) {
+  throw new Error("vael:env shim mismatch");
+}
+const pkgs = ["acme/runtime@1.2.3"];
+if (definePackages(pkgs) !== pkgs) {
+  throw new Error("definePackages must be identity");
+}
+export default defineConfig({
+  project: defineProject({ name: "demo" }),
+  env: defineEnv({ SECRET_TOKEN: "nope" }),
+  tasks: { b: defineTask({ command: "true" }), j: defineJob({ schedule: "0 1 * * *" }) },
+  context: defineContext({ region: "local" }),
+  vault: defineVault({ k: "v" }),
+  packages: definePackages(pkgs),
+});
+"##
+        let s_prof = eval_machine_section_source(
+            "vaelenv.ts",
+            str_bytes(shim_src).view_of(),
+            empty_files(),
+            ConfigEvalContext.empty(),
+            vaelget.manifest.MachineParseOptions.default().with_section("packages"),
+            ScriptOptions.default(),
+        )?
+        assert(s_prof.packages.len() == 1)
+        assert(s_prof.packages[0].id.as_str() == "acme/runtime")
+
+        // vael:os/env allowed ONLY when demanded AND accepted
+        let env_script = "import { get } from \"vael:os/env\"; export function install(vg) { vg.writeConfig(\"env.txt\", get(\"PATH\") ?? \"missing\"); }"
+        let env_mod_demands = vaelget.manifest.ManifestDemands { script: true, script_modules: ["vael:os/env"] }
+        assert((try run_install_script_with_capabilities("scripts/install.js", str_bytes(env_script).view_of(), empty_files(), sample_ctx("linux"), ScriptOptions.default(), .User, env_mod_demands, ScriptCapabilities.empty())).is_err())
+        let env_out = run_install_script_with_capabilities(
+            "scripts/install.js",
+            str_bytes(env_script).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            ScriptOptions.default(),
+            .User,
+            env_mod_demands,
+            ScriptCapabilities.with_modules(["vael:os/env"]),
+        )?
+        assert(env_out.actions.len() == 1)
+        match env_out.actions[0] {
+            .WriteFile { content, .. } => assert(!content.is_empty() && content != "missing"),
+            _ => assert(false),
+        }
+
+        // Foreign host-only export failure includes standalone hint.
+        let bad_hearth = "import { something } from \"vael:hearth\"; export default { packages: [\"neotales/ripgrep\"] };"
+        let h_err = (try eval_machine_section_source("workspace.vts", str_bytes(bad_hearth).view_of(), empty_files(), ConfigEvalContext.empty(), vaelget.manifest.MachineParseOptions.default().with_section("packages"), ScriptOptions.default())).err()
+        assert(h_err is .Some(e) && e.display().contains("host-specific modules are unavailable in standalone vget"))
+    }
+}

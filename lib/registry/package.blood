@@ -1,0 +1,17 @@
+/// Static-hostable .vpkg and cross-platform manifest registry with metapackage resolution.
+Package {
+    name: "vaelget.registry"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.manifest", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.vpkg", caps: [.Env, .Fs] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,1531 @@
+namespace vaelget.manifest;
+
+/// Maximum bytes accepted for a raw machine profile document.
+pub const MAX_MACHINE_PROFILE_BYTES: u64 = 1048576
+
+/// Project/user/global scopes.
+pub const SCOPES_PROJECT_USER_GLOBAL: [vaelget.core.InstallScope; 3] = [.Project, .User, .Global];
+/// Global-only scope.
+pub const SCOPES_GLOBAL_ONLY: [vaelget.core.InstallScope; 1] = [.Global];
+/// User-only scope.
+pub const SCOPES_USER_ONLY: [vaelget.core.InstallScope; 1] = [.User];
+/// User/global scopes.
+pub const SCOPES_USER_GLOBAL: [vaelget.core.InstallScope; 2] = [.User, .Global];
+
+priv const PROJECT_USER_GLOBAL_PROVIDERS: [str; 29] = [
+    "vpkg", "cargo", "go", "golang", "npm", "pnpm", "yarn", "bun", "deno",
+    "uv", "pipx", "dotnet", "dotnet-tool", "gem", "rubygems", "composer",
+    "cabal", "jbang", "luarocks", "mint", "mix", "mix-escript", "rv",
+    "aqua", "github", "gh", "gitlab", "gl", "archive",
+];
+
+priv const MACHINE_ONLY_PROVIDERS: [str; 16] = [
+    "apt", "apt-get", "dnf", "dnf5", "yum", "pacman", "apk", "zypper",
+    "choco", "chocolatey", "pkgin", "macports", "port", "freebsd-ports",
+    "pkg", "aur",
+];
+
+priv const USER_ONLY_PROVIDERS: [str; 1] = ["scoop"];
+
+priv fn is_project_user_global_provider(provider: str) -> bool {
+    if provider == "builtin" {
+        return true
+    }
+    for i in 0..PROJECT_USER_GLOBAL_PROVIDERS.len() {
+        if PROJECT_USER_GLOBAL_PROVIDERS[i] == provider {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_machine_only_provider(provider: str) -> bool {
+    for i in 0..MACHINE_ONLY_PROVIDERS.len() {
+        if MACHINE_ONLY_PROVIDERS[i] == provider {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_user_only_provider(provider: str) -> bool {
+    for i in 0..USER_ONLY_PROVIDERS.len() {
+        if USER_ONLY_PROVIDERS[i] == provider {
+            return true
+        }
+    }
+    false
+}
+
+/// Scope support reported for an OSPM provider.
+@derive(Eq, Show)
+pub struct OspmScopeSupport {
+    pub default_scope: vaelget.core.InstallScope,
+    pub supported_scopes: Vec<vaelget.core.InstallScope>,
+}
+
+/// Returns the scope support for `provider`.
+pub fn OspmScopeSupport.for_provider(provider: str) -> OspmScopeSupport {
+    let (default_scope, supported_scopes) = ospm_provider_scopes(provider)
+    OspmScopeSupport {
+        default_scope: default_scope,
+        supported_scopes: supported_scopes,
+    }
+}
+
+/// Resolves an explicit scope against the caller's default scope.
+pub fn OspmScopeSupport.resolve_scope(
+    s: OspmScopeSupport,
+    provider: str,
+    explicit: Option<vaelget.core.InstallScope>,
+    default_scope: vaelget.core.InstallScope,
+) -> vaelget.core.InstallScope fails { vaelget.core.CoreError } {
+    resolve_provider_scope(provider, s.supported_scopes.view_of(), explicit, default_scope)?
+}
+
+/// Returns `(default_scope, supported_scopes)` for an OSPM provider name.
+/// Unknown providers conservatively support only `User` and `Global`.
+pub fn ospm_provider_scopes(provider: str) -> (vaelget.core.InstallScope, Vec<vaelget.core.InstallScope>) {
+    if is_project_user_global_provider(provider) {
+        (.User, [.Project, .User, .Global])
+    } else if is_machine_only_provider(provider) {
+        (.Global, [.Global])
+    } else if is_user_only_provider(provider) {
+        (.User, [.User])
+    } else {
+        (.User, [.User, .Global])
+    }
+}
+
+priv fn resolve_provider_scope(
+    provider: str,
+    supported: [vaelget.core.InstallScope],
+    explicit: Option<vaelget.core.InstallScope>,
+    default_scope: vaelget.core.InstallScope,
+) -> vaelget.core.InstallScope fails { vaelget.core.CoreError } {
+    if explicit is .Some(scope) {
+        for ok_scope in supported {
+            if ok_scope == scope {
+                return scope
+            }
+        }
+        let allowed_parts: Vec<str> = []
+        for ok_scope in supported {
+            allowed_parts.push(ok_scope.as_str())
+        }
+        let allowed = std.text.join(allowed_parts, ", ")
+        fail manifest_err("provider '$provider' does not support scope '${scope.as_str()}' (allowed scopes: $allowed)")
+    }
+    if is_project_user_global_provider(provider) {
+        return default_scope
+    }
+    if supported.len() == 1 && supported[0] == .Global {
+        return .Global
+    }
+    if supported.len() == 1 && supported[0] == .User {
+        return .User
+    }
+    if default_scope == .Project {
+        .User
+    } else {
+        default_scope
+    }
+}
+
+/// Options controlling concise and section-bounded machine profile parsing.
+@derive(Eq, Show)
+pub struct MachineParseOptions {
+    pub default_scope: Option<vaelget.core.InstallScope> = .None,
+    pub section: Option<str> = .None,
+    pub fallback_id: Option<str> = .None,
+}
+
+/// Returns default `MachineParseOptions`.
+pub fn MachineParseOptions.default() -> MachineParseOptions {
+    MachineParseOptions {}
+}
+
+/// Sets the default scope used when a document omits `defaults.scope`.
+pub fn MachineParseOptions.with_default_scope(
+    opts: MachineParseOptions,
+    scope: vaelget.core.InstallScope,
+) -> MachineParseOptions {
+    MachineParseOptions {
+        default_scope: .Some(scope),
+        section: opts.section.clone(),
+        fallback_id: opts.fallback_id.clone(),
+    }
+}
+
+/// Sets the dot-separated section path to extract from a host document.
+pub fn MachineParseOptions.with_section(
+    opts: MachineParseOptions,
+    section: str,
+) -> MachineParseOptions {
+    MachineParseOptions {
+        default_scope: opts.default_scope,
+        section: .Some(section.clone()),
+        fallback_id: opts.fallback_id.clone(),
+    }
+}
+
+/// Sets the fallback `machine.id` used when `[machine]` metadata is omitted.
+pub fn MachineParseOptions.with_fallback_id(
+    opts: MachineParseOptions,
+    fallback_id: str,
+) -> MachineParseOptions {
+    MachineParseOptions {
+        default_scope: opts.default_scope,
+        section: opts.section.clone(),
+        fallback_id: .Some(fallback_id.clone()),
+    }
+}
+
+/// Desired package presence.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum EnsureState {
+    Present,
+    Absent,
+    Latest,
+}
+
+/// Returns canonical lowercase string representation.
+pub fn EnsureState.as_str(s: EnsureState) -> str {
+    match s {
+        .Present => "present",
+        .Absent => "absent",
+        .Latest => "latest",
+    }
+}
+
+/// Parses an `EnsureState` from string.
+pub fn EnsureState.parse(s: str) -> EnsureState fails { vaelget.core.CoreError } {
+    match s {
+        "present" => .Present,
+        "absent" => .Absent,
+        "latest" => .Latest,
+        _ => fail manifest_err("invalid ensure state: $s"),
+    }
+}
+
+/// Policy for reboot checkpoints.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RebootPolicy {
+    Defer,
+    Prompt,
+    Auto,
+    Never,
+}
+
+/// Returns canonical lowercase string representation.
+pub fn RebootPolicy.as_str(p: RebootPolicy) -> str {
+    match p {
+        .Defer => "defer",
+        .Prompt => "prompt",
+        .Auto => "auto",
+        .Never => "never",
+    }
+}
+
+/// Parses a `RebootPolicy` from string.
+pub fn RebootPolicy.parse(s: str) -> RebootPolicy fails { vaelget.core.CoreError } {
+    match s {
+        "defer" => .Defer,
+        "prompt" => .Prompt,
+        "auto" => .Auto,
+        "never" => .Never,
+        _ => fail manifest_err("invalid reboot policy: $s"),
+    }
+}
+
+/// Reboot requested by a step.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RebootBehavior {
+    None,
+    IfRequired,
+    Required,
+}
+
+/// Returns canonical `snake_case` string representation.
+pub fn RebootBehavior.as_str(b: RebootBehavior) -> str {
+    match b {
+        .None => "none",
+        .IfRequired => "if_required",
+        .Required => "required",
+    }
+}
+
+/// Parses a `RebootBehavior` from string.
+pub fn RebootBehavior.parse(s: str) -> RebootBehavior fails { vaelget.core.CoreError } {
+    match s {
+        "none" => .None,
+        "if_required" => .IfRequired,
+        "required" => .Required,
+        _ => fail manifest_err("invalid reboot behavior: $s"),
+    }
+}
+
+/// Machine identity and display metadata.
+@derive(Eq, Show)
+pub struct MachineMetadata {
+    pub id: vaelget.core.PackageId,
+    pub name: str = "",
+    pub version: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+/// Defaults applied to package steps.
+@derive(Copy, Eq, Show)
+pub struct MachineDefaults {
+    pub scope: vaelget.core.InstallScope = .User,
+    pub reboot_policy: RebootPolicy = .Defer,
+    pub allow_major_upgrades: bool = false,
+}
+
+/// Returns default `MachineDefaults`.
+pub fn MachineDefaults.default() -> MachineDefaults {
+    MachineDefaults {}
+}
+
+/// Named package registry.
+@derive(Eq, Show)
+pub struct MachineRegistryEntry {
+    pub name: str,
+    pub location: str,
+}
+
+/// Source for a desired package.
+@derive(Eq, Show)
+pub enum DesiredPackageSource {
+    Vpkg {
+        package: Option<vaelget.core.PackageId>,
+        path: Option<str>,
+        registry: Option<str>,
+    },
+    Ospm {
+        provider: vaelget.core.ProviderId,
+        package: str,
+    },
+}
+
+/// Returns default empty `Vpkg` source.
+pub fn DesiredPackageSource.default() -> DesiredPackageSource {
+    DesiredPackageSource.Vpkg { package: .None, path: .None, registry: .None }
+}
+
+/// Provider name for this source (`"vpkg"` for native packages).
+pub fn DesiredPackageSource.provider(s: DesiredPackageSource) -> str {
+    match s {
+        .Vpkg { .. } => "vpkg",
+        .Ospm { provider, .. } => provider.as_str(),
+    }
+}
+
+/// Returns `(default_scope, supported_scopes)` for this source's provider.
+pub fn DesiredPackageSource.provider_scopes(
+    s: DesiredPackageSource,
+) -> (vaelget.core.InstallScope, Vec<vaelget.core.InstallScope>) {
+    ospm_provider_scopes(s.provider())
+}
+
+/// Resolves `explicit` against `default_scope` for this source's provider.
+pub fn DesiredPackageSource.resolve_scope(
+    s: DesiredPackageSource,
+    explicit: Option<vaelget.core.InstallScope>,
+    default_scope: vaelget.core.InstallScope,
+) -> vaelget.core.InstallScope fails { vaelget.core.CoreError } {
+    match s {
+        .Vpkg { .. } => match explicit {
+            .Some(sc) => sc,
+            .None => default_scope,
+        },
+        .Ospm { provider, .. } => {
+            let prov_str = provider.as_str()
+            let (_, supported) = ospm_provider_scopes(prov_str)
+            resolve_provider_scope(prov_str, supported.view_of(), explicit, default_scope)?
+        },
+    }
+}
+
+/// An ordered desired package step.
+@derive(Eq, Show)
+pub struct DesiredPackageSpec {
+    pub id: vaelget.core.PackageId,
+    pub source: DesiredPackageSource = DesiredPackageSource.default(),
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub version: Option<str> = .None,
+    pub ensure: EnsureState = .Present,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+    pub depends_on: Vec<vaelget.core.PackageId> = [],
+    pub reboot: RebootBehavior = .None,
+    pub reboot_reason: Option<str> = .None,
+    pub accept_demands: Vec<str> = [],
+    pub side_by_side: bool = false,
+}
+
+/// Scope this step effectively installs at given the caller's default.
+pub fn DesiredPackageSpec.effective_scope(
+    p: DesiredPackageSpec,
+    default_scope: vaelget.core.InstallScope,
+) -> vaelget.core.InstallScope fails { vaelget.core.CoreError } {
+    p.source.resolve_scope(p.scope, default_scope)?
+}
+
+/// A desired machine configuration.
+@derive(Eq, Show)
+pub struct MachineProfile {
+    pub schema_version: u32 = 1,
+    pub machine: MachineMetadata,
+    pub defaults: MachineDefaults = MachineDefaults.default(),
+    pub registries: Vec<MachineRegistryEntry> = [],
+    pub packages: Vec<DesiredPackageSpec> = [],
+}
+
+/// Parse and validate a profile using default `MachineParseOptions`.
+pub fn MachineProfile.parse(
+    raw: str,
+    format: ManifestFormat,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    MachineProfile.parse_section(raw, format, MachineParseOptions.default())?
+}
+
+/// Parse and validate a profile, optionally extracting a bounded section.
+pub fn MachineProfile.parse_section(
+    raw: str,
+    format: ManifestFormat,
+    options: MachineParseOptions,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    if raw.len() > MAX_MACHINE_PROFILE_BYTES {
+        fail manifest_err("machine profile exceeds 1 MiB")
+    }
+    let root = parse_dyn(raw, format, "machine profile")?
+    profile_from_root(root, options)?
+}
+
+/// Build a profile from an already-parsed `std.json.Value`.
+pub fn MachineProfile.from_json_value(
+    value: std.json.Value,
+    options: MachineParseOptions,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    let root = dyn_from_json(value, 1, mut 0u64)?
+    profile_from_root(root, options)?
+}
+
+/// Serialize as TOML.
+pub fn MachineProfile.to_toml_string(p: MachineProfile) -> str fails { vaelget.core.CoreError } {
+    p.validate()?
+    dyn_to_toml_string(machine_to_dyn(p))?
+}
+
+/// Serialize as YAML.
+pub fn MachineProfile.to_yaml_string(p: MachineProfile) -> str fails { vaelget.core.CoreError } {
+    p.validate()?
+    dyn_to_yaml_string(machine_to_dyn(p))
+}
+
+/// Serialize as JSON.
+pub fn MachineProfile.to_json_string(p: MachineProfile) -> str fails { vaelget.core.CoreError } {
+    p.validate()?
+    dyn_to_json_pretty(machine_to_dyn(p))?
+}
+
+/// Validate all steps and their dependency graph.
+pub fn MachineProfile.validate(p: MachineProfile) fails { vaelget.core.CoreError } {
+    if p.schema_version != 1u32 {
+        fail manifest_err("unsupported machine schema_version ${p.schema_version}")
+    }
+    let registries = Set.new<str>()
+    for registry in p.registries {
+        if registry.name.trim().is_empty() || registry.location.trim().is_empty() {
+            fail manifest_err("registry name and location must not be empty")
+        }
+        if !registries.insert(registry.name.clone()) {
+            fail manifest_err("duplicate registry name ${registry.name}")
+        }
+    }
+    let indexes = Map.new<str, u64>()
+    for i in 0..p.packages.len() {
+        let pkg = p.packages[i]
+        let id_str = pkg.id.as_str()
+        if indexes.contains(id_str) {
+            fail manifest_err("duplicate package id $id_str")
+        }
+        indexes.insert(id_str.clone(), i)
+        if pkg.scope.is_some() {
+            let _ = pkg.effective_scope(p.defaults.scope)?
+        }
+        match pkg.source {
+            .Vpkg { path, registry, .. } => {
+                if path.is_some() && registry.is_some() {
+                    fail manifest_err("$id_str specifies both path and registry")
+                }
+                if registry is .Some(name) {
+                    if !registries.contains(name) {
+                        fail manifest_err("unknown registry for $id_str")
+                    }
+                }
+                if path is .Some(rel) {
+                    let _ = vaelget.core.validate_relative_path(rel)?
+                }
+                if pkg.version is .Some(ver) {
+                    let _ = semver.VersionReq.parse(ver) catch {
+                        err => fail manifest_err("invalid version requirement for $id_str: ${std.text.show(err)}"),
+                    }
+                }
+            },
+            .Ospm { package, .. } => {
+                if package.trim().is_empty() {
+                    fail manifest_err("empty OS package name for $id_str")
+                }
+            },
+        }
+    }
+    for pkg in p.packages {
+        for dep in pkg.depends_on {
+            let dep_str = dep.as_str()
+            if !indexes.contains(dep_str) {
+                fail manifest_err("unknown depends_on $dep_str for ${pkg.id.as_str()}")
+            }
+        }
+    }
+    let _ = topological_order(p.packages.view_of(), indexes)?
+}
+
+priv fn topological_order(
+    packages: [DesiredPackageSpec],
+    indexes: Map<str, u64>,
+) -> Vec<u64> fails { vaelget.core.CoreError } {
+    let n = packages.len()
+    let incoming: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let outgoing: Vec<Vec<u64>> = []
+    for _ in 0..n {
+        outgoing.push([])
+    }
+    for i in 0..n {
+        let pkg = packages[i]
+        for dep in pkg.depends_on {
+            let dep_str = dep.as_str()
+            let parent = match indexes.lookup(dep_str) {
+                .Some(idx) => idx,
+                .None => fail manifest_err("unknown depends_on $dep_str for ${pkg.id.as_str()}"),
+            }
+            incoming[i] += 1
+            outgoing[parent].push(i)
+        }
+    }
+    let queue: Vec<u64> = []
+    for i in 0..n {
+        if incoming[i] == 0 {
+            queue.push(i)
+        }
+    }
+    let head: u64 = 0
+    let order: Vec<u64> = []
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        order.push(cur)
+        for child in outgoing[cur] {
+            incoming[child] -= 1
+            if incoming[child] == 0 {
+                queue.push(child)
+            }
+        }
+    }
+    if order.len() != n {
+        fail manifest_err("depends_on cycle")
+    }
+    order
+}
+
+/// Return all packages in dependency order, including target-mismatched entries.
+pub fn MachineProfile.ordered_packages(
+    p: MachineProfile,
+) -> Vec<DesiredPackageSpec> fails { vaelget.core.CoreError } {
+    p.validate()?
+    let indexes = Map.new<str, u64>()
+    for i in 0..p.packages.len() {
+        indexes.insert(p.packages[i].id.as_str(), i)
+    }
+    let indices = topological_order(p.packages.view_of(), indexes)?
+    let out: Vec<DesiredPackageSpec> = []
+    for idx in indices {
+        out.push(p.packages[idx].clone())
+    }
+    out
+}
+
+/// Stable topological order, filtering entries not matching the target.
+pub fn MachineProfile.ordered_packages_for_target(
+    p: MachineProfile,
+    target: vaelget.core.TargetTriple,
+) -> Vec<DesiredPackageSpec> fails { vaelget.core.CoreError } {
+    let ordered = p.ordered_packages()?
+    let result: Vec<DesiredPackageSpec> = []
+    for pkg in ordered {
+        if matches_target(pkg.os, pkg.arch, target) {
+            result.push(pkg.clone())
+        }
+    }
+    result
+}
+
+// ----- Bounded, concise parsing helpers -----
+
+priv fn check_conflicting_pair(
+    entries: [DynEntry],
+    a: str,
+    b: str,
+    context: str,
+) fails { vaelget.core.CoreError } {
+    if dyn_has(entries, a) && dyn_has(entries, b) {
+        fail manifest_err("conflicting alias keys '$a' and '$b' in $context")
+    }
+}
+
+priv fn check_package_aliases(entries: [DynEntry]) fails { vaelget.core.CoreError } {
+    check_conflicting_pair(entries, "scope", "target", "package entry")?
+    check_conflicting_pair(entries, "depends_on", "dependsOn", "package entry")?
+    check_conflicting_pair(entries, "reboot_reason", "rebootReason", "package entry")?
+    check_conflicting_pair(entries, "accept_demands", "acceptDemands", "package entry")?
+    check_conflicting_pair(entries, "side_by_side", "sideBySide", "package entry")?
+}
+
+priv fn check_defaults_aliases(entries: [DynEntry]) fails { vaelget.core.CoreError } {
+    check_conflicting_pair(entries, "reboot_policy", "rebootPolicy", "defaults")?
+    check_conflicting_pair(entries, "allow_major_upgrades", "allowMajorUpgrades", "defaults")?
+}
+
+priv fn sanitize_segment(raw: str) -> str {
+    let out = ""
+    for c in raw.chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte((c + 32).to_u8())
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte('-')
+        }
+    }
+    trim_edges(out, ['-', '_', '.'])
+}
+
+priv fn sanitize_scoped_identifier(
+    scope: str,
+    raw: str,
+) -> vaelget.core.PackageId fails { vaelget.core.CoreError } {
+    let sc = sanitize_segment(scope)
+    let nm = sanitize_segment(raw)
+    vaelget.core.PackageId.from_parts(sc, nm) catch {
+        _ => fail manifest_err("cannot derive a valid package id from package name"),
+    }
+}
+
+priv fn file_stem_id(path: str) -> vaelget.core.PackageId fails { vaelget.core.CoreError } {
+    let file = basename_after_slash(path)
+    let lower = ascii_lower(file)
+    let stem = file.clone()
+    let exts: Vec<str> = [".vpkg", ".toml", ".yaml", ".yml", ".json"]
+    for ext in exts {
+        if lower.ends_with(ext) && file.len() >= ext.len() {
+            stem = file[0..file.len() - ext.len()].clone()
+            break
+        }
+    }
+    sanitize_scoped_identifier("local", stem)?
+}
+
+priv fn normalize_package_path(raw: str) -> str fails { vaelget.core.CoreError } {
+    let stripped = raw.clone()
+    while strip_prefix(stripped, "./") is .Some(rest) {
+        stripped = rest
+    }
+    vaelget.core.validate_relative_path(stripped) catch {
+        err => fail manifest_err("invalid package path: ${err.display()}"),
+    }
+}
+
+priv fn split_version(input: str) -> (str, Option<str>) fails { vaelget.core.CoreError } {
+    if rfind_byte(input, '@') is .Some(idx) {
+        if idx > 0 {
+            let ver = input[idx + 1..input.len()].clone()
+            if ver.is_empty() || ver.contains("@") {
+                fail manifest_err("invalid version in package shorthand")
+            }
+            return (input[0..idx].clone(), .Some(ver))
+        }
+    }
+    (input.clone(), .None)
+}
+
+priv fn apply_version(version: Option<str>) -> (Option<str>, EnsureState) {
+    match version {
+        .Some(v) if v == "latest" => (.None, .Latest),
+        _ => (version.clone(), .Present),
+    }
+}
+
+priv fn provider_prefix(input: str) -> Option<(str, str)> {
+    let pos = input.find(":") catch {
+        NotFound {} => return .None,
+    }
+    let prefix = input[0..pos].clone()
+    let rest = input[pos + 1..input.len()].clone()
+    if prefix.is_empty() || prefix.starts_with(".") || prefix.starts_with("/") {
+        return .None
+    }
+    if (try vaelget.core.ProviderId.new(prefix)).is_err() {
+        return .None
+    }
+    .Some((prefix, rest))
+}
+
+priv fn is_path_shorthand(input: str) -> bool {
+    if provider_prefix(input).is_some() {
+        return false
+    }
+    if input.starts_with("./")
+        || input.starts_with("/")
+        || input.starts_with("\\")
+        || input.contains("\\")
+    {
+        return true
+    }
+    let lower = ascii_lower(input)
+    if lower.ends_with(".vpkg")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".json")
+    {
+        return true
+    }
+    if input.contains("/") {
+        let name = match try split_version(input) {
+            .Ok((n, _)) => n,
+            .Err(_) => input.clone(),
+        }
+        return (try vaelget.core.PackageId.new(name)).is_err()
+    }
+    false
+}
+
+priv fn base_spec(
+    id: vaelget.core.PackageId,
+    source: DesiredPackageSource,
+    version: Option<str>,
+    ensure: EnsureState,
+) -> DesiredPackageSpec {
+    DesiredPackageSpec {
+        id: id.clone(),
+        source: source.clone(),
+        version: version.clone(),
+        ensure: ensure,
+    }
+}
+
+priv fn parse_provider_shorthand(
+    provider: str,
+    rest: str,
+    override_id: Option<vaelget.core.PackageId>,
+) -> DesiredPackageSpec fails { vaelget.core.CoreError } {
+    if rest.is_empty() {
+        fail manifest_err("empty package in provider shorthand")
+    }
+    let (pkg, version_opt) = split_version(rest)?
+    if pkg.is_empty() {
+        fail manifest_err("empty package in provider shorthand")
+    }
+    let (version, ensure) = apply_version(version_opt)
+    if provider == "vpkg" {
+        let pkg_id = vaelget.core.PackageId.new(pkg)?
+        let id = match override_id {
+            .Some(oid) => oid,
+            .None => pkg_id.clone(),
+        }
+        return base_spec(
+            id,
+            DesiredPackageSource.Vpkg { package: .Some(pkg_id), path: .None, registry: .None },
+            version,
+            ensure,
+        )
+    }
+    let provider_id = vaelget.core.ProviderId.new(provider)?
+    let id = match override_id {
+        .Some(oid) => oid,
+        .None => sanitize_scoped_identifier(provider_id.as_str(), pkg)?,
+    }
+    base_spec(
+        id,
+        DesiredPackageSource.Ospm { provider: provider_id, package: pkg },
+        version,
+        ensure,
+    )
+}
+
+priv fn string_shorthand(input: str) -> DesiredPackageSpec fails { vaelget.core.CoreError } {
+    if input.trim().is_empty() {
+        fail manifest_err("empty package entry")
+    }
+    if provider_prefix(input) is .Some((provider, rest)) {
+        return parse_provider_shorthand(provider, rest, .None)?
+    }
+    if is_path_shorthand(input) {
+        let path = normalize_package_path(input)?
+        let id = file_stem_id(path)?
+        return base_spec(
+            id,
+            DesiredPackageSource.Vpkg { package: .None, path: .Some(path), registry: .None },
+            .None,
+            .Present,
+        )
+    }
+    let (name, version_opt) = split_version(input)?
+    if name.is_empty() {
+        fail manifest_err("empty package entry")
+    }
+    let id = vaelget.core.PackageId.new(name)?
+    let (version, ensure) = apply_version(version_opt)
+    base_spec(id, DesiredPackageSource.default(), version, ensure)
+}
+
+priv struct MapKeyContext {
+    id: vaelget.core.PackageId,
+    default_package: Option<str>,
+    provider: Option<str>,
+}
+
+priv fn map_key_context(key: str) -> MapKeyContext fails { vaelget.core.CoreError } {
+    if provider_prefix(key) is .Some((provider, rest)) {
+        let (pkg, _) = split_version(rest)?
+        if pkg.is_empty() {
+            fail manifest_err("empty package in map key")
+        }
+        let id = if provider == "vpkg" {
+            vaelget.core.PackageId.new(pkg) catch {
+                _ => fail manifest_err("invalid vpkg package id in map key"),
+            }
+        } else {
+            sanitize_scoped_identifier(provider, pkg)?
+        }
+        return MapKeyContext {
+            id: id,
+            default_package: .Some(pkg),
+            provider: .Some(provider),
+        }
+    }
+    let id = vaelget.core.PackageId.new(key)?
+    let id_str = id.as_str()
+    MapKeyContext {
+        id: id,
+        default_package: .Some(id_str),
+        provider: .None,
+    }
+}
+
+priv fn source_for_provider(
+    provider: str,
+    pkg: str,
+) -> DesiredPackageSource fails { vaelget.core.CoreError } {
+    if provider == "vpkg" {
+        DesiredPackageSource.Vpkg {
+            package: .Some(vaelget.core.PackageId.new(pkg)?),
+            path: .None,
+            registry: .None,
+        }
+    } else {
+        DesiredPackageSource.Ospm {
+            provider: vaelget.core.ProviderId.new(provider)?,
+            package: pkg.clone(),
+        }
+    }
+}
+
+priv fn map_string_spec(key: str, value: str) -> DesiredPackageSpec fails { vaelget.core.CoreError } {
+    let ctx = map_key_context(key)?
+    if ctx.provider is .Some(key_provider) {
+        let pkg = match ctx.default_package {
+            .Some(p) => p,
+            .None => fail manifest_err("empty package in map key"),
+        }
+        if provider_prefix(value) is .Some((value_provider, rest)) {
+            let (value_pkg, _) = split_version(rest)?
+            if value_provider != key_provider || value_pkg != pkg {
+                fail manifest_err("package value '$value' conflicts with provider-qualified map key '$key'")
+            }
+            return parse_provider_shorthand(value_provider, rest, .Some(ctx.id))?
+        }
+        let source = source_for_provider(key_provider, pkg)?
+        return match value {
+            "" | "*" => base_spec(ctx.id, source, .None, .Present),
+            "latest" => base_spec(ctx.id, source, .None, .Latest),
+            "absent" => base_spec(ctx.id, source, .None, .Absent),
+            _ => base_spec(ctx.id, source, .Some(value.clone()), .Present),
+        }
+    }
+    match value {
+        "" | "*" => base_spec(ctx.id, DesiredPackageSource.default(), .None, .Present),
+        "latest" => base_spec(ctx.id, DesiredPackageSource.default(), .None, .Latest),
+        "absent" => base_spec(ctx.id, DesiredPackageSource.default(), .None, .Absent),
+        _ => {
+            if provider_prefix(value) is .Some((provider, rest)) {
+                parse_provider_shorthand(provider, rest, .Some(ctx.id))?
+            } else {
+                base_spec(ctx.id, DesiredPackageSource.default(), .Some(value.clone()), .Present)
+            }
+        },
+    }
+}
+
+priv fn dyn_one_or_many_os(
+    entries: [DynEntry],
+    key: str,
+    ctx: str,
+) -> Option<Vec<vaelget.core.TargetOs>> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { v }) => .Some([vaelget.core.TargetOs.parse(v)?]),
+        .Some(.Array { items }) => {
+            let out: Vec<vaelget.core.TargetOs> = []
+            for item in items {
+                out.push(vaelget.core.TargetOs.parse(dyn_as_str(item, "$ctx.$key[]")?)?)
+            }
+            .Some(out)
+        },
+        .Some(_) => fail manifest_err("expected string or array for $ctx.$key"),
+    }
+}
+
+priv fn dyn_one_or_many_arch(
+    entries: [DynEntry],
+    key: str,
+    ctx: str,
+) -> Option<Vec<vaelget.core.TargetArch>> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { v }) => .Some([vaelget.core.TargetArch.parse(v)?]),
+        .Some(.Array { items }) => {
+            let out: Vec<vaelget.core.TargetArch> = []
+            for item in items {
+                out.push(vaelget.core.TargetArch.parse(dyn_as_str(item, "$ctx.$key[]")?)?)
+            }
+            .Some(out)
+        },
+        .Some(_) => fail manifest_err("expected string or array for $ctx.$key"),
+    }
+}
+
+priv fn desired_source_from_dyn(dv: DynVal, ctx: str) -> DesiredPackageSource fails { vaelget.core.CoreError } {
+    let e = dyn_obj_entries(dv, ctx)?
+    let typ = dyn_req_str(e.view_of(), "type", ctx)?
+    match typ {
+        "vpkg" => {
+            dyn_check_allowed_keys(e.view_of(), ["type", "package", "path", "registry"], ctx)?
+            let pkg: Option<vaelget.core.PackageId> = match dyn_opt_str(e.view_of(), "package", ctx)? {
+                .Some(s) => .Some(vaelget.core.PackageId.new(s)?),
+                .None => .None,
+            }
+            DesiredPackageSource.Vpkg {
+                package: pkg,
+                path: dyn_opt_str(e.view_of(), "path", ctx)?,
+                registry: dyn_opt_str(e.view_of(), "registry", ctx)?,
+            }
+        },
+        "ospm" => {
+            dyn_check_allowed_keys(e.view_of(), ["type", "provider", "package"], ctx)?
+            DesiredPackageSource.Ospm {
+                provider: vaelget.core.ProviderId.new(dyn_req_str(e.view_of(), "provider", ctx)?)?,
+                package: dyn_req_str(e.view_of(), "package", ctx)?,
+            }
+        },
+        _ => fail manifest_err("invalid package source type \"$typ\""),
+    }
+}
+
+priv fn detailed_spec_from_dyn(
+    entries: [DynEntry],
+    map_key: Option<str>,
+) -> DesiredPackageSpec fails { vaelget.core.CoreError } {
+    let ctx = "package entry"
+    check_package_aliases(entries)?
+    dyn_check_allowed_keys(
+        entries,
+        [
+            "source", "id", "provider", "package", "path", "registry", "version",
+            "scope", "target", "ensure", "os", "arch", "depends_on", "dependsOn",
+            "reboot", "reboot_reason", "rebootReason", "accept_demands", "acceptDemands",
+            "side_by_side", "sideBySide",
+        ],
+        ctx,
+    )?
+    let source: Option<DesiredPackageSource> = match dyn_get(entries, "source") {
+        .None | .Some(.Null) => .None,
+        .Some(v) => .Some(desired_source_from_dyn(v, "package.source")?),
+    }
+    let explicit_id: Option<vaelget.core.PackageId> = match dyn_opt_str(entries, "id", ctx)? {
+        .Some(s) => .Some(vaelget.core.PackageId.new(s)?),
+        .None => .None,
+    }
+    let provider: Option<vaelget.core.ProviderId> = match dyn_opt_str(entries, "provider", ctx)? {
+        .Some(s) => .Some(vaelget.core.ProviderId.new(s)?),
+        .None => .None,
+    }
+    let package = dyn_opt_str(entries, "package", ctx)?
+    let path = dyn_opt_str(entries, "path", ctx)?
+    let registry = dyn_opt_str(entries, "registry", ctx)?
+    let version = dyn_opt_str(entries, "version", ctx)?
+    let scope_raw: Option<str> = match dyn_opt_str(entries, "scope", ctx)? {
+        .Some(s) => .Some(s),
+        .None => dyn_opt_str(entries, "target", ctx)?,
+    }
+    let scope: Option<vaelget.core.InstallScope> = match scope_raw {
+        .Some(s) => .Some(vaelget.core.InstallScope.parse(s)?),
+        .None => .None,
+    }
+    let ensure: EnsureState = match dyn_opt_str(entries, "ensure", ctx)? {
+        .Some(s) => EnsureState.parse(s)?,
+        .None => .Present,
+    }
+    let os = dyn_one_or_many_os(entries, "os", ctx)?
+    let arch = dyn_one_or_many_arch(entries, "arch", ctx)?
+    let depends_raw = if dyn_has(entries, "depends_on") {
+        dyn_str_vec_or_empty(entries, "depends_on", ctx)?
+    } else {
+        dyn_str_vec_or_empty(entries, "dependsOn", ctx)?
+    }
+    let depends_on: Vec<vaelget.core.PackageId> = []
+    for raw in depends_raw {
+        depends_on.push(vaelget.core.PackageId.new(raw)?)
+    }
+    let reboot: RebootBehavior = match dyn_opt_str(entries, "reboot", ctx)? {
+        .Some(s) => RebootBehavior.parse(s)?,
+        .None => .None,
+    }
+    let reboot_reason: Option<str> = match dyn_opt_str(entries, "reboot_reason", ctx)? {
+        .Some(s) => .Some(s),
+        .None => dyn_opt_str(entries, "rebootReason", ctx)?,
+    }
+    let accept_demands = if dyn_has(entries, "accept_demands") {
+        dyn_str_vec_or_empty(entries, "accept_demands", ctx)?
+    } else {
+        dyn_str_vec_or_empty(entries, "acceptDemands", ctx)?
+    }
+    let side_by_side = if dyn_has(entries, "side_by_side") {
+        dyn_bool_or(entries, "side_by_side", false, ctx)?
+    } else {
+        dyn_bool_or(entries, "sideBySide", false, ctx)?
+    }
+
+    let flat_set = provider.is_some() || package.is_some() || path.is_some() || registry.is_some()
+    if source.is_some() && flat_set {
+        fail manifest_err("package entry specifies both 'source' and flat provider/package/path/registry fields")
+    }
+
+    let key_ctx: Option<MapKeyContext> = match map_key {
+        .Some(k) => .Some(map_key_context(k)?),
+        .None => .None,
+    }
+    if key_ctx is .Some(kc) && explicit_id is .Some(eid) {
+        if eid != kc.id {
+            fail manifest_err("package id '${eid.as_str()}' conflicts with map key '${kc.id.as_str()}'")
+        }
+    }
+    if key_ctx is .Some(kc) {
+        if kc.provider is .Some(key_provider) {
+            let key_pkg = match kc.default_package {
+                .Some(p) => p,
+                .None => "",
+            }
+            if package is .Some(pkg_field) {
+                if pkg_field != key_pkg {
+                    fail manifest_err("package '$pkg_field' conflicts with provider-qualified map key package '$key_pkg'")
+                }
+            }
+            if provider is .Some(prov_field) {
+                if prov_field.as_str() != key_provider {
+                    fail manifest_err("provider '${prov_field.as_str()}' conflicts with provider-qualified map key provider '$key_provider'")
+                }
+            }
+            if path.is_some() || registry.is_some() {
+                fail manifest_err("provider-qualified map key conflicts with 'path'/'registry' source fields")
+            }
+            if source is .Some(src) {
+                let matches_key = match src {
+                    .Ospm { provider: p, package: pkg } => p.as_str() == key_provider && pkg == key_pkg,
+                    .Vpkg { package: pkg, path: .None, registry: .None } => {
+                        key_provider == "vpkg" && match pkg {
+                            .Some(pid) => pid.as_str() == key_pkg,
+                            .None => false,
+                        }
+                    },
+                    _ => false,
+                }
+                if !matches_key {
+                    fail manifest_err("nested 'source' conflicts with provider-qualified map key")
+                }
+            }
+        }
+    }
+
+    let resolved_source: DesiredPackageSource = if source is .Some(src) {
+        match src {
+            .Vpkg { package: pkg, path: p_opt, registry: reg } => {
+                let norm_p: Option<str> = match p_opt {
+                    .Some(p) => .Some(normalize_package_path(p)?),
+                    .None => .None,
+                }
+                DesiredPackageSource.Vpkg { package: pkg, path: norm_p, registry: reg }
+            },
+            other => other,
+        }
+    } else if provider is .Some(provider_id) {
+        if provider_id.as_str() == "vpkg" {
+            let pkg_id: Option<vaelget.core.PackageId> = match package {
+                .Some(p) => .Some(vaelget.core.PackageId.new(p)?),
+                .None => match key_ctx {
+                    .Some(kc) => match kc.default_package {
+                        .Some(dp) => .Some(vaelget.core.PackageId.new(dp)?),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+            }
+            let norm_p: Option<str> = match path {
+                .Some(p) => .Some(normalize_package_path(p)?),
+                .None => .None,
+            }
+            DesiredPackageSource.Vpkg { package: pkg_id, path: norm_p, registry: registry }
+        } else {
+            if path.is_some() || registry.is_some() {
+                fail manifest_err("OSPM package entry must not specify 'path' or 'registry'")
+            }
+            let pkg_name = match package {
+                .Some(p) => p.clone(),
+                .None => match key_ctx {
+                    .Some(kc) => match kc.default_package {
+                        .Some(dp) => dp.clone(),
+                        .None => match explicit_id {
+                            .Some(eid) => eid.as_str(),
+                            .None => fail manifest_err("OSPM package entry is missing 'package'"),
+                        },
+                    },
+                    .None => match explicit_id {
+                        .Some(eid) => eid.as_str(),
+                        .None => fail manifest_err("OSPM package entry is missing 'package'"),
+                    },
+                },
+            }
+            DesiredPackageSource.Ospm { provider: provider_id, package: pkg_name }
+        }
+    } else if key_ctx is .Some(kc) && kc.provider is .Some(kp) {
+        let dp = match kc.default_package {
+            .Some(d) => d,
+            .None => fail manifest_err("empty package in map key"),
+        }
+        source_for_provider(kp, dp)?
+    } else {
+        let pkg_id: Option<vaelget.core.PackageId> = match package {
+            .Some(p) => .Some(vaelget.core.PackageId.new(p)?),
+            .None => .None,
+        }
+        let norm_p: Option<str> = match path {
+            .Some(p) => .Some(normalize_package_path(p)?),
+            .None => .None,
+        }
+        DesiredPackageSource.Vpkg { package: pkg_id, path: norm_p, registry: registry }
+    }
+
+    let id = match explicit_id {
+        .Some(eid) => eid,
+        .None => match key_ctx {
+            .Some(kc) => kc.id,
+            .None => match resolved_source {
+                .Vpkg { package: .Some(pkg), .. } => pkg.clone(),
+                .Vpkg { path: .Some(p), .. } => file_stem_id(p)?,
+                .Vpkg { .. } => fail manifest_err("package entry is missing 'id'"),
+                .Ospm { provider: prov, package: pkg } => sanitize_scoped_identifier(prov.as_str(), pkg)?,
+            },
+        },
+    }
+
+    DesiredPackageSpec {
+        id: id,
+        source: resolved_source,
+        scope: scope,
+        version: version,
+        ensure: ensure,
+        os: os,
+        arch: arch,
+        depends_on: depends_on,
+        reboot: reboot,
+        reboot_reason: reboot_reason,
+        accept_demands: accept_demands,
+        side_by_side: side_by_side,
+    }
+}
+
+priv fn packages_from_dyn(v: DynVal) -> Vec<DesiredPackageSpec> fails { vaelget.core.CoreError } {
+    match v {
+        .Array { items } => {
+            let out: Vec<DesiredPackageSpec> = []
+            for item in items {
+                match item {
+                    .Str { v: s } => out.push(string_shorthand(s)?),
+                    .Object { entries } => out.push(detailed_spec_from_dyn(entries.view_of(), .None)?),
+                    _ => fail manifest_err("package entry must be a string or object"),
+                }
+            }
+            out
+        },
+        .Object { entries } => {
+            let keys: Vec<str> = []
+            for e in entries {
+                keys.push(e.key.clone())
+            }
+            keys.sort()
+            let seen = Set.new<str>()
+            let out: Vec<DesiredPackageSpec> = []
+            for key in keys {
+                let val = match dyn_get(entries.view_of(), key) {
+                    .Some(x) => x,
+                    .None => continue,
+                }
+                let spec = match val {
+                    .Str { v: s } => map_string_spec(key, s)?,
+                    .Object { entries: oe } => detailed_spec_from_dyn(oe.view_of(), .Some(key.clone()))?,
+                    _ => fail manifest_err("package map value must be a string or object"),
+                }
+                let id_str = spec.id.as_str()
+                if !seen.insert(id_str.clone()) {
+                    fail manifest_err("duplicate package id $id_str")
+                }
+                out.push(spec)
+            }
+            out
+        },
+        _ => fail manifest_err("packages must be a list or a map"),
+    }
+}
+
+priv fn registries_from_dyn(v: DynVal) -> Vec<MachineRegistryEntry> fails { vaelget.core.CoreError } {
+    match v {
+        .Array { items } => {
+            let out: Vec<MachineRegistryEntry> = []
+            for item in items {
+                let e = dyn_obj_entries(item, "registries[]")?
+                dyn_check_allowed_keys(e.view_of(), ["name", "location"], "registries[]")?
+                out.push(MachineRegistryEntry {
+                    name: dyn_req_str(e.view_of(), "name", "registries[]")?,
+                    location: dyn_req_str(e.view_of(), "location", "registries[]")?,
+                })
+            }
+            out
+        },
+        .Object { entries } => {
+            let keys: Vec<str> = []
+            for e in entries {
+                keys.push(e.key.clone())
+            }
+            keys.sort()
+            let out: Vec<MachineRegistryEntry> = []
+            for name in keys {
+                let loc = match dyn_get(entries.view_of(), name) {
+                    .Some(.Str { v: s }) => s,
+                    _ => fail manifest_err("registry '$name' location must be a string"),
+                }
+                out.push(MachineRegistryEntry { name: name.clone(), location: loc })
+            }
+            out
+        },
+        _ => fail manifest_err("registries must be a list or a map"),
+    }
+}
+
+priv fn fallback_machine(options: MachineParseOptions) -> MachineMetadata {
+    let default_id = vaelget.core.PackageId { value: "machine/profile" }
+    let id = match options.fallback_id {
+        .Some(raw) => match try sanitize_scoped_identifier("machine", raw) {
+            .Ok(pid) => pid,
+            .Err(_) => default_id,
+        },
+        .None => default_id,
+    }
+    MachineMetadata { id: id, name: "", version: .None, description: .None }
+}
+
+priv fn default_scope_for(options: MachineParseOptions) -> vaelget.core.InstallScope {
+    match options.default_scope {
+        .Some(sc) => sc,
+        .None => .User,
+    }
+}
+
+priv fn finish_profile(move profile: MachineProfile) -> MachineProfile fails { vaelget.core.CoreError } {
+    if profile.machine.name.trim().is_empty() {
+        profile.machine.name = profile.machine.id.as_str()
+    }
+    profile.validate()?
+    profile
+}
+
+priv fn packages_only_profile(
+    value: DynVal,
+    options: MachineParseOptions,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    let packages = packages_from_dyn(value)?
+    let profile = MachineProfile {
+        schema_version: 1u32,
+        machine: fallback_machine(options),
+        defaults: MachineDefaults { scope: default_scope_for(options) },
+        registries: [],
+        packages: packages,
+    }
+    finish_profile(move profile)?
+}
+
+priv fn envelope_to_profile(
+    entries: [DynEntry],
+    options: MachineParseOptions,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    check_conflicting_pair(entries, "schema_version", "schemaVersion", "machine profile")?
+    check_conflicting_pair(entries, "packages", "tools", "machine profile")?
+    dyn_check_allowed_keys(
+        entries,
+        ["schema_version", "schemaVersion", "machine", "defaults", "registries", "packages", "tools"],
+        "machine profile",
+    )?
+    let schema_version: u32 = if dyn_has(entries, "schema_version") {
+        dyn_u32_or(entries, "schema_version", 1u32, "machine profile")?
+    } else {
+        dyn_u32_or(entries, "schemaVersion", 1u32, "machine profile")?
+    }
+    let machine = match dyn_get(entries, "machine") {
+        .Some(v) => {
+            let me = dyn_obj_entries(v, "machine")?
+            dyn_check_allowed_keys(me.view_of(), ["id", "name", "version", "description"], "machine")?
+            let fb = fallback_machine(options)
+            let id = match dyn_opt_str(me.view_of(), "id", "machine")? {
+                .Some(s) => vaelget.core.PackageId.new(s)?,
+                .None => fb.id,
+            }
+            let name = match dyn_opt_str(me.view_of(), "name", "machine")? {
+                .Some(s) => s,
+                .None => "",
+            }
+            MachineMetadata {
+                id: id,
+                name: name,
+                version: dyn_opt_str(me.view_of(), "version", "machine")?,
+                description: dyn_opt_str(me.view_of(), "description", "machine")?,
+            }
+        },
+        .None => fallback_machine(options),
+    }
+    let defaults = match dyn_get(entries, "defaults") {
+        .Some(v) => {
+            let de = dyn_obj_entries(v, "defaults")?
+            check_defaults_aliases(de.view_of())?
+            dyn_check_allowed_keys(
+                de.view_of(),
+                ["scope", "reboot_policy", "rebootPolicy", "allow_major_upgrades", "allowMajorUpgrades"],
+                "defaults",
+            )?
+            let scope = match dyn_opt_str(de.view_of(), "scope", "defaults")? {
+                .Some(s) => vaelget.core.InstallScope.parse(s)?,
+                .None => default_scope_for(options),
+            }
+            let rp_raw: Option<str> = match dyn_opt_str(de.view_of(), "reboot_policy", "defaults")? {
+                .Some(s) => .Some(s),
+                .None => dyn_opt_str(de.view_of(), "rebootPolicy", "defaults")?,
+            }
+            let reboot_policy: RebootPolicy = match rp_raw {
+                .Some(s) => RebootPolicy.parse(s)?,
+                .None => .Defer,
+            }
+            let allow_major = if dyn_has(de.view_of(), "allow_major_upgrades") {
+                dyn_bool_or(de.view_of(), "allow_major_upgrades", false, "defaults")?
+            } else {
+                dyn_bool_or(de.view_of(), "allowMajorUpgrades", false, "defaults")?
+            }
+            MachineDefaults {
+                scope: scope,
+                reboot_policy: reboot_policy,
+                allow_major_upgrades: allow_major,
+            }
+        },
+        .None => MachineDefaults { scope: default_scope_for(options) },
+    }
+    let registries: Vec<MachineRegistryEntry> = match dyn_get(entries, "registries") {
+        .Some(v) => registries_from_dyn(v)?,
+        .None => [],
+    }
+    let packages_val: Option<DynVal> = match dyn_get(entries, "packages") {
+        .Some(v) => .Some(v),
+        .None => dyn_get(entries, "tools"),
+    }
+    let packages: Vec<DesiredPackageSpec> = match packages_val {
+        .Some(v) => packages_from_dyn(v)?,
+        .None => [],
+    }
+    let profile = MachineProfile {
+        schema_version: schema_version,
+        machine: machine,
+        defaults: defaults,
+        registries: registries,
+        packages: packages,
+    }
+    finish_profile(move profile)?
+}
+
+priv fn has_standalone_envelope_key(entries: [DynEntry]) -> bool {
+    dyn_has(entries, "machine")
+        || dyn_has(entries, "defaults")
+        || dyn_has(entries, "registries")
+        || dyn_has(entries, "schema_version")
+        || dyn_has(entries, "schemaVersion")
+}
+
+priv fn profile_from_root(
+    root: DynVal,
+    options: MachineParseOptions,
+) -> MachineProfile fails { vaelget.core.CoreError } {
+    if options.section is .Some(path) {
+        if path.is_empty() {
+            fail manifest_err("section path must not be empty")
+        }
+        let segments = path.split(".")
+        for seg in segments {
+            if seg.is_empty() {
+                fail manifest_err("section path contains an empty segment")
+            }
+        }
+        let current = root.clone()
+        for seg in segments {
+            match current {
+                .Object { entries } => {
+                    match dyn_get(entries.view_of(), seg) {
+                        .Some(next) => current = next,
+                        .None => fail manifest_err("section '$path' not found"),
+                    }
+                },
+                _ => fail manifest_err("section '$path' traverses a non-object value"),
+            }
+        }
+        let final_seg = segments[segments.len() - 1]
+        return match current {
+            .Array { .. } => packages_only_profile(current, options)?,
+            .Object { entries } => {
+                let looks_like_env = has_standalone_envelope_key(entries.view_of())
+                if (final_seg == "packages" || final_seg == "tools")
+                    && !looks_like_env
+                    && !dyn_has(entries.view_of(), "packages")
+                {
+                    packages_only_profile(current, options)?
+                } else {
+                    envelope_to_profile(entries.view_of(), options)?
+                }
+            },
+            _ => fail manifest_err("section '$path' must be an object or array"),
+        }
+    }
+
+    let entries = match root {
+        .Object { entries: es } => es,
+        _ => fail manifest_err("machine profile must be an object"),
+    }
+    if dyn_has(entries.view_of(), "package") && !dyn_has(entries.view_of(), "vaelget") {
+        fail manifest_err("input is a package manifest, not a desired packages profile")
+    }
+    if dyn_get(entries.view_of(), "vaelget") is .Some(vg) {
+        return match vg {
+            .Object { entries: inner } => envelope_to_profile(inner.view_of(), options)?,
+            _ => fail manifest_err("'vaelget' section must be an object"),
+        }
+    }
+    if has_standalone_envelope_key(entries.view_of()) {
+        return envelope_to_profile(entries.view_of(), options)?
+    }
+    if dyn_has(entries.view_of(), "packages") && dyn_has(entries.view_of(), "tools") {
+        fail manifest_err("conflicting alias keys 'packages' and 'tools' in machine profile")
+    }
+    if dyn_get(entries.view_of(), "packages") is .Some(pkgs) {
+        return packages_only_profile(pkgs, options)?
+    }
+    if dyn_get(entries.view_of(), "tools") is .Some(tools) {
+        return packages_only_profile(tools, options)?
+    }
+    fail manifest_err("machine profile must contain 'machine' or 'packages'")
+}
+
+priv fn machine_to_dyn(p: MachineProfile) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put(mut e, "schema_version", DynVal.Uint { v: p.schema_version.to_u64() })
+    let me = dyn_obj_new()
+    dyn_put_str(mut me, "id", p.machine.id.as_str())
+    dyn_put_str(mut me, "name", p.machine.name)
+    dyn_put_opt_str(mut me, "version", p.machine.version)
+    dyn_put_opt_str(mut me, "description", p.machine.description)
+    dyn_put(mut e, "machine", DynVal.Object { entries: me })
+
+    let de = dyn_obj_new()
+    dyn_put_str(mut de, "scope", p.defaults.scope.as_str())
+    dyn_put_str(mut de, "reboot_policy", p.defaults.reboot_policy.as_str())
+    dyn_put_bool(mut de, "allow_major_upgrades", p.defaults.allow_major_upgrades)
+    dyn_put(mut e, "defaults", DynVal.Object { entries: de })
+
+    let regs: Vec<DynVal> = []
+    for r in p.registries {
+        let re = dyn_obj_new()
+        dyn_put_str(mut re, "name", r.name)
+        dyn_put_str(mut re, "location", r.location)
+        regs.push(DynVal.Object { entries: re })
+    }
+    dyn_put(mut e, "registries", DynVal.Array { items: regs })
+
+    let pkgs: Vec<DynVal> = []
+    for pkg in p.packages {
+        let pe = dyn_obj_new()
+        dyn_put_str(mut pe, "id", pkg.id.as_str())
+        let se = dyn_obj_new()
+        match pkg.source {
+            .Vpkg { package, path, registry } => {
+                dyn_put_str(mut se, "type", "vpkg")
+                if package is .Some(pid) {
+                    dyn_put_str(mut se, "package", pid.as_str())
+                }
+                dyn_put_opt_str(mut se, "path", path)
+                dyn_put_opt_str(mut se, "registry", registry)
+            },
+            .Ospm { provider, package } => {
+                dyn_put_str(mut se, "type", "ospm")
+                dyn_put_str(mut se, "provider", provider.as_str())
+                dyn_put_str(mut se, "package", package)
+            },
+        }
+        dyn_put(mut pe, "source", DynVal.Object { entries: se })
+        if pkg.scope is .Some(sc) {
+            dyn_put_str(mut pe, "scope", sc.as_str())
+        }
+        dyn_put_opt_str(mut pe, "version", pkg.version)
+        dyn_put_str(mut pe, "ensure", pkg.ensure.as_str())
+        dyn_put_opt_os_vec(mut pe, "os", pkg.os)
+        dyn_put_opt_arch_vec(mut pe, "arch", pkg.arch)
+        let deps: Vec<DynVal> = []
+        for dep in pkg.depends_on {
+            deps.push(DynVal.Str { v: dep.as_str() })
+        }
+        dyn_put(mut pe, "depends_on", DynVal.Array { items: deps })
+        dyn_put_str(mut pe, "reboot", pkg.reboot.as_str())
+        dyn_put_opt_str(mut pe, "reboot_reason", pkg.reboot_reason)
+        let ad: Vec<DynVal> = []
+        for a in pkg.accept_demands {
+            ad.push(DynVal.Str { v: a.clone() })
+        }
+        dyn_put(mut pe, "accept_demands", DynVal.Array { items: ad })
+        dyn_put_bool(mut pe, "side_by_side", pkg.side_by_side)
+        pkgs.push(DynVal.Object { entries: pe })
+    }
+    dyn_put(mut e, "packages", DynVal.Array { items: pkgs })
+    DynVal.Object { entries: e }
+}

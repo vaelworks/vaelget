@@ -1,0 +1,89 @@
+namespace vaelget.core;
+
+/// Stable failure categories across Vaelget packages.
+@derive(Eq, Show)
+pub enum CoreError {
+    /// Invalid package, provider, or target identifier.
+    InvalidIdentity { message: str },
+    /// Invalid or unsafe relative path, filename, or label.
+    InvalidPath { message: str },
+    /// Configuration parsing or validation failure.
+    Config { code: str, message: str },
+    /// Manifest schema or target resolution failure.
+    Manifest { message: str },
+    /// Archive packaging, inspection, or extraction failure.
+    Archive { message: str },
+    /// Cryptographic digest mismatch.
+    ChecksumMismatch { expected: str, actual: str },
+    /// Script execution failure.
+    Script { message: str },
+    /// Installer execution or rollback failure.
+    Installer { message: str },
+    /// Registry lookup, publishing, or resolution failure.
+    Registry { message: str },
+    /// SQLite state-store failure.
+    StateStore { code: str, message: str, detail: str },
+    /// Uninstall failed and restoring shared-slot ownership also failed.
+    CompensationFailed { source: str, compensation: str },
+    /// Provider execution or adapter failure.
+    ProviderFailure { code: str, message: str, detail: Option<str> },
+    /// Requested capability or operation is unsupported.
+    Unsupported { op: str },
+    /// Filesystem or I/O failure.
+    Io { message: str },
+}
+
+/// Returns a stable machine-readable code for `err`.
+pub fn CoreError.code(err: CoreError) -> str {
+    match err {
+        .InvalidIdentity { .. } => "INVALID_IDENTITY",
+        .InvalidPath { .. } => "INVALID_PATH",
+        .Config { code, .. } => code.clone(),
+        .Manifest { .. } => "MANIFEST",
+        .Archive { .. } => "ARCHIVE",
+        .ChecksumMismatch { .. } => "CHECKSUM_MISMATCH",
+        .Script { .. } => "SCRIPT",
+        .Installer { .. } => "INSTALLER",
+        .Registry { .. } => "REGISTRY",
+        .StateStore { code, .. } => code.clone(),
+        .CompensationFailed { .. } => "COMPENSATION_FAILED",
+        .ProviderFailure { code, .. } => code.clone(),
+        .Unsupported { .. } => "UNSUPPORTED",
+        .Io { .. } => "IO",
+    }
+}
+
+/// Formats `err` as a human-readable diagnostic message.
+pub fn CoreError.display(err: CoreError) -> str {
+    match err {
+        .InvalidIdentity { message } => "invalid identity: $message",
+        .InvalidPath { message } => "invalid path: $message",
+        .Config { code, message } => "$code: $message",
+        .Manifest { message } => "manifest error: $message",
+        .Archive { message } => "archive error: $message",
+        .ChecksumMismatch { expected, actual } => "checksum mismatch: expected $expected, got $actual",
+        .Script { message } => "script error: $message",
+        .Installer { message } => "installer error: $message",
+        .Registry { message } => "registry error: $message",
+        .StateStore { code, message, .. } => "$code: $message",
+        .CompensationFailed { source, compensation } => "$source (shared-slot compensation failed: $compensation)",
+        .ProviderFailure { code, message, .. } => "$code: $message",
+        .Unsupported { op } => "unsupported operation: $op",
+        .Io { message } => "I/O error: $message",
+    }
+}
+
+/// Creates a provider failure without an underlying detail.
+pub fn CoreError.provider_failure(code: str, message: str) -> CoreError {
+    CoreError.ProviderFailure { code: code.clone(), message: message.clone(), detail: .None }
+}
+
+/// Creates a provider failure retaining an underlying detail message.
+pub fn CoreError.provider_failure_with_detail(code: str, message: str, detail: str) -> CoreError {
+    CoreError.ProviderFailure { code: code.clone(), message: message.clone(), detail: .Some(detail.clone()) }
+}
+
+/// Converts a `std.sys.IoError` into `CoreError.Io`.
+pub fn io_error(err: std.sys.IoError) -> CoreError {
+    CoreError.Io { message: std.text.show(err) }
+}

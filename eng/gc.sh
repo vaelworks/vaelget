@@ -1,38 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reclaim disk from build artifacts.
-#
-# When `mbx` is available (locally via `mise install` in the repo
-# root), delegates to `mbx gc`, which prunes stale worktree targets
-# and over-budget cache entries. Otherwise falls back to
-# `cargo clean` for THIS repo's `target/` only, after a confirmation
-# (skippable with `-y`).
-#
-# Safety: this script never deletes anything outside the repo root's
-# `target/` directory itself. If CARGO_TARGET_DIR points somewhere
-# else, the cargo-clean path refuses to run rather than cleaning a
-# directory outside the repo.
+# Reclaim disk space from local Blood build outputs (`dist/`) and prune the Blood cache.
 
 usage() {
   cat <<'EOF'
-Usage: ./eng/gc.sh [--dry-run] [-y|--yes]
+Usage: ./eng/gc.sh [--dry-run] [-y|--yes] [--max-gb N]
 
   --dry-run   Report what would be removed; delete nothing.
-  -y, --yes   Skip the confirmation prompt (cargo clean path only).
+  -y, --yes   Skip the confirmation prompt.
+  --max-gb N  Target maximum Blood cache size in GiB (default: 4).
   -h, --help  Show this help.
 EOF
 }
 
 dry_run=false
 assume_yes=false
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run) dry_run=true ;;
-    -y|--yes) assume_yes=true ;;
+max_gb="4"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) dry_run=true; shift ;;
+    -y|--yes) assume_yes=true; shift ;;
+    --max-gb)
+      [ "$#" -ge 2 ] || { printf 'gc.sh: --max-gb requires a value\n' >&2; exit 2; }
+      max_gb="$2"
+      shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *)
-      printf 'gc.sh: unknown argument: %s\n' "$arg" >&2
+      printf 'gc.sh: unknown argument: %s\n' "$1" >&2
       usage >&2
       exit 2
       ;;
@@ -40,42 +36,24 @@ for arg in "$@"; do
 done
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-target_dir="$repo_root/target"
+dist_dir="$repo_root/dist"
 
-if command -v mbx >/dev/null 2>&1; then
-  if [[ "$dry_run" == true ]]; then
-    printf '==> mbx gc --dry-run (repo: %s)\n' "$repo_root"
-    mbx gc --dry-run
-  else
-    printf '==> mbx gc (repo: %s)\n' "$repo_root"
-    mbx gc
+if [ -d "$dist_dir" ]; then
+  printf 'dist/ size: %s\n' "$(du -sh "$dist_dir" | cut -f1)"
+else
+  printf 'dist/ size: (no dist directory)\n'
+fi
+
+if [ "$dry_run" = true ]; then
+  printf '==> dry run: would remove %s and run `blood cache prune --max-gb %s --dry-run`\n' "$dist_dir" "$max_gb"
+  if command -v blood >/dev/null 2>&1; then
+    blood cache prune --max-gb "$max_gb" --dry-run
   fi
   exit 0
 fi
 
-# Fallback: cargo clean of this repo's target/ only.
-if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != "$target_dir" ]]; then
-  printf 'gc.sh: CARGO_TARGET_DIR=%s is outside this repo (%s); refusing to clean it.\n' \
-    "$CARGO_TARGET_DIR" "$target_dir" >&2
-  printf 'gc.sh: unset CARGO_TARGET_DIR (or clean that directory manually).\n' >&2
-  exit 1
-fi
-
-if [[ -d "$target_dir" ]]; then
-  # -L: when mbx is active, target/ is a symlink into the mbx managed
-  # store; without -L, du would report the symlink itself (~4K).
-  printf 'target/ size: %s\n' "$(du -shL "$target_dir" | cut -f1)"
-else
-  printf 'target/ size: (no target directory)\n'
-fi
-
-if [[ "$dry_run" == true ]]; then
-  printf '==> dry run: would run `cargo clean` in %s\n' "$repo_root"
-  exit 0
-fi
-
-if [[ "$assume_yes" != true ]]; then
-  printf 'Delete %s and rebuild from scratch? [y/N] ' "$target_dir"
+if [ "$assume_yes" != true ]; then
+  printf 'Delete %s and prune Blood cache (max %s GiB)? [y/N] ' "$dist_dir" "$max_gb"
   read -r reply
   case "$reply" in
     y|Y|yes|YES) ;;
@@ -86,6 +64,9 @@ if [[ "$assume_yes" != true ]]; then
   esac
 fi
 
-printf '==> cargo clean (repo: %s)\n' "$repo_root"
-(cd "$repo_root" && cargo clean)
+rm -rf "$dist_dir"
+if command -v blood >/dev/null 2>&1; then
+  printf '==> blood cache prune --max-gb %s\n' "$max_gb"
+  blood cache prune --max-gb "$max_gb"
+fi
 printf 'Done.\n'

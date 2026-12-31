@@ -1,0 +1,453 @@
+namespace vaelget.vget_app;
+
+priv struct CapturedIo {
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv layer MockCliOutput(
+    state: view std.sync.Shared<std.sync.Mutex<CapturedIo>>,
+): CliOutput {
+    fn write_stdout(text: str) {
+        std.sync.Shared.with_mutex(state, { mut io =>
+            io.stdout.push(text)
+        })
+    }
+
+    fn write_stderr(text: str) {
+        std.sync.Shared.with_mutex(state, { mut io =>
+            io.stderr.push(text)
+        })
+    }
+
+    fn is_stdout_tty() -> bool {
+        false
+    }
+
+    fn is_stderr_tty() -> bool {
+        false
+    }
+}
+
+priv layer DenyProcessRunner: vaelget.ospm.ProcessRunner {
+    fn capture(_inv: vaelget.ospm.Invocation, _delegation_hop: Option<str>) -> vaelget.ospm.CommandOutput fails { vaelget.ospm.ProcessError } {
+        fail vaelget.ospm.ProcessError.new(.Io, "process execution unexpected in test")
+    }
+}
+
+priv fn run_vget(
+    args: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let io_state = std.sync.Shared.new_mutex(CapturedIo { stdout: "", stderr: "" })
+    let code = provide {
+        vaelget.ospm.ExecutableProbe.AllowList([]),
+        DenyProcessRunner,
+        vaelget.ospm.HttpTransport.Denied,
+        MockCliOutput(io_state),
+    } {
+        run_cli_with_services(args)
+    }
+    let snap = std.sync.Shared.with_mutex(io_state, { mut io =>
+        CapturedIo { stdout: io.stdout.clone(), stderr: io.stderr.clone() }
+    })
+    std.sync.Shared.release_mutex(move io_state)
+    (code, snap.stdout, snap.stderr)
+}
+
+priv fn write_sample_pkg(dir: str, id: str, name: str, version: str, bin_name: str, bin_body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bin_dir = std.path.join(dir, "bin")
+    std.sys.Fs.make_dir_all(bin_dir)?
+    let manifest = "[package]\nid = \"$id\"\nname = \"$name\"\nversion = \"$version\"\nkind = \"package\"\n\n[install]\nbins = [\"$bin_name\"]\n"
+    std.sys.Fs.write(std.path.join(dir, "vpkg.toml"), std.bytes.of_str(manifest))?
+    let script = "#!/bin/sh\necho \"$bin_body\"\n"
+    std.sys.Fs.write(std.path.join(bin_dir, bin_name), std.bytes.of_str(script))?
+}
+
+test "vget version help and invalid flags" {
+    provide { std.sys.Host, tls.Disabled } {
+    let (code_v, out_v, err_v) = run_vget(["--version"])
+    assert(code_v == 0)
+    assert(out_v == "vget 0.0.0-alpha.0\n")
+    assert(err_v.is_empty())
+
+    let (code_vs, out_vs, _) = run_vget(["-V"])
+    assert(code_vs == 0)
+    assert(out_vs == "vget 0.0.0-alpha.0\n")
+
+    let (code_h, out_h, _) = run_vget(["--help"])
+    assert(code_h == 0)
+    assert(out_h.contains("install"))
+    assert(out_h.contains("validate"))
+    assert(out_h.contains("render"))
+    assert(out_h.contains("registry"))
+
+    let (code_bad, _, err_bad) = run_vget(["--unknown-flag"])
+    assert(code_bad == 2)
+    assert(err_bad.contains("error:"))
+
+    let (code_sub, _, err_sub) = run_vget(["no-such-command"])
+    assert(code_sub == 2)
+    assert(err_sub.contains("unrecognized subcommand"))
+
+    let (code_empty, _, _) = run_vget([])
+    assert(code_empty == 2)
+    }
+}
+
+test "vget validate and render machine dsc" {
+    provide { std.sys.Host, tls.Disabled } {
+    let (val_code, val_out, val_err) = run_vget([
+        "validate",
+        "examples/machine-dsc/vaelenv.yaml",
+        "--section",
+        "packages",
+    ])
+    assert(val_code == 0)
+    assert(val_err.is_empty())
+    assert(val_out.contains("valid machine profile"))
+
+    let (ren_code, ren_out, ren_err) = run_vget([
+        "render",
+        "examples/machine-dsc/vaelenv.yaml",
+        "--section",
+        "packages",
+        "--format",
+        "json",
+    ])
+    assert(ren_code == 0)
+    assert(ren_err.is_empty())
+    assert(ren_out.contains("\"acme/ripgrep\""))
+    }
+}
+
+test "vget pack inspect install list verify uninstall" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-e2e-")?
+    let res = try {
+    let pkg_dir = std.path.join(td.path(), "hello-pkg")
+    let vpkg_path = std.path.join(td.path(), "hello.vpkg")
+    let sandbox = std.path.join(td.path(), "sandbox")
+    write_sample_pkg(pkg_dir, "acme/hello", "hello", "1.0.0", "hello", "hi")?
+
+    let (c_pack, out_pack, err_pack) = run_vget(["pack", pkg_dir.clone(), "--output", vpkg_path.clone()])
+    assert(c_pack == 0)
+    assert(err_pack.is_empty())
+    assert(out_pack.contains("acme/hello 1.0.0"))
+
+    let (c_insp, out_insp, _) = run_vget(["inspect", vpkg_path.clone()])
+    assert(c_insp == 0)
+    assert(out_insp.contains("acme/hello 1.0.0"))
+    assert(out_insp.contains("bin/hello"))
+
+    let (c_inst, out_inst, err_inst) = run_vget(["install", "--root", sandbox.clone(), vpkg_path.clone()])
+    assert(err_inst == "")
+    assert(c_inst == 0)
+    assert(out_inst.contains("acme/hello"))
+
+    let (c_ls, out_ls, _) = run_vget(["list", "--root", sandbox.clone()])
+    assert(c_ls == 0)
+    assert(out_ls.contains("acme/hello 1.0.0"))
+
+    let (c_ver, out_ver, _) = run_vget(["verify", "--root", sandbox.clone(), "acme/hello"])
+    assert(c_ver == 0)
+    assert(out_ver.contains("verified acme/hello"))
+
+    let (c_wh, out_wh, _) = run_vget(["which", "--root", sandbox.clone(), "hello"])
+    assert(c_wh == 0)
+    assert(out_wh.contains("hello"))
+
+    let (c_pin, _, _) = run_vget(["pin", "--root", sandbox.clone(), "acme/hello"])
+    assert(c_pin == 0)
+    let (c_pins, out_pins, _) = run_vget(["pins", "--root", sandbox.clone()])
+    assert(c_pins == 0)
+    assert(out_pins.contains("acme/hello"))
+    let (c_ls_pin, out_ls_pin, _) = run_vget(["list", "--root", sandbox.clone()])
+    assert(c_ls_pin == 0)
+    assert(out_ls_pin.contains("[pinned]"))
+    let (c_unpin, _, _) = run_vget(["unpin", "--root", sandbox.clone(), "acme/hello"])
+    assert(c_unpin == 0)
+
+    let (c_rm, _, err_rm) = run_vget(["uninstall", "--root", sandbox.clone(), "acme/hello"])
+    assert(c_rm == 0)
+    assert(err_rm.is_empty())
+
+    let (c_ls2, out_ls2, _) = run_vget(["list", "--root", sandbox.clone()])
+    assert(c_ls2 == 0)
+    assert(!out_ls2.contains("acme/hello"))
+    }
+    let _ = try td.close()
+    res?
+    }
+}
+
+test "vget keygen sign verify-sig" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-sig-")?
+    let res = try {
+    let key_path = std.path.join(td.path(), "release.key")
+    let pub_path = std.path.join(td.path(), "release.key.pub")
+    let key2_path = std.path.join(td.path(), "other.key")
+    let pub2_path = std.path.join(td.path(), "other.key.pub")
+    let artifact = std.path.join(td.path(), "artifact.bin")
+    std.sys.Fs.write(artifact, std.bytes.of_str("trusted payload"))?
+
+    let (c_kg, _, _) = run_vget(["keygen", "--out", key_path.clone()])
+    assert(c_kg == 0)
+    assert(std.sys.Fs.exists(key_path)?)
+    assert(std.sys.Fs.exists(pub_path)?)
+
+    let (c_kg2, _, _) = run_vget(["keygen", "--out", key2_path.clone()])
+    assert(c_kg2 == 0)
+
+    let (c_sign, _, _) = run_vget(["sign", artifact.clone(), "--key", key_path.clone()])
+    assert(c_sign == 0)
+
+    let (c_vs, out_vs, _) = run_vget(["verify-sig", artifact.clone(), "--pubkey", pub_path.clone()])
+    assert(c_vs == 0)
+    assert(out_vs.contains("verified"))
+
+    let (c_wrong, _, _) = run_vget(["verify-sig", artifact.clone(), "--pubkey", pub2_path.clone()])
+    assert(c_wrong == 1)
+
+    std.sys.Fs.write(artifact, std.bytes.of_str("tampered payload"))?
+    let (c_tamper, _, _) = run_vget(["verify-sig", artifact.clone(), "--pubkey", pub_path.clone()])
+    assert(c_tamper == 1)
+    }
+    let _ = try td.close()
+    res?
+    }
+}
+
+test "vget registry lifecycle and install" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-reg-")?
+    let res = try {
+    let pkg_dir = std.path.join(td.path(), "pkg")
+    let vpkg_path = std.path.join(td.path(), "acme-tool-1.0.0.vpkg")
+    let reg_dir = std.path.join(td.path(), "feed")
+    let key_path = std.path.join(td.path(), "feed.key")
+    let pub_path = std.path.join(td.path(), "feed.key.pub")
+    let sandbox = std.path.join(td.path(), "sandbox")
+    write_sample_pkg(pkg_dir, "acme/tool", "tool", "1.0.0", "tool", "v1")?
+
+    let (c_pack, _, _) = run_vget(["pack", pkg_dir.clone(), "--output", vpkg_path.clone()])
+    assert(c_pack == 0)
+
+    let (c_init, _, _) = run_vget(["registry", "init", reg_dir.clone(), "--name", "test-feed"])
+    assert(c_init == 0)
+
+    let (c_pub, _, err_pub) = run_vget(["registry", "publish", reg_dir.clone(), vpkg_path.clone()])
+    assert(c_pub == 0)
+    assert(err_pub.is_empty())
+
+    let (c_kg, _, _) = run_vget(["keygen", "--out", key_path.clone()])
+    assert(c_kg == 0)
+
+    let (c_rsign, _, err_rsign) = run_vget(["registry", "sign", reg_dir.clone(), "--key", key_path.clone()])
+    assert(c_rsign == 0)
+    assert(err_rsign.is_empty())
+
+    let (c_rver, out_rver, err_rver) = run_vget([
+        "registry", "verify", reg_dir.clone(), "--pubkey", pub_path.clone(), "--require-sig",
+    ])
+    assert(c_rver == 0)
+    assert(err_rver.is_empty())
+    assert(out_rver.contains("sig_verified=true"))
+
+    let (c_search, out_search, _) = run_vget([
+        "search", "--registry", reg_dir.clone(), "--feed-pubkey", pub_path.clone(), "tool",
+    ])
+    assert(c_search == 0)
+    assert(out_search.contains("acme/tool"))
+
+    let (c_inst, _, err_inst) = run_vget([
+        "install", "--root", sandbox.clone(), "--registry", reg_dir.clone(), "--feed-pubkey", pub_path.clone(), "acme/tool@1.0.0",
+    ])
+    assert(err_inst == "")
+    assert(c_inst == 0)
+
+    let (c_ls, out_ls, _) = run_vget(["list", "--root", sandbox.clone()])
+    assert(c_ls == 0)
+    assert(out_ls.contains("acme/tool 1.0.0"))
+
+    let (c_yank, _, _) = run_vget(["registry", "yank", reg_dir.clone(), "acme/tool", "1.0.0"])
+    assert(c_yank == 0)
+    let (c_unyank, _, _) = run_vget(["registry", "unyank", reg_dir.clone(), "acme/tool", "1.0.0"])
+    assert(c_unyank == 0)
+    let (c_prune, _, _) = run_vget(["registry", "prune", reg_dir.clone()])
+    assert(c_prune == 0)
+    }
+    let _ = try td.close()
+    res?
+    }
+}
+
+test "vget side-by-side versions and use" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-sbs-")?
+    let res = try {
+    let pkg1 = std.path.join(td.path(), "p1")
+    let pkg2 = std.path.join(td.path(), "p2")
+    let v1 = std.path.join(td.path(), "multi-1.0.0.vpkg")
+    let v2 = std.path.join(td.path(), "multi-2.0.0.vpkg")
+    let sandbox = std.path.join(td.path(), "sandbox")
+    write_sample_pkg(pkg1, "acme/multi", "multi", "1.0.0", "multi", "one")?
+    write_sample_pkg(pkg2, "acme/multi", "multi", "2.0.0", "multi", "two")?
+
+    let (c1, _, _) = run_vget(["pack", pkg1.clone(), "--output", v1.clone()])
+    assert(c1 == 0)
+    let (c2, _, _) = run_vget(["pack", pkg2.clone(), "--output", v2.clone()])
+    assert(c2 == 0)
+
+    let (ci1, _, err1) = run_vget(["install", "--root", sandbox.clone(), "--versioned", v1.clone()])
+    assert(ci1 == 0)
+    assert(err1.is_empty())
+
+    let (ci2, _, err2) = run_vget(["install", "--root", sandbox.clone(), "--multi", "--no-activate", v2.clone()])
+    assert(ci2 == 0)
+    assert(err2.is_empty())
+
+    let (cv1, ov1, _) = run_vget(["versions", "--root", sandbox.clone(), "acme/multi"])
+    assert(cv1 == 0)
+    assert(ov1.contains("* acme/multi 1.0.0"))
+    assert(ov1.contains("  acme/multi 2.0.0"))
+
+    let (cu, _, erru) = run_vget(["use", "--root", sandbox.clone(), "acme/multi@2.0.0"])
+    assert(cu == 0)
+    assert(erru.is_empty())
+
+    let (cv2, ov2, _) = run_vget(["versions", "--root", sandbox.clone(), "acme/multi"])
+    assert(cv2 == 0)
+    assert(ov2.contains("* acme/multi 2.0.0"))
+
+    let (crm, _, _) = run_vget(["uninstall", "--root", sandbox.clone(), "acme/multi", "--version", "1.0.0"])
+    assert(crm == 0)
+    }
+    let _ = try td.close()
+    res?
+    }
+}
+
+test "vget shell init and activate" {
+    provide { std.sys.Host, tls.Disabled } {
+    let (c_init, out_init, err_init) = run_vget(["shell", "init", "bash"])
+    assert(c_init == 0)
+    assert(err_init.is_empty())
+    assert(out_init.contains("_vget"))
+
+    let (c_act, _, err_act) = run_vget(["shell", "activate", "bash", "--hook"])
+    assert(c_act == 0)
+    assert(err_act.is_empty())
+
+    let (c_comp, out_comp, _) = run_vget(["shell", "completion", "bash"])
+    assert(c_comp == 0)
+    assert(out_comp.contains("complete"))
+    }
+}
+
+test "vget config init and validate" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-cfg-")?
+    let sandbox = std.path.join(td.path(), "sandbox")
+
+    let (c_init, out_init, err_init) = run_vget(["config", "init", "--root", sandbox.clone()])
+    assert(c_init == 0)
+    assert(err_init.is_empty())
+    assert(out_init.contains("initialized config"))
+
+    let (c_path, out_path, _) = run_vget(["config", "path", "--root", sandbox.clone()])
+    assert(c_path == 0)
+    assert(out_path.contains("config.toml"))
+
+    let (c_show, out_show, _) = run_vget(["config", "show", "--root", sandbox.clone()])
+    assert(c_show == 0)
+    assert(out_show.contains("version = 1"))
+
+    let (c_val, out_val, err_val) = run_vget(["config", "validate", "--root", sandbox.clone()])
+    assert(c_val == 0)
+    assert(err_val.is_empty())
+    assert(out_val.contains("valid config"))
+
+    let _ = try td.close()
+    }
+}
+
+test "vget dsc plan and apply dry-run and sandbox" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-dsc-")?
+    let res = try {
+    let sandbox = std.path.join(td.path(), "sandbox")
+
+    let (c_plan, out_plan, err_plan) = run_vget([
+        "plan",
+        "examples/machine-dsc/vaelenv.yaml",
+        "--section",
+        "packages",
+        "--root",
+        sandbox.clone(),
+    ])
+    assert(c_plan == 0)
+    assert(err_plan.is_empty())
+    assert(out_plan.contains("acme/ripgrep"))
+
+    let (c_dry, out_dry, err_dry) = run_vget([
+        "apply",
+        "examples/machine-dsc/vaelenv.yaml",
+        "--section",
+        "packages",
+        "--dry-run",
+        "--root",
+        sandbox.clone(),
+    ])
+    assert(c_dry == 0)
+    assert(err_dry.is_empty())
+    assert(out_dry.contains("acme/ripgrep"))
+
+    // Real sandboxed DSC convergence with a local .vpkg.
+    let pkg_dir = std.path.join(td.path(), "dsc-pkg")
+    let vpkg_path = std.path.join(td.path(), "dsc-tool.vpkg")
+    write_sample_pkg(pkg_dir, "acme/dsc-tool", "dsc-tool", "1.0.0", "dsc-tool", "ok")?
+    let (cp, _, _) = run_vget(["pack", pkg_dir.clone(), "--output", vpkg_path.clone()])
+    assert(cp == 0)
+
+    let profile_path = std.path.join(td.path(), "machine.yaml")
+    let profile_yaml = "schema_version: 1\nmachine:\n  id: test/workstation\n  name: Test Workstation\npackages:\n  - id: acme/dsc-tool\n    path: dsc-tool.vpkg\n    scope: user\n    version: 1.0.0\n"
+    std.sys.Fs.write(profile_path, std.bytes.of_str(profile_yaml))?
+
+    let (c_app, out_app, err_app) = run_vget(["apply", profile_path.clone(), "--root", sandbox.clone()])
+    assert(c_app == 0)
+    assert(err_app.is_empty())
+    assert(out_app.contains("converged"))
+
+    let (c_st, out_st, _) = run_vget(["status", "--root", sandbox.clone()])
+    assert(c_st == 0)
+    assert(out_st.contains("completed"))
+
+    let (c_dr, _, _) = run_vget(["drift", profile_path.clone(), "--root", sandbox.clone()])
+    assert(c_dr == 0)
+    }
+    let _ = try td.close()
+    res?
+    }
+}
+
+test "vget doctor" {
+    provide { std.sys.Host, tls.Disabled } {
+    let td = std.r#test.TempDir.with_prefix("vget-doc-")?
+    let sandbox = std.path.join(td.path(), "sandbox")
+    let (c_doc, out_doc, err_doc) = run_vget(["doctor", "--root", sandbox, "--json"])
+    assert(c_doc == 0)
+    assert(err_doc.is_empty())
+    assert(out_doc.contains("\"healthy\": true"))
+    let _ = try td.close()
+    }
+}
+
+test "vget ui sanitize and color" {
+    let escaped = sanitize_terminal_text("hi\x1b[31m\u{202e}bye")
+    assert(escaped.contains("\\x1b"))
+    assert(escaped.contains("\\u{202e}"))
+    assert(paint(.None, .Brand, "pkg", true) == "pkg")
+    assert(paint(.Ansi256, .Brand, "pkg", true).contains("38;5;135m"))
+    assert(paint(.TrueColor, .Danger, "err", false).contains("38;2;244;63;94m"))
+}

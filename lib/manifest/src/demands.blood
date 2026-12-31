@@ -1,0 +1,736 @@
+namespace vaelget.manifest;
+
+priv fn is_terminal_unsafe(ch: u32) -> bool {
+    ch < 0x20
+        || ch == 0x7f
+        || (ch >= 0x80 && ch <= 0x9f)
+        || ch == 0x061C
+        || ch == 0x200E
+        || ch == 0x200F
+        || (ch >= 0x202A && ch <= 0x202E)
+        || (ch >= 0x2066 && ch <= 0x2069)
+        || ch == 0x2028
+        || ch == 0x2029
+}
+
+/// Escapes terminal control and bidi-override characters in untrusted text.
+pub fn sanitize_terminal_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for ch in input.chars() {
+        if is_terminal_unsafe(ch) {
+            if ch <= 0xff {
+                out.push_str("\\x")
+                push_hex_2(mut out, ch)
+            } else {
+                out.push_str("\\u{")
+                push_hex_4(mut out, ch)
+                out.push_byte('}')
+            }
+        } else {
+            let tmp = ""
+            std.text.push_char(mut tmp, ch)
+            out.push_str(tmp)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => "<invalid utf-8>",
+    }
+}
+
+/// Relative privilege/impact level of a manifest demand item.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DemandRisk {
+    Low,
+    Medium,
+    High,
+}
+
+/// Returns lowercase string label.
+pub fn DemandRisk.as_str(r: DemandRisk) -> str {
+    match r {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+/// Numeric ordering rank for comparing risk levels.
+pub fn DemandRisk.rank(r: DemandRisk) -> u8 {
+    match r {
+        .Low => 0,
+        .Medium => 1,
+        .High => 2,
+    }
+}
+
+/// Logical category of a requested installer capability.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DemandCategory {
+    Reboot,
+    Scope,
+    Service,
+    Scheduler,
+    Script,
+    ScriptModules,
+    ProcessControl,
+    Network,
+    WindowsRegistry,
+    FolderPermissions,
+    NestedArchive,
+    TempWorkspace,
+    Environment,
+    DesktopIntegration,
+}
+
+/// Returns human-readable category title.
+pub fn DemandCategory.label(c: DemandCategory) -> str {
+    match c {
+        .Reboot => "reboot",
+        .Scope => "scope",
+        .Service => "service",
+        .Scheduler => "scheduler",
+        .Script => "script",
+        .ScriptModules => "script_modules",
+        .ProcessControl => "kill_processes",
+        .Network => "network",
+        .WindowsRegistry => "win_registry",
+        .FolderPermissions => "folder_permissions",
+        .NestedArchive => "nested_archive",
+        .TempWorkspace => "tmp",
+        .Environment => "env",
+        .DesktopIntegration => "desktop_integration",
+    }
+}
+
+/// One human- and machine-readable capability item surfaced to users before installation.
+@derive(Eq, Show)
+pub struct DemandItem {
+    pub category: DemandCategory,
+    pub risk: DemandRisk,
+    pub summary: str,
+    pub detail: str,
+    pub declared: bool,
+}
+
+/// Full upfront capability & demands audit report for a `VaelManifest`.
+@derive(Eq, Show)
+pub struct DemandsReport {
+    pub package_id: vaelget.core.PackageId,
+    pub version: str,
+    pub scope: vaelget.core.InstallScope,
+    pub target: vaelget.core.TargetTriple,
+    pub items: Vec<DemandItem>,
+    pub highest_risk: DemandRisk,
+}
+
+/// A demand whose risk has increased.
+@derive(Eq, Show)
+pub struct EscalatedDemand {
+    pub previous: DemandItem,
+    pub current: DemandItem,
+}
+
+/// Changes requiring review when updating a package.
+@derive(Eq, Show)
+pub struct DemandsDiff {
+    pub added: Vec<DemandItem> = [],
+    pub escalated: Vec<EscalatedDemand> = [],
+    pub unchanged_count: u64 = 0,
+}
+
+/// Whether new or escalated items need approval.
+pub fn DemandsDiff.requires_reapproval(d: DemandsDiff) -> bool {
+    !d.added.is_empty() || !d.escalated.is_empty()
+}
+
+/// Compares demand items by category, summary, and detail.
+pub fn diff_demands(previous: DemandsReport, current: DemandsReport) -> DemandsDiff {
+    let added: Vec<DemandItem> = []
+    let escalated: Vec<EscalatedDemand> = []
+    let unchanged_count: u64 = 0
+    for item in current.items {
+        let matched: Option<DemandItem> = .None
+        for old in previous.items {
+            if old.category == item.category && old.summary == item.summary && old.detail == item.detail {
+                matched = .Some(old.clone())
+                break
+            }
+        }
+        match matched {
+            .Some(old) => {
+                if old.risk.rank() < item.risk.rank() {
+                    escalated.push(EscalatedDemand {
+                        previous: old,
+                        current: item.clone(),
+                    })
+                } else {
+                    unchanged_count += 1
+                }
+            },
+            .None => added.push(item.clone()),
+        }
+    }
+    DemandsDiff {
+        added: added,
+        escalated: escalated,
+        unchanged_count: unchanged_count,
+    }
+}
+
+/// Returns `true` if any demand item is rated `DemandRisk.High`.
+pub fn DemandsReport.has_high_risk(r: DemandsReport) -> bool {
+    r.highest_risk == .High
+}
+
+priv fn push_padded_right(mut out: str, s: str, width: u64) {
+    out.push(s)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            out.push(" ")
+        }
+    }
+}
+
+/// Formats a clear multi-line plain-text report for terminal review.
+/// Uses aligned columns and emits no raw ANSI or bidi control sequences.
+pub fn DemandsReport.format_human(r: DemandsReport) -> str {
+    let out = ""
+    let package_id = sanitize_terminal_text(r.package_id.as_str())
+    let version = sanitize_terminal_text(r.version)
+    let target = sanitize_terminal_text(r.target.to_str())
+    let risk_upper = ascii_upper(r.highest_risk.as_str())
+    out.push("Demands for $package_id $version\n")
+    out.push("  Scope  ${r.scope.display_label()} · $target\n")
+    out.push("  Risk   $risk_upper\n\n")
+
+    let cat_width: u64 = 8
+    for item in r.items {
+        let len = item.category.label().len()
+        if len > cat_width {
+            cat_width = len
+        }
+    }
+    if cat_width > 18 {
+        cat_width = 18
+    }
+    let detail_indent = 2 + 6 + 2 + cat_width + 2
+    for item in r.items {
+        let inferred = if item.declared { "" } else { " (inferred)" }
+        let category = sanitize_terminal_text(item.category.label())
+        let summary = sanitize_terminal_text(item.summary)
+        let detail = sanitize_terminal_text(item.detail)
+        let item_risk = ascii_upper(item.risk.as_str())
+        out.push("  ")
+        push_padded_right(mut out, item_risk, 6)
+        out.push("  ")
+        push_padded_right(mut out, category, cat_width)
+        out.push("  $summary$inferred\n")
+        if !item.detail.is_empty() && item.detail != item.summary {
+            push_indent(mut out, detail_indent)
+            out.push("$detail\n")
+        }
+    }
+    out
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+/// Analyzes a manifest into a reviewable `DemandsReport`.
+pub fn demands_report(
+    manifest: VaelManifest,
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+) -> DemandsReport {
+    manifest.demands_report(scope, target)
+}
+
+/// Analyzes declared `[demands]`, package kind, scripts, services, scheduled tasks,
+/// registry keys, folder permissions, env changes, and target-filtered integration
+/// items into a reviewable `DemandsReport`.
+pub fn VaelManifest.demands_report(
+    m: VaelManifest,
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+) -> DemandsReport {
+    let items: Vec<DemandItem> = []
+    if m.install.reboot_required {
+        let summary = match m.install.reboot_reason {
+            .Some(reason) => "requires reboot: $reason",
+            .None => "requires reboot",
+        }
+        items.push(DemandItem {
+            category: .Reboot,
+            risk: .Medium,
+            summary: summary,
+            detail: "restart required after installation",
+            declared: true,
+        })
+    }
+
+    // 1. Scope / Machine requirement
+    let uses_hklm = for r in m.install.win_registry {
+        if matches_target(r.os, r.arch, target) && r.hive == .Hklm {
+            break true
+        }
+    } else {
+        false
+    }
+    let machine_required = m.demands.machine || uses_hklm
+    if scope == .Project {
+        items.push(DemandItem {
+            category: .Scope,
+            risk: if m.demands.machine { .High } else { .Low },
+            summary: if m.demands.machine {
+                "demands.machine = true is incompatible with project scope"
+            } else {
+                "project-scoped installation"
+            },
+            detail: "stored in shared ~/.local/share/vael/installs/vpkg/ store; no project-folder binaries or user ~/.local/bin shims",
+            declared: m.demands.machine,
+        })
+    } else if scope == .Global || machine_required {
+        let summary = if machine_required && scope != .Global {
+            "requires machine (global) scope — current scope is user"
+        } else {
+            "installs machine-wide (global/system scope)"
+        }
+        items.push(DemandItem {
+            category: .Scope,
+            risk: .High,
+            summary: summary,
+            detail: "writes to shared system paths and/or machine services/registry",
+            declared: m.demands.machine,
+        })
+    } else {
+        items.push(DemandItem {
+            category: .Scope,
+            risk: .Low,
+            summary: "user-scoped installation",
+            detail: "confined to current user directories and user services",
+            declared: false,
+        })
+    }
+
+    // 2. Network download (external upstream package)
+    if m.demands.network || m.package.kind == .External {
+        items.push(DemandItem {
+            category: .Network,
+            risk: .Medium,
+            summary: "downloads external upstream artifact(s) with SHA-256 verification",
+            detail: "sources declared: ${m.sources.len()}",
+            declared: m.demands.network,
+        })
+    }
+
+    // 3. Install/Uninstall JS/TS Scripts
+    if m.demands.script || m.install.script.is_some() || m.install.uninstall_script.is_some() {
+        let detail = match m.install.script {
+            .Some(ins) => match m.install.uninstall_script {
+                .Some(un) => "install=$ins, uninstall=$un",
+                .None => "install=$ins",
+            },
+            .None => match m.install.uninstall_script {
+                .Some(un) => "uninstall=$un",
+                .None => "declared script capability",
+            },
+        }
+        items.push(DemandItem {
+            category: .Script,
+            risk: .Medium,
+            summary: if m.demands.script_modules.is_empty() {
+                "runs constrained QuickJS (VirtualFs) installer script"
+            } else {
+                "runs QuickJS installer script with declared module demands"
+            },
+            detail: detail,
+            declared: m.demands.script,
+        })
+    }
+
+    // 3b. Script module capabilities (`vael:*`)
+    if !m.demands.script_modules.is_empty() {
+        let normalized: Vec<str> = []
+        let has_priv = false
+        for raw_mod in m.demands.script_modules {
+            let norm = match try validate_script_module(raw_mod) {
+                .Ok(v) => v,
+                .Err(_) => "invalid",
+            }
+            if is_privileged_script_module(norm) {
+                has_priv = true
+            }
+            normalized.push(norm)
+        }
+        items.push(DemandItem {
+            category: .ScriptModules,
+            risk: if has_priv { .High } else { .Low },
+            summary: if has_priv {
+                "requests host-capable vael:* script modules (requires acceptance)"
+            } else {
+                "requests pure VirtualFs vael:* script modules"
+            },
+            detail: std.text.join(normalized, ", "),
+            declared: true,
+        })
+    }
+
+    // 3c. Process termination (`kill_processes`)
+    let matching_kills: Vec<KillProcessSpec> = []
+    for k in m.install.kill_processes {
+        if matches_target(k.os, k.arch, target) {
+            matching_kills.push(k.clone())
+        }
+    }
+    if !m.demands.kill_processes.is_empty() || !matching_kills.is_empty() {
+        let names: Vec<str> = if !m.demands.kill_processes.is_empty() {
+            m.demands.kill_processes.clone()
+        } else {
+            let tmp: Vec<str> = []
+            for k in matching_kills {
+                tmp.push(k.name.clone())
+            }
+            tmp
+        }
+        let joined = std.text.join(names, ", ")
+        items.push(DemandItem {
+            category: .ProcessControl,
+            risk: .High,
+            summary: "terminates running processes: $joined",
+            detail: "targets=${matching_kills.len()}",
+            declared: !m.demands.kill_processes.is_empty(),
+        })
+    }
+
+    // 4. OS Services & Scheduled Tasks
+    let matching_services: Vec<ServiceSpec> = []
+    for s in m.install.services {
+        if matches_target(s.os, s.arch, target) {
+            matching_services.push(s.clone())
+        }
+    }
+    let matching_tasks: Vec<ServiceSpec> = []
+    for s in m.install.scheduled_tasks {
+        if matches_target(s.os, s.arch, target) {
+            matching_tasks.push(s.clone())
+        }
+    }
+    let backend = scheduler_backend_label(target.os)
+    if m.demands.services || !matching_services.is_empty() {
+        if matching_services.is_empty() {
+            items.push(DemandItem {
+                category: .Service,
+                risk: .High,
+                summary: "grants OS service registration capability",
+                detail: "backend: $backend",
+                declared: true,
+            })
+        }
+        for svc in matching_services {
+            let (category, risk, schedule_desc) = describe_trigger(svc.trigger)
+            items.push(DemandItem {
+                category: category,
+                risk: risk,
+                summary: "${category.label()} \"${svc.name}\" ($schedule_desc)",
+                detail: "exec=${svc.exec}, backend=$backend",
+                declared: m.demands.services,
+            })
+        }
+    }
+    if m.demands.scheduled_tasks || !matching_tasks.is_empty() {
+        if matching_tasks.is_empty() {
+            items.push(DemandItem {
+                category: .Scheduler,
+                risk: .Medium,
+                summary: "grants OS scheduled task registration capability",
+                detail: "backend: $backend",
+                declared: true,
+            })
+        }
+        for task in matching_tasks {
+            let (_, _, schedule_desc) = describe_trigger(task.trigger)
+            items.push(DemandItem {
+                category: .Scheduler,
+                risk: .Medium,
+                summary: "scheduled task \"${task.name}\" ($schedule_desc)",
+                detail: "exec=${task.exec}, backend=$backend",
+                declared: m.demands.scheduled_tasks || m.demands.services,
+            })
+        }
+    }
+
+    // 5. Temp workspace
+    if m.demands.tmp {
+        items.push(DemandItem {
+            category: .TempWorkspace,
+            risk: .Low,
+            summary: "uses ephemeral 0700 per-install temp workspace (`tmp:`)",
+            detail: "auto-cleaned when transaction finishes",
+            declared: true,
+        })
+    }
+
+    // 6. Folder permissions & nested archive extraction
+    for folder in m.demands.folders {
+        if folder.allow_chmod || folder.allow_acl {
+            items.push(DemandItem {
+                category: .FolderPermissions,
+                risk: .Medium,
+                summary: "modifies permissions in ${folder.root.as_str()}/${folder.path}",
+                detail: "chmod=${folder.allow_chmod}, windows_acl=${folder.allow_acl}",
+                declared: true,
+            })
+        }
+        if folder.allow_extract {
+            items.push(DemandItem {
+                category: .NestedArchive,
+                risk: .Medium,
+                summary: "extracts nested archives into ${folder.root.as_str()}/${folder.path}",
+                detail: "bounded symlink-free archive extraction",
+                declared: true,
+            })
+        }
+    }
+
+    // 7. Windows Registry prefixes
+    for prefix in m.demands.win_registry {
+        items.push(DemandItem {
+            category: .WindowsRegistry,
+            risk: if uses_hklm { .High } else { .Medium },
+            summary: "writes Windows Registry keys under $prefix",
+            detail: if uses_hklm {
+                "includes HKLM machine hive"
+            } else {
+                "scoped to Software\\<Vendor> allowlist"
+            },
+            declared: true,
+        })
+    }
+
+    // 8. Managed Environment variables & PATH fragments
+    if m.demands.env || !m.install.env.is_empty() || !m.install.add_to_path.is_empty() {
+        items.push(DemandItem {
+            category: .Environment,
+            risk: .Medium,
+            summary: "writes managed environment / PATH fragment in `SafeRoot::Env`",
+            detail: "env_vars=${m.install.env.len()}, path_entries=${m.install.add_to_path.len()}",
+            declared: m.demands.env,
+        })
+    }
+
+    // 9. Desktop, Launcher, MIME, Completions, Man Pages integration
+    let active_integrations: Vec<str> = []
+    if m.install.desktop_icons.len() > 0 { active_integrations.push("desktop_icons=${m.install.desktop_icons.len()}") }
+    if m.install.menu_entries.len() > 0 { active_integrations.push("menu_entries=${m.install.menu_entries.len()}") }
+    if m.install.file_extensions.len() > 0 { active_integrations.push("file_extensions=${m.install.file_extensions.len()}") }
+    if m.install.fonts.len() > 0 { active_integrations.push("fonts=${m.install.fonts.len()}") }
+    if m.install.icons.len() > 0 { active_integrations.push("icons=${m.install.icons.len()}") }
+    if m.install.completions.len() > 0 { active_integrations.push("completions=${m.install.completions.len()}") }
+    if m.install.man_pages.len() > 0 { active_integrations.push("man_pages=${m.install.man_pages.len()}") }
+    if !active_integrations.is_empty()
+        || m.demands.desktop_shortcuts
+        || m.demands.menu_entries
+        || m.demands.file_extensions
+    {
+        items.push(DemandItem {
+            category: .DesktopIntegration,
+            risk: .Low,
+            summary: "registers OS desktop, shell, or user-facing assets",
+            detail: if active_integrations.is_empty() {
+                "declared desktop/menu/file-extension capability"
+            } else {
+                std.text.join(active_integrations, ", ")
+            },
+            declared: m.demands.desktop_shortcuts || m.demands.menu_entries || m.demands.file_extensions,
+        })
+    }
+
+    // 10. Warn if declarative launchers or services reference unowned executables.
+    if m.install.script.is_none() {
+        let published_bins = Set.new<str>()
+        if m.install.bin is .Some(entry) {
+            record_published_bin(mut published_bins, entry.to_spec(), target)
+        }
+        for entry in m.install.bins {
+            record_published_bin(mut published_bins, entry.to_spec(), target)
+        }
+        let unowned_service_set = Set.new<str>()
+        let unowned_service_list: Vec<str> = []
+        for svc in m.install.services {
+            if matches_target(svc.os, svc.arch, target) && !is_owned_exec(published_bins, svc.exec) {
+                if unowned_service_set.insert(svc.exec.clone()) {
+                    unowned_service_list.push(svc.exec.clone())
+                }
+            }
+        }
+        for task in m.install.scheduled_tasks {
+            if matches_target(task.os, task.arch, target) && !is_owned_exec(published_bins, task.exec) {
+                if unowned_service_set.insert(task.exec.clone()) {
+                    unowned_service_list.push(task.exec.clone())
+                }
+            }
+        }
+        let all_set = unowned_service_set.clone()
+        let all_list = unowned_service_list.clone()
+        for icon in m.install.desktop_icons {
+            if matches_target(icon.os, icon.arch, target) && !is_owned_exec(published_bins, icon.exec) {
+                if all_set.insert(icon.exec.clone()) {
+                    all_list.push(icon.exec.clone())
+                }
+            }
+        }
+        for menu in m.install.menu_entries {
+            if matches_target(menu.os, menu.arch, target) && !is_owned_exec(published_bins, menu.exec) {
+                if all_set.insert(menu.exec.clone()) {
+                    all_list.push(menu.exec.clone())
+                }
+            }
+        }
+        for ext in m.install.file_extensions {
+            if matches_target(ext.os, ext.arch, target) && !is_owned_exec(published_bins, ext.exec) {
+                if all_set.insert(ext.exec.clone()) {
+                    all_list.push(ext.exec.clone())
+                }
+            }
+        }
+        if !all_list.is_empty() {
+            all_list.sort()
+            items.push(DemandItem {
+                category: if !unowned_service_list.is_empty() { .Service } else { .DesktopIntegration },
+                risk: .Medium,
+                summary: "references executable(s) not published by this package's [install] bins",
+                detail: std.text.join(all_list, ", "),
+                declared: false,
+            })
+        }
+    }
+
+    let highest_risk: DemandRisk = .Low
+    for item in items {
+        if item.risk.rank() > highest_risk.rank() {
+            highest_risk = item.risk
+        }
+    }
+
+    DemandsReport {
+        package_id: m.package.id.clone(),
+        version: m.package.version.clone(),
+        scope: scope,
+        target: target.clone(),
+        items: items,
+        highest_risk: highest_risk,
+    }
+}
+
+priv fn strip_win_bin_ext(lower: str) -> str {
+    if strip_suffix(lower, ".exe") is .Some(s) {
+        s
+    } else if strip_suffix(lower, ".cmd") is .Some(s) {
+        s
+    } else if strip_suffix(lower, ".bat") is .Some(s) {
+        s
+    } else {
+        lower.clone()
+    }
+}
+
+priv fn record_published_bin(
+    mut published: Set<str>,
+    spec: BinSpec,
+    target: vaelget.core.TargetTriple,
+) {
+    if !matches_target(spec.os, spec.arch, target) {
+        return
+    }
+    let bin_name = match spec.name {
+        .Some(n) => n.clone(),
+        .None => {
+            let stripped = if strip_prefix(spec.src, "app:") is .Some(s) {
+                s
+            } else if strip_prefix(spec.src, "tmp:") is .Some(s) {
+                s
+            } else {
+                spec.src.clone()
+            }
+            basename_after_slash(stripped)
+        },
+    }
+    let lower = ascii_lower(bin_name)
+    let stem = strip_win_bin_ext(lower)
+    let _ = published.insert(lower)
+    let _ = published.insert(stem)
+}
+
+priv fn is_owned_exec(published: Set<str>, exec: str) -> bool {
+    if exec.starts_with("app:") {
+        return true
+    }
+    let raw = match strip_prefix(exec, "bin:") {
+        .Some(r) => r,
+        .None => exec.clone(),
+    }
+    let lower = ascii_lower(raw)
+    let stem = strip_win_bin_ext(lower)
+    published.contains(lower) || published.contains(stem)
+}
+
+priv fn describe_trigger(trigger: ServiceTrigger) -> (DemandCategory, DemandRisk, str) {
+    match trigger {
+        .Always { keep_alive } => (
+            .Service,
+            .High,
+            "continuous background service (keep_alive=$keep_alive)",
+        ),
+        .OnBoot => (.Service, .High, "startup task on system boot"),
+        .OnLogon => (.Service, .Medium, "startup task on user login"),
+        .Interval { seconds } => (.Scheduler, .Medium, "periodic scheduled task every ${seconds}s"),
+        .Daily { hour, minute } => {
+            let time = ""
+            push_two_digits(mut time, hour)
+            time.push(":")
+            push_two_digits(mut time, minute)
+            (.Scheduler, .Medium, "daily scheduled task at $time")
+        },
+        .Weekly { weekday, hour, minute } => {
+            let time = ""
+            push_two_digits(mut time, hour)
+            time.push(":")
+            push_two_digits(mut time, minute)
+            (.Scheduler, .Medium, "weekly scheduled task on ${weekday_label(weekday)} at $time")
+        },
+    }
+}
+
+priv fn scheduler_backend_label(os: vaelget.core.TargetOs) -> str {
+    match os {
+        .Linux => "systemd unit/timer",
+        .Macos => "launchd plist",
+        .Windows => "Windows Task Scheduler XML",
+        .Any => "systemd / launchd / Windows Task Scheduler",
+    }
+}
+
+priv fn weekday_label(weekday: u8) -> str {
+    match weekday {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        6 => "Saturday",
+        _ => "Unknown",
+    }
+}

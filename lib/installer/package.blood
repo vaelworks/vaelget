@@ -1,0 +1,24 @@
+/// Transactional cross-platform installer, hardened archive extractor, verifier, and uninstaller.
+Package {
+    name: "vaelget.installer"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.config", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.env", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.manifest", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.script", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "vaelget.state", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "vaelget.vpkg", caps: [.Env, .Fs] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "tar", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "xz", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
+}

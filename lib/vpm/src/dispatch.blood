@@ -1,0 +1,1165 @@
+namespace vaelget.vpm;
+
+priv fn validate_driver_id(raw: str) fails { vaelget.core.CoreError } {
+    if raw.is_empty() || raw.starts_with("-") || raw.contains("/") || raw.contains("\\") {
+        fail vaelget.core.CoreError.InvalidIdentity {
+            message: "driver selects a provider ID, never a directory or flag",
+        }
+    }
+    let _ = vaelget.core.ProviderId.new(raw)?
+}
+
+priv fn normalize_driver(raw: str) -> str fails { vaelget.core.CoreError } {
+    let trimmed = raw.trim()
+    validate_driver_id(trimmed)?
+    vaelget.ospm.normalize_provider_name(trimmed)
+}
+
+priv fn env_driver() -> Option<str> needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    match std.sys.Env.var("VPM_DRIVER") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(normalize_driver(trimmed)?)
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Resolves the effective winget source filter.
+/// Precedence: `--winget-store` > `VPM_WINGET_STORE` env > `[vpm].winget_store` > default (`"winget"`).
+/// Values `"*"` and `"all"` pass validation and cause `vaelget.ospm` to omit `--source`.
+pub fn resolve_winget_store(
+    cli_store: Option<str>,
+    cfg: vaelget.config.VaelgetConfig,
+) -> Option<str> needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    if cli_store is .Some(raw) {
+        let _ = vaelget.ospm.validate_winget_store(raw)?
+        return .Some(raw.trim().clone())
+    }
+    if std.sys.Env.var("VPM_WINGET_STORE") is .Some(raw) {
+        if !raw.is_empty() {
+            let _ = vaelget.ospm.validate_winget_store(raw)?
+            return .Some(raw.trim().clone())
+        }
+    }
+    if cfg.vpm.winget_store is .Some(store) {
+        let _ = vaelget.ospm.validate_winget_store(store)?
+        return .Some(store.clone())
+    }
+    .None
+}
+
+/// Resolves the provider driver.
+/// Precedence: `-D`/`--driver` > `<driver>:` target prefix > `VPM_DRIVER` env > `[vpm].default_driver` > host default.
+pub fn choose_driver(
+    cli_driver: Option<str>,
+    target_provider: Option<vaelget.core.ProviderId>,
+    cfg: vaelget.config.VaelgetConfig,
+) -> str needs { std.sys.Env, vaelget.ospm.ExecutableProbe } fails { vaelget.core.CoreError } {
+    if cli_driver is .Some(d) {
+        return normalize_driver(d)?
+    }
+    if target_provider is .Some(p) {
+        return vaelget.ospm.normalize_provider_name(p.as_str())
+    }
+    if env_driver()? is .Some(d) {
+        return d
+    }
+    if cfg.vpm.default_driver is .Some(d) {
+        return normalize_driver(d)?
+    }
+    match vaelget.ospm.default_provider_for_os(vaelget.core.TargetOs.current()) {
+        .Some(d) => d,
+        .None => fail vaelget.core.CoreError.provider_failure(
+            "MISSING_DRIVER",
+            "no driver resolved: pass -D <driver>, use <driver>:<package>, set VPM_DRIVER, or configure [vpm].default_driver in config.toml",
+        ),
+    }
+}
+
+priv fn load_vpm_config(
+    scope: Option<vaelget.core.InstallScope>,
+    root: Option<str>,
+) -> vaelget.config.VaelgetConfig needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let eff_scope = scope ?? .User
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let path_res = try vaelget.config.PlatformRoots.vaelget_config_path(
+        eff_scope,
+        vaelget.core.TargetOs.current(),
+        bases,
+        root,
+    )
+    match path_res {
+        .Ok(path) => vaelget.config.load_vaelget_config(path)?,
+        .Err(err) => {
+            if root.is_some() || eff_scope == .Project {
+                fail err
+            }
+            vaelget.config.VaelgetConfig.default()
+        },
+    }
+}
+
+priv fn resolve_db_path(explicit_root: Option<str>) -> str needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    if explicit_root is .Some(root) {
+        return std.path.join(root, "vpm-state.sqlite")
+    }
+    if std.sys.Env.var("VAELGET_ROOT") is .Some(r) {
+        if !r.is_empty() {
+            return std.path.join(r, "vpm-state.sqlite")
+        }
+    }
+    if std.sys.Env.var("NEOGET_ROOT") is .Some(r) {
+        if !r.is_empty() {
+            return std.path.join(r, "vpm-state.sqlite")
+        }
+    }
+    let data_dir: Option<str> = match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) if !v.is_empty() => .Some(v),
+        _ => match std.sys.Env.var("XDG_DATA_HOME") {
+            .Some(v) if !v.is_empty() => .Some(v),
+            _ => match std.sys.Env.var("HOME") {
+                .Some(h) if !h.is_empty() => .Some(std.path.join(h, ".local/share")),
+                _ => .None,
+            },
+        },
+    }
+    let .Some(base) = data_dir else {
+        fail vaelget.core.CoreError.provider_failure(
+            "ROOT_UNAVAILABLE",
+            "cannot resolve default root; pass --root",
+        )
+    }
+    std.path.join(std.path.join(base, "vaelget"), "vpm-state.sqlite")
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parent = std.path.parent(path) catch {
+        NotFound {} => return,
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+}
+
+priv fn format_from_path(path: str) -> vaelget.config.Format fails { vaelget.core.CoreError } {
+    let ext = std.path.extension(path) catch {
+        NotFound {} => "",
+    }
+    match std.text.ascii_lower_str(ext) {
+        "toml" => .Toml,
+        "yaml" | "yml" => .Yaml,
+        _ => fail vaelget.core.CoreError.Config {
+            code: "CONFIG_FORMAT",
+            message: "expected .toml, .yaml, or .yml configuration file",
+        },
+    }
+}
+
+priv fn read_config_file(path: str) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 1_048_576) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed {} => fail vaelget.core.CoreError.Config {
+            code: "CONFIG_UTF8",
+            message: "configuration file is not valid UTF-8",
+        },
+    }
+}
+
+priv fn op_name(op: vaelget.ospm.ProviderOp) -> str {
+    match op {
+        .Install => "install",
+        .Remove => "remove",
+        .Update => "update",
+        .List => "list",
+        .Search => "search",
+        .Refresh => "refresh",
+        .Info => "info",
+    }
+}
+
+priv fn is_hex_digest(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_lower = b >= 'a' && b <= 'f'
+        let is_upper = b >= 'A' && b <= 'F'
+        if !is_digit && !is_lower && !is_upper {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_control_scalar(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prepare_vget_args(
+    inv_args: [str],
+    root: Option<str>,
+    yes: bool,
+    json: bool,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if root is .Some(r) {
+        args.push("--root")
+        args.push(r.clone())
+    }
+    if yes {
+        args.push("-y")
+    }
+    if json {
+        args.push("--json")
+    }
+    for a in inv_args {
+        args.push(a.clone())
+    }
+    args
+}
+
+priv fn missing_vget_error() -> vaelget.core.CoreError {
+    vaelget.core.CoreError.provider_failure(
+        "VGET_NOT_FOUND",
+        "vget not found on PATH: `vget` is required to manage vget/vpkg packages (install vget alongside vpm or ensure vget is on PATH)",
+    )
+}
+
+priv fn resolve_vget_executable() -> str needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    if std.sys.Env.var("VAELGET_VGET_BIN") is .Some(raw) {
+        if raw.trim().is_empty() || has_control_scalar(raw) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid VAELGET_VGET_BIN" }
+        }
+        let exists = std.sys.Fs.exists(raw) catch {
+            _ => false,
+        }
+        if !exists {
+            fail missing_vget_error()
+        }
+        return raw
+    }
+    "vget"
+}
+
+priv fn check_vget_status() -> DoctorVgetJson needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe } {
+    if std.sys.Env.var("VAELGET_VGET_BIN") is .Some(raw) {
+        let valid = !raw.trim().is_empty() && !has_control_scalar(raw)
+        let available = valid && (std.sys.Fs.exists(raw) catch { _ => false })
+        return DoctorVgetJson {
+            resolved: raw,
+            source: "env:VAELGET_VGET_BIN",
+            available: available,
+        }
+    }
+    DoctorVgetJson {
+        resolved: "vget",
+        source: "path",
+        available: vaelget.ospm.ExecutableProbe.available("vget"),
+    }
+}
+
+priv fn write_json<T: std.Json>(val: T) needs { CliOutput } {
+    let raw = std.json.encode(val)
+    let text = pretty_json(raw)
+    text.push("\n")
+    CliOutput.write_stdout(text)
+}
+
+priv fn write_invocation_dry_run(inv: vaelget.ospm.Invocation, json: bool) needs { CliOutput } {
+    if json {
+        write_json(invocation_to_json(inv))
+    } else {
+        let joined = std.text.join(inv.args, " ")
+        let line = if joined.is_empty() {
+            "[dry-run] ${sanitize_line(inv.program)}\n"
+        } else {
+            "[dry-run] ${sanitize_line(inv.program)} ${sanitize_line(joined)}\n"
+        }
+        CliOutput.write_stdout(line)
+    }
+}
+
+priv fn run_vget_command(
+    op: vaelget.ospm.ProviderOp,
+    pkg_name: Option<str>,
+    inv_args: [str],
+    opts: CliOptions,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ProcessRunner, CliOutput } fails { vaelget.core.CoreError } {
+    let pkg_label = pkg_name ?? "*"
+    let hop = "vpm:vget:${op_name(op)}:$pkg_label"
+    let forwarded = prepare_vget_args(inv_args, opts.root, opts.yes, opts.json)
+    if opts.dry_run {
+        let _ = vaelget.core.next_delegation_chain(
+            std.sys.Env.var(vaelget.core.DELEGATION_CHAIN_ENV),
+            hop,
+        )?
+        write_invocation_dry_run(vaelget.ospm.Invocation.new("vget", forwarded), opts.json)
+        return
+    }
+    let vget_bin = resolve_vget_executable()?
+    let inv = vaelget.ospm.Invocation.new(vget_bin, forwarded)
+    let out = try {
+        vaelget.ospm.ProcessRunner.capture(inv, .Some(hop))?
+    } catch {
+        err => fail err.to_core_error(),
+    }
+    if !out.is_ok() {
+        let clean = sanitize_line(out.stderr.trim())
+        fail vaelget.core.CoreError.provider_failure(
+            "PROVIDER_EXIT",
+            "vget exited with status ${out.code}: $clean",
+        )
+    }
+    if opts.json {
+        write_json(ExecResultJson {
+            provider: "vget",
+            code: out.code,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+        })
+    } else if !out.stdout.is_empty() {
+        let text = sanitize_multiline(out.stdout)
+        CliOutput.write_stdout(text)
+        if !text.ends_with("\n") {
+            CliOutput.write_stdout("\n")
+        }
+    }
+}
+
+priv fn run_provider_target(
+    raw_target: Option<str>,
+    op: vaelget.ospm.ProviderOp,
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    let (driver, pkg_name, exact_ver): (str, Option<str>, Option<str>) = match raw_target {
+        .Some(raw) => {
+            if op == .Search {
+                match try raw.find(":") {
+                    .Ok(pos) => {
+                        let drv_part = raw[0..pos].clone()
+                        let q_part = raw[pos + 1..raw.len()].clone()
+                        let prov = vaelget.core.ProviderId.new(drv_part)?
+                        let drv = choose_driver(opts.driver, .Some(prov), cfg)?
+                        (drv, .Some(q_part), .None)
+                    },
+                    .Err(_) => {
+                        let drv = choose_driver(opts.driver, .None, cfg)?
+                        (drv, .Some(raw.clone()), .None)
+                    },
+                }
+            } else {
+                let parsed = vaelget.core.PackageTarget.parse(raw)?
+                let drv = choose_driver(opts.driver, parsed.provider, cfg)?
+                (drv, .Some(parsed.name), parsed.exact_version)
+            }
+        },
+        .None => (choose_driver(opts.driver, .None, cfg)?, .None, .None),
+    }
+    let ctx = vaelget.ospm.ProviderContext {
+        scope: opts.scope,
+        exact_version: exact_ver,
+        source: winget_store.clone(),
+        delegation_hop: .None,
+    }
+    let inv = vaelget.ospm.plan_invocation_with_ctx(driver, op, pkg_name, ctx)?
+    if driver == "vget" {
+        run_vget_command(op, pkg_name, inv.args.view_of(), opts)?
+        return
+    }
+    if opts.dry_run {
+        write_invocation_dry_run(inv, opts.json)
+        return
+    }
+    let out = vaelget.ospm.execute_operation_with_ctx(driver, op, pkg_name, ctx)?
+    if opts.json {
+        write_json(ExecResultJson {
+            provider: driver,
+            code: out.code,
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+        })
+    } else if !out.stdout.is_empty() {
+        let text = sanitize_multiline(out.stdout)
+        CliOutput.write_stdout(text)
+        if !text.ends_with("\n") {
+            CliOutput.write_stdout("\n")
+        }
+    }
+}
+
+priv fn run_info_cmd(
+    raw_target: str,
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    let parsed = vaelget.core.PackageTarget.parse(raw_target)?
+    let driver = choose_driver(opts.driver, parsed.provider, cfg)?
+    let ctx = vaelget.ospm.ProviderContext {
+        scope: opts.scope,
+        exact_version: parsed.exact_version.clone(),
+        source: winget_store.clone(),
+        delegation_hop: .None,
+    }
+    if opts.dry_run {
+        let planned = try vaelget.ospm.plan_invocation_with_ctx(driver, .Info, .Some(parsed.name.clone()), ctx)
+        match planned {
+            .Ok(inv) => {
+                write_invocation_dry_run(inv, opts.json)
+                return
+            },
+            .Err(err) => {
+                if err is vaelget.core.CoreError.Unsupported { .. } {
+                    if opts.json {
+                        write_json(InfoTargetJson {
+                            provider: driver,
+                            package: parsed.name,
+                            exact_version: parsed.exact_version,
+                            operation: "info",
+                        })
+                    } else {
+                        let ver = parsed.exact_version ?? "<latest>"
+                        CliOutput.write_stdout(
+                            "provider: ${sanitize_line(driver)}\npackage: ${sanitize_line(parsed.name)}\nexact_version: ${sanitize_line(ver)}\n",
+                        )
+                    }
+                    return
+                }
+                fail err
+            },
+        }
+    }
+    let info = vaelget.ospm.execute_info(vaelget.ospm.ProviderQuery {
+        provider: driver,
+        target: .Some(parsed.name),
+        scope: opts.scope,
+        source: winget_store.clone(),
+        delegation_hop: .None,
+    })?
+    if opts.json {
+        write_json(PackageInfoJson {
+            provider: info.provider,
+            name: info.name,
+            version: info.version,
+            description: info.description,
+            source: info.source,
+            installed: info.installed,
+        })
+    } else {
+        let lines: Vec<str> = [
+            "provider: ${sanitize_line(info.provider)}",
+            "package: ${sanitize_line(info.name)}",
+            "version: ${sanitize_line(info.version)}",
+            "description: ${sanitize_line(info.description)}",
+            "source: ${sanitize_line(info.source)}",
+            "installed: ${info.installed}",
+        ]
+        let text = std.text.join(lines, "\n")
+        text.push("\n")
+        CliOutput.write_stdout(text)
+    }
+}
+
+priv fn run_providers_cmd(opts: CliOptions) needs { vaelget.ospm.ExecutableProbe, CliOutput } {
+    let list = vaelget.ospm.list_providers(vaelget.core.TargetOs.current())
+    if opts.json {
+        let dtos: Vec<ProviderJson> = []
+        for p in list {
+            dtos.push(provider_to_json(p))
+        }
+        write_json(dtos)
+    } else {
+        let lines: Vec<str> = []
+        for p in list {
+            let id_col = pad_right(sanitize_line(p.id), 12)
+            let exe_col = pad_right(sanitize_line(p.executable), 10)
+            let host_col = pad_right(if p.applies_to_host { "true" } else { "false" }, 5)
+            let avail_col = pad_right(if p.available { "true" } else { "false" }, 5)
+            lines.push("$id_col exe=$exe_col host=$host_col available=$avail_col (${sanitize_line(p.origin)})")
+        }
+        if !lines.is_empty() {
+            let text = std.text.join(lines, "\n")
+            text.push("\n")
+            CliOutput.write_stdout(text)
+        }
+    }
+}
+
+priv fn open_writable_store(root: Option<str>) -> vaelget.state.StateStore needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let db_path = resolve_db_path(root)?
+    ensure_parent_dir(db_path)?
+    vaelget.state.StateStore.open(db_path)?
+}
+
+priv fn run_pin_add(
+    target: str,
+    version: str,
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, CliOutput } fails { vaelget.core.CoreError } {
+    let parsed = vaelget.core.PackageTarget.parse(target)?
+    let driver = choose_driver(opts.driver, parsed.provider, cfg)?
+    let id = vaelget.core.PackageIdentity.new(
+        vaelget.core.ProviderId.new(driver)?,
+        parsed.name,
+        parsed.exact_version,
+    )?
+    let store = open_writable_store(opts.root)?
+    let res = try store.set_pin(id, version)
+    vaelget.state.StateStore.close(move store)
+    res?
+    CliOutput.write_stdout("pinned ${sanitize_line(driver)}:${sanitize_line(parsed.name)} = ${sanitize_line(version)}\n")
+}
+
+priv fn run_pin_remove(
+    target: str,
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, CliOutput } fails { vaelget.core.CoreError } {
+    let parsed = vaelget.core.PackageTarget.parse(target)?
+    let driver = choose_driver(opts.driver, parsed.provider, cfg)?
+    let store = open_writable_store(opts.root)?
+    let res = try store.remove_pin(driver, parsed.name)
+    vaelget.state.StateStore.close(move store)
+    res?
+    CliOutput.write_stdout("unpinned ${sanitize_line(driver)}:${sanitize_line(parsed.name)}\n")
+}
+
+priv fn run_pins_list(opts: CliOptions) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_writable_store(opts.root)?
+    let res = try store.list_pins()
+    vaelget.state.StateStore.close(move store)
+    let pins = res?
+    if opts.json {
+        write_json(pins)
+    } else {
+        let lines: Vec<str> = []
+        for p in pins {
+            lines.push("${sanitize_line(p.driver)}:${sanitize_line(p.name)} = ${sanitize_line(p.version)}")
+        }
+        if !lines.is_empty() {
+            let text = std.text.join(lines, "\n")
+            text.push("\n")
+            CliOutput.write_stdout(text)
+        }
+    }
+}
+
+priv fn run_source_cmd(action: SourceCmd, opts: CliOptions) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_writable_store(opts.root)?
+    match action {
+        .List => {
+            let res = try store.list_sources()
+            vaelget.state.StateStore.close(move store)
+            let sources = res?
+            if opts.json {
+                write_json(sources)
+            } else {
+                let lines: Vec<str> = []
+                for s in sources {
+                    lines.push("${sanitize_line(s.driver)}:${sanitize_line(s.name)} [${sanitize_line(s.scope)}] -> ${sanitize_line(s.location)}")
+                }
+                if !lines.is_empty() {
+                    let text = std.text.join(lines, "\n")
+                    text.push("\n")
+                    CliOutput.write_stdout(text)
+                }
+            }
+        },
+        .Add { driver, name, url } => {
+            let sc = (opts.scope ?? .User).as_str()
+            let src = vaelget.state.Source {
+                driver: driver.clone(),
+                scope: sc,
+                name: name.clone(),
+                location: url.clone(),
+            }
+            let res = try store.add_source(src)
+            vaelget.state.StateStore.close(move store)
+            res?
+            CliOutput.write_stdout("saved source ${sanitize_line(driver)}:${sanitize_line(name)}\n")
+        },
+        .Remove { driver, name } => {
+            let sc = (opts.scope ?? .User).as_str()
+            let res = try store.remove_source(driver, sc, name)
+            vaelget.state.StateStore.close(move store)
+            res?
+            CliOutput.write_stdout("removed source ${sanitize_line(driver)}:${sanitize_line(name)}\n")
+        },
+    }
+}
+
+priv fn bundle_to_intents(bundle: vaelget.config.Bundle) -> Vec<vaelget.core.PackageIdentity> fails { vaelget.core.CoreError } {
+    let intents: Vec<vaelget.core.PackageIdentity> = []
+    bundle.tools.for_each { tool_name, tool =>
+        let drv = normalize_driver(tool.provider)?
+        let pin_ver = bundle.pins.lookup(tool_name)
+        let exact_ver: Option<str> = match pin_ver {
+            .Some(v) => .Some(v),
+            .None => tool.version.clone(),
+        }
+        let id = vaelget.core.PackageIdentity.new(
+            vaelget.core.ProviderId.new(drv)?,
+            tool.package,
+            exact_ver,
+        )?
+        intents.push(id)
+    }
+    intents
+}
+
+priv fn run_bundle_validate(file: str, opts: CliOptions) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let fmt = format_from_path(file)?
+    let raw = read_config_file(file)?
+    let bundle = vaelget.config.parse_bundle(raw, fmt)?
+    if opts.json {
+        write_json(BundleValidationJson {
+            valid: true,
+            version: bundle.version,
+            tools: bundle.tools.len(),
+            aliases: bundle.aliases.len(),
+            sources: bundle.sources.len(),
+            pins: bundle.pins.len(),
+        })
+    } else {
+        CliOutput.write_stdout(
+            "valid bundle v${bundle.version}: ${bundle.tools.len()} tools, ${bundle.aliases.len()} aliases, ${bundle.sources.len()} sources, ${bundle.pins.len()} pins\n",
+        )
+    }
+}
+
+priv fn run_bundle_plan(
+    file: str,
+    opts: CliOptions,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let fmt = format_from_path(file)?
+    let raw = read_config_file(file)?
+    let bundle = vaelget.config.parse_bundle(raw, fmt)?
+    let intents = bundle_to_intents(bundle)?
+    let store = open_writable_store(opts.root)?
+    let res = try store.save_bundle_plan(intents.clone())
+    vaelget.state.StateStore.close(move store)
+    let saved = res?
+
+    let invocations: Vec<InvocationJson> = []
+    for intent in saved.intents {
+        let ctx = vaelget.ospm.ProviderContext {
+            scope: opts.scope,
+            exact_version: intent.exact_version.clone(),
+            source: winget_store.clone(),
+            delegation_hop: .None,
+        }
+        let drv = vaelget.ospm.normalize_provider_name(intent.provider.as_str())
+        if (try vaelget.ospm.plan_invocation_with_ctx(drv, .Install, .Some(intent.name.clone()), ctx)) is .Ok(inv) {
+            invocations.push(invocation_to_json(inv))
+        }
+    }
+    if opts.json {
+        write_json(BundlePlanJson {
+            digest: saved.digest,
+            count: saved.intents.len(),
+            invocations: invocations,
+        })
+    } else {
+        let lines: Vec<str> = ["plan digest: ${saved.digest}"]
+        for inv in invocations {
+            let joined = std.text.join(inv.args, " ")
+            lines.push("invocation: ${sanitize_line(inv.program)} ${sanitize_line(joined)}")
+        }
+        let text = std.text.join(lines, "\n")
+        text.push("\n")
+        CliOutput.write_stdout(text)
+    }
+}
+
+priv fn apply_intents(
+    intents: [vaelget.core.PackageIdentity],
+    opts: CliOptions,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    for intent in intents {
+        let ctx = vaelget.ospm.ProviderContext {
+            scope: opts.scope,
+            exact_version: intent.exact_version.clone(),
+            source: winget_store.clone(),
+            delegation_hop: .None,
+        }
+        let driver = vaelget.ospm.normalize_provider_name(intent.provider.as_str())
+        let inv = vaelget.ospm.plan_invocation_with_ctx(driver, .Install, .Some(intent.name.clone()), ctx)?
+        if driver == "vget" {
+            run_vget_command(.Install, .Some(intent.name.clone()), inv.args.view_of(), opts)?
+            continue
+        }
+        if opts.dry_run {
+            write_invocation_dry_run(inv, opts.json)
+        } else {
+            let out = vaelget.ospm.execute_operation_with_ctx(driver, .Install, .Some(intent.name.clone()), ctx)?
+            if !out.stdout.is_empty() {
+                let text = sanitize_multiline(out.stdout)
+                CliOutput.write_stdout(text)
+                if !text.ends_with("\n") {
+                    CliOutput.write_stdout("\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn run_apply_digest(
+    digest: str,
+    opts: CliOptions,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    let db_path = resolve_db_path(opts.root)?
+    let store = if opts.dry_run {
+        vaelget.state.StateStore.open_read_only(db_path)?
+    } else {
+        ensure_parent_dir(db_path)?
+        vaelget.state.StateStore.open(db_path)?
+    }
+    let res = try store.get_bundle_plan(digest)
+    vaelget.state.StateStore.close(move store)
+    let plan_opt = res?
+    let .Some(plan) = plan_opt else {
+        fail vaelget.core.CoreError.provider_failure("PLAN_NOT_FOUND", "no plan with that digest")
+    }
+    apply_intents(plan.intents.view_of(), opts, winget_store)?
+}
+
+priv fn run_bundle_apply(
+    target: str,
+    opts: CliOptions,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    if is_hex_digest(target) {
+        run_apply_digest(target, opts, winget_store)?
+        return
+    }
+    let fmt = format_from_path(target)?
+    let raw = read_config_file(target)?
+    let bundle = vaelget.config.parse_bundle(raw, fmt)?
+    let intents = bundle_to_intents(bundle)?
+    if !opts.dry_run {
+        let store = open_writable_store(opts.root)?
+        let res = try store.save_bundle_plan(intents.clone())
+        vaelget.state.StateStore.close(move store)
+        let _ = res?
+    }
+    apply_intents(intents.view_of(), opts, winget_store)?
+}
+
+priv fn run_plan_cmd(
+    action: PlanAction,
+    target: Option<str>,
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    winget_store: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, CliOutput } fails { vaelget.core.CoreError } {
+    let op = match action {
+        .Search => vaelget.ospm.ProviderOp.Search,
+        .Install => vaelget.ospm.ProviderOp.Install,
+        .List => vaelget.ospm.ProviderOp.List,
+        .Upgrade => vaelget.ospm.ProviderOp.Update,
+        .Uninstall => vaelget.ospm.ProviderOp.Remove,
+        .Refresh => vaelget.ospm.ProviderOp.Refresh,
+        .Show | .Outdated => fail vaelget.core.CoreError.Unsupported { op: "plan for show/outdated" },
+    }
+    let (driver, pkg_name, exact_ver): (str, Option<str>, Option<str>) = match target {
+        .Some(raw) => {
+            let parsed = vaelget.core.PackageTarget.parse(raw)?
+            let drv = choose_driver(opts.driver, parsed.provider, cfg)?
+            (drv, .Some(parsed.name), parsed.exact_version)
+        },
+        .None => (choose_driver(opts.driver, .None, cfg)?, .None, .None),
+    }
+    let ctx = vaelget.ospm.ProviderContext {
+        scope: opts.scope,
+        exact_version: exact_ver.clone(),
+        source: winget_store.clone(),
+        delegation_hop: .None,
+    }
+    let inv = vaelget.ospm.plan_invocation_with_ctx(driver, op, pkg_name, ctx)?
+    if pkg_name is .Some(name) {
+        if op == .Install || op == .Update {
+            let id = vaelget.core.PackageIdentity.new(
+                vaelget.core.ProviderId.new(driver)?,
+                name,
+                exact_ver,
+            )?
+            let store = open_writable_store(opts.root)?
+            let res = try store.save_bundle_plan([id])
+            vaelget.state.StateStore.close(move store)
+            let saved = res?
+            if opts.json {
+                write_json(PlanSavedJson {
+                    digest: saved.digest,
+                    invocation: invocation_to_json(inv),
+                })
+            } else {
+                let joined = std.text.join(inv.args, " ")
+                CliOutput.write_stdout("plan digest: ${saved.digest}\ninvocation: ${sanitize_line(inv.program)} ${sanitize_line(joined)}\n")
+            }
+            return
+        }
+    }
+    if opts.json {
+        write_json(invocation_to_json(inv))
+    } else {
+        let joined = std.text.join(inv.args, " ")
+        CliOutput.write_stdout("invocation: ${sanitize_line(inv.program)} ${sanitize_line(joined)}\n")
+    }
+}
+
+priv fn run_config_cmd(action: ConfigCmd, opts: CliOptions) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    match action {
+        .Check { file } => run_bundle_validate(file, opts)?,
+        .CheckNeoenv { file } => {
+            let fmt = format_from_path(file)?
+            let raw = read_config_file(file)?
+            let tools = vaelget.config.parse_neoenv_tools(raw, fmt)?
+            CliOutput.write_stdout("valid Neoenv tool profile: ${tools.len()} tools\n")
+        },
+    }
+}
+
+priv fn is_os_provider(id: str) -> bool {
+    match id {
+        "apt" | "pacman" | "dnf" | "yum" | "apk" | "zypper" | "aur" | "flatpak"
+        | "snap" | "winget" | "chocolatey" | "scoop" | "brew" | "macports"
+        | "freebsd-pkg" | "ports" | "pkgin" => true,
+        _ => false,
+    }
+}
+
+priv fn doctor_driver_hint(host: vaelget.core.TargetOs, driver: Option<str>) -> str {
+    match host {
+        .Windows => "install App Installer (winget), or set VPM_DRIVER=scoop or VPM_DRIVER=choco",
+        .Macos => "install Homebrew from https://brew.sh, or set VPM_DRIVER=macports",
+        .Linux => match driver {
+            .Some(d) => "install the distribution package manager for '$d' or set VPM_DRIVER to an available provider",
+            .None => "install your distribution package manager or set VPM_DRIVER",
+        },
+        .Any => "set VPM_DRIVER to an available provider",
+    }
+}
+
+priv fn run_doctor_cmd(opts: CliOptions) -> u8 needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, CliOutput } {
+    let host = vaelget.core.TargetOs.current()
+    let arch = vaelget.core.TargetArch.current()
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let scope = opts.scope ?? .User
+    let issues: Vec<str> = []
+
+    let cfg = vaelget.config.VaelgetConfig.default()
+    let cfg_path = ""
+    let cfg_exists = false
+    let cfg_valid = true
+    let cfg_error: Option<str> = .None
+    match try vaelget.config.PlatformRoots.vaelget_config_path(scope, host, bases, opts.root) {
+        .Ok(path) => {
+            cfg_path = path.clone()
+            cfg_exists = std.sys.Fs.exists(path) catch { _ => false }
+            if cfg_exists {
+                let parsed = try {
+                    let raw = read_config_file(path)?
+                    vaelget.config.parse_vaelget_config(raw)?
+                }
+                match parsed {
+                    .Ok(c) => cfg = c,
+                    .Err(err) => {
+                        cfg_valid = false
+                        let msg = sanitize_line(err.display())
+                        issues.push("invalid config.toml: $msg")
+                        cfg_error = .Some(msg)
+                    },
+                }
+            }
+        },
+        .Err(err) => {
+            let msg = sanitize_line(err.display())
+            issues.push("cannot resolve config path: $msg")
+            cfg_error = .Some(msg)
+        },
+    }
+
+    let db_path = ""
+    let db_exists = false
+    let db_readable = false
+    let db_error: Option<str> = .None
+    match try resolve_db_path(opts.root) {
+        .Ok(path) => {
+            db_path = path.clone()
+            db_exists = std.sys.Fs.exists(path) catch { _ => false }
+            if db_exists {
+                match try vaelget.state.StateStore.open_read_only(path) {
+                    .Ok(store) => {
+                        db_readable = true
+                        vaelget.state.StateStore.close(move store)
+                    },
+                    .Err(err) => {
+                        let msg = sanitize_line(err.display())
+                        issues.push("state database unreadable: $msg")
+                        db_error = .Some(msg)
+                    },
+                }
+            }
+        },
+        .Err(err) => {
+            let msg = sanitize_line(err.display())
+            issues.push("cannot resolve state database path: $msg")
+            db_error = .Some(msg)
+        },
+    }
+
+    let driver_resolved: Option<str> = .None
+    let driver_source = "none"
+    let driver_error: Option<str> = .None
+    if opts.driver is .Some(raw) {
+        driver_source = "cli"
+        match try normalize_driver(raw) {
+            .Ok(d) => driver_resolved = .Some(d),
+            .Err(err) => {
+                let msg = sanitize_line(err.display())
+                issues.push("invalid -D/--driver: $msg")
+                driver_error = .Some(msg)
+            },
+        }
+    } else {
+        match try env_driver() {
+            .Ok(.Some(d)) => {
+                driver_source = "env:VPM_DRIVER"
+                driver_resolved = .Some(d)
+            },
+            .Ok(.None) => {},
+            .Err(err) => {
+                driver_source = "env:VPM_DRIVER"
+                let msg = sanitize_line(err.display())
+                issues.push("invalid VPM_DRIVER: $msg")
+                driver_error = .Some(msg)
+            },
+        }
+        if driver_resolved.is_none() && driver_error.is_none() {
+            if cfg.vpm.default_driver is .Some(configured) {
+                driver_source = "config"
+                match try normalize_driver(configured) {
+                    .Ok(d) => driver_resolved = .Some(d),
+                    .Err(err) => {
+                        let msg = sanitize_line(err.display())
+                        issues.push("invalid [vpm].default_driver: $msg")
+                        driver_error = .Some(msg)
+                    },
+                }
+            } else if vaelget.ospm.default_provider_for_os(host) is .Some(d) {
+                driver_source = "os-default"
+                driver_resolved = .Some(d)
+            } else {
+                issues.push("no default OS package-manager driver resolved")
+            }
+        }
+    }
+
+    let provider_list = vaelget.ospm.list_providers(host)
+    let driver_executable: Option<str> = .None
+    let driver_available = false
+    let driver_hint: Option<str> = .None
+    if driver_resolved is .Some(drv) {
+        let exe = drv.clone()
+        for p in provider_list {
+            if p.id == drv {
+                exe = p.executable.clone()
+                break
+            }
+        }
+        driver_available = vaelget.ospm.ExecutableProbe.available(exe)
+        if !driver_available {
+            issues.push("default driver '$drv' executable '$exe' is not available on PATH")
+            driver_hint = .Some(doctor_driver_hint(host, .Some(drv.clone())))
+        }
+        driver_executable = .Some(exe)
+    } else {
+        driver_hint = .Some(doctor_driver_hint(host, .None))
+    }
+
+    let winget: Option<DoctorWingetJson> = if host == .Windows || driver_resolved == .Some("winget") {
+        let store_name = "winget"
+        let store_source = "default"
+        if opts.winget_store is .Some(raw) {
+            store_source = "cli"
+            match try vaelget.ospm.validate_winget_store(raw) {
+                .Ok(.Some(s)) => store_name = s,
+                .Ok(.None) => store_name = "*",
+                .Err(err) => {
+                    issues.push("invalid --winget-store: ${sanitize_line(err.display())}")
+                    store_name = raw.trim().clone()
+                },
+            }
+        } else if std.sys.Env.var("VPM_WINGET_STORE") is .Some(raw) {
+            if !raw.trim().is_empty() {
+                store_source = "env:VPM_WINGET_STORE"
+                match try vaelget.ospm.validate_winget_store(raw) {
+                    .Ok(.Some(s)) => store_name = s,
+                    .Ok(.None) => store_name = "*",
+                    .Err(err) => {
+                        issues.push("invalid VPM_WINGET_STORE: ${sanitize_line(err.display())}")
+                        store_name = raw.trim().clone()
+                    },
+                }
+            }
+        } else if cfg.vpm.winget_store is .Some(configured) {
+            store_source = "config"
+            match try vaelget.ospm.validate_winget_store(configured) {
+                .Ok(.Some(s)) => store_name = s,
+                .Ok(.None) => store_name = "*",
+                .Err(err) => {
+                    issues.push("invalid [vpm].winget_store: ${sanitize_line(err.display())}")
+                    store_name = configured.clone()
+                },
+            }
+        }
+        .Some(DoctorWingetJson { store: store_name, source: store_source })
+    } else {
+        .None
+    }
+
+    let vget = check_vget_status()
+    let os_avail: Vec<DoctorProviderEntryJson> = []
+    let os_miss: Vec<DoctorProviderEntryJson> = []
+    let lang_avail: Vec<DoctorProviderEntryJson> = []
+    let lang_miss: Vec<DoctorProviderEntryJson> = []
+    for p in provider_list {
+        if !p.applies_to_host {
+            continue
+        }
+        let entry = DoctorProviderEntryJson { id: p.id.clone(), executable: p.executable.clone() }
+        if is_os_provider(p.id) {
+            if p.available { os_avail.push(entry) } else { os_miss.push(entry) }
+        } else {
+            if p.available { lang_avail.push(entry) } else { lang_miss.push(entry) }
+        }
+    }
+
+    let healthy = issues.is_empty()
+    let report = DoctorReportJson {
+        os: host.as_str(),
+        arch: arch.as_str(),
+        healthy: healthy,
+        issues: issues,
+        config: DoctorConfigJson {
+            path: cfg_path,
+            exists: cfg_exists,
+            valid: cfg_valid,
+            error: cfg_error,
+            default_driver: cfg.vpm.default_driver.clone(),
+            winget_store: cfg.vpm.winget_store.clone(),
+        },
+        state_db: DoctorStateDbJson {
+            path: db_path,
+            exists: db_exists,
+            readable: db_readable,
+            error: db_error,
+        },
+        driver: DoctorDriverJson {
+            resolved: driver_resolved,
+            source: driver_source,
+            executable: driver_executable,
+            available: driver_available,
+            hint: driver_hint,
+            error: driver_error,
+        },
+        winget: winget,
+        vget: vget,
+        providers: DoctorProvidersJson {
+            os: DoctorProviderSplitJson { available: os_avail, missing: os_miss },
+            language_tools: DoctorProviderSplitJson { available: lang_avail, missing: lang_miss },
+        },
+    }
+    if opts.json {
+        write_json(report)
+    } else {
+        CliOutput.write_stdout(format_doctor_human(report))
+    }
+    if healthy { 0 } else { 1 }
+}
+
+/// Dispatches a parsed CLI invocation using injected services.
+pub fn dispatch_cli(cli: ParsedCli) -> u8 needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } {
+    if cli.command is .Doctor {
+        return run_doctor_cmd(cli.options)
+    }
+    let res = try run_command(cli.options, cli.command)
+    match res {
+        .Ok(_) => 0,
+        .Err(err) => {
+            CliOutput.write_stderr("error: ${sanitize_line(err.display())}\n")
+            1
+        },
+    }
+}
+
+priv fn run_command(
+    opts: CliOptions,
+    command: Command,
+) needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+    if opts.driver is .Some(drv) {
+        validate_driver_id(drv)?
+    }
+    if opts.config is .Some(cfg_file) {
+        let fmt = format_from_path(cfg_file)?
+        let raw = read_config_file(cfg_file)?
+        let _ = vaelget.config.parse_bundle(raw, fmt)?
+    }
+    let cfg = load_vpm_config(opts.scope, opts.root)?
+    let winget_store = resolve_winget_store(opts.winget_store, cfg)?
+
+    match command {
+        .Providers => run_providers_cmd(opts),
+        .Doctor => {},
+        .Search { query } => run_provider_target(.Some(query.clone()), .Search, opts, cfg, winget_store)?,
+        .Info { target } => run_info_cmd(target, opts, cfg, winget_store)?,
+        .Install { target } => run_provider_target(.Some(target.clone()), .Install, opts, cfg, winget_store)?,
+        .Uninstall { target } => run_provider_target(.Some(target.clone()), .Remove, opts, cfg, winget_store)?,
+        .Upgrade { target } => run_provider_target(target, .Update, opts, cfg, winget_store)?,
+        .List { query } => run_provider_target(query, .List, opts, cfg, winget_store)?,
+        .Refresh => run_provider_target(.None, .Refresh, opts, cfg, winget_store)?,
+        .Pin { target, version } => run_pin_add(target, version, opts, cfg)?,
+        .Unpin { target } => run_pin_remove(target, opts, cfg)?,
+        .Pins { action } => match action {
+            .List => run_pins_list(opts)?,
+            .Add { target, version } => run_pin_add(target, version, opts, cfg)?,
+            .Remove { target } => run_pin_remove(target, opts, cfg)?,
+        },
+        .Source { action } => run_source_cmd(action, opts)?,
+        .Bundle { action } => match action {
+            .Validate { file } => run_bundle_validate(file, opts)?,
+            .Plan { file } => run_bundle_plan(file, opts, winget_store)?,
+            .Apply { target } => run_bundle_apply(target, opts, winget_store)?,
+        },
+        .Plan { action, target } => run_plan_cmd(action, target, opts, cfg, winget_store)?,
+        .Apply { digest } => run_apply_digest(digest, opts, winget_store)?,
+        .Config { action } => run_config_cmd(action, opts)?,
+        .Completion { shell } => {
+            let text = completion_text(shell)
+            text.push("\n")
+            CliOutput.write_stdout(text)
+        },
+    }
+}

@@ -1,0 +1,414 @@
+namespace vaelget.config;
+
+/// Native `[[tools]]` / YAML `tools: [...]` declaration.
+@derive(Eq, Show)
+pub struct NeoenvTool {
+    /// Unique tool identifier.
+    pub id: str,
+    /// Exact version string.
+    pub version: str,
+    /// Provider name (omission indicates explicit-url).
+    pub provider: Option<str> = .None,
+    /// Explicit download URL.
+    pub url: Option<str> = .None,
+    /// Expected SHA-256 hex digest.
+    pub sha256: Option<str> = .None,
+    /// GitHub release configuration.
+    pub github_release: Option<NeoenvGithubRelease> = .None,
+    /// GitLab release configuration.
+    pub gitlab_release: Option<NeoenvGitlabRelease> = .None,
+    /// Aqua package configuration.
+    pub aqua: Option<NeoenvAqua> = .None,
+    /// npm package configuration.
+    pub npm: Option<NeoenvNpm> = .None,
+    /// .NET tool configuration.
+    pub dotnet_tool: Option<NeoenvDotnetTool> = .None,
+    /// Go module configuration.
+    pub go_module: Option<NeoenvGoModule> = .None,
+    /// RubyGems configuration.
+    pub ruby_gems: Option<NeoenvRubyGems> = .None,
+    /// Binary names.
+    pub binaries: Vec<str> = [],
+    /// Relative binary path.
+    pub binpath: Option<str> = .None,
+    /// Relative binary directory.
+    pub bindir: Option<str> = .None,
+    /// Per-platform overrides.
+    pub platforms: Vec<NeoenvPlatform> = [],
+}
+
+/// Native GitHub release selector.
+@derive(Eq, Show)
+pub struct NeoenvGithubRelease {
+    /// `owner/repo` slug.
+    pub repository: str,
+    /// Asset template or filename.
+    pub asset: Option<str> = .None,
+    /// Checksum asset filename.
+    pub checksum_asset: Option<str> = .None,
+    /// Inert filter expression (never compiled as regex).
+    pub grep: Option<str> = .None,
+}
+
+/// Native per-platform override.
+@derive(Eq, Show)
+pub struct NeoenvPlatform {
+    /// OS name.
+    pub os: Option<str> = .None,
+    /// Architecture name.
+    pub arch: Option<str> = .None,
+    /// Override download URL.
+    pub url: Option<str> = .None,
+    /// Override SHA-256 digest.
+    pub sha256: Option<str> = .None,
+    /// Override binary names.
+    pub binaries: Option<Vec<str>> = .None,
+    /// Override binary path.
+    pub binpath: Option<str> = .None,
+    /// Override binary directory.
+    pub bindir: Option<str> = .None,
+    /// Override asset filename.
+    pub asset: Option<str> = .None,
+    /// Inert filter expression.
+    pub grep: Option<str> = .None,
+}
+
+/// Native GitLab release declaration.
+@derive(Eq, Show)
+pub struct NeoenvGitlabRelease {
+    /// GitLab namespace.
+    pub r#namespace: str,
+    /// GitLab project.
+    pub project: str,
+    /// GitLab hostname.
+    pub host: str = "gitlab.com",
+    /// Asset pattern.
+    pub asset: str,
+    /// Inert filter expression.
+    pub grep: Option<str> = .None,
+}
+
+/// Native Aqua provider declaration, retained as inert data without resolution.
+@derive(Eq, Show)
+pub struct NeoenvAqua {
+    pub endpoint: str,
+    pub registry_revision: str,
+    pub package: str,
+    pub manifest_sha256: str,
+}
+
+/// Native npm provider declaration, retained as inert data without resolution.
+@derive(Eq, Show)
+pub struct NeoenvNpm {
+    pub endpoint: str,
+    pub package: str,
+}
+
+/// Native .NET tool declaration, retained as inert data without resolution.
+@derive(Eq, Show)
+pub struct NeoenvDotnetTool {
+    pub source: str,
+    pub endpoint: str,
+    pub package: str,
+}
+
+/// Native Go module declaration, retained as inert data without resolution.
+@derive(Eq, Show)
+pub struct NeoenvGoModule {
+    pub source: str,
+    pub endpoint: str,
+    pub module: str,
+    pub go_sum: str,
+}
+
+/// Native RubyGems declaration, retained as inert data without resolution.
+@derive(Eq, Show)
+pub struct NeoenvRubyGems {
+    pub endpoint: str,
+    pub gem: str,
+}
+
+priv fn decode_neoenv_github_release(val: ConfigVal) -> NeoenvGithubRelease fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let repository: Option<str> = .None
+    let asset: Option<str> = .None
+    let checksum_asset: Option<str> = .None
+    let grep: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "repository" => repository = .Some(expect_strict_str(entry.value)?),
+            "asset" => asset = .Some(expect_strict_str(entry.value)?),
+            "checksum_asset" => checksum_asset = .Some(expect_strict_str(entry.value)?),
+            "grep" => grep = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(repo) = repository else { fail missing_field_err("repository") }
+    NeoenvGithubRelease {
+        repository: repo,
+        asset: asset,
+        checksum_asset: checksum_asset,
+        grep: grep,
+    }
+}
+
+priv fn decode_neoenv_gitlab_release(val: ConfigVal) -> NeoenvGitlabRelease fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let ns: Option<str> = .None
+    let project: Option<str> = .None
+    let host: str = "gitlab.com"
+    let asset: Option<str> = .None
+    let grep: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "namespace" => ns = .Some(expect_strict_str(entry.value)?),
+            "project" => project = .Some(expect_strict_str(entry.value)?),
+            "host" => host = expect_strict_str(entry.value)?,
+            "asset" => asset = .Some(expect_strict_str(entry.value)?),
+            "grep" => grep = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(ns_val) = ns else { fail missing_field_err("namespace") }
+    let .Some(proj_val) = project else { fail missing_field_err("project") }
+    let .Some(asset_val) = asset else { fail missing_field_err("asset") }
+    NeoenvGitlabRelease {
+        r#namespace: ns_val,
+        project: proj_val,
+        host: host,
+        asset: asset_val,
+        grep: grep,
+    }
+}
+
+priv fn decode_neoenv_aqua(val: ConfigVal) -> NeoenvAqua fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let endpoint: Option<str> = .None
+    let registry_revision: Option<str> = .None
+    let package: Option<str> = .None
+    let manifest_sha256: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "endpoint" => endpoint = .Some(expect_strict_str(entry.value)?),
+            "registry_revision" => registry_revision = .Some(expect_strict_str(entry.value)?),
+            "package" => package = .Some(expect_strict_str(entry.value)?),
+            "manifest_sha256" => manifest_sha256 = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(ep) = endpoint else { fail missing_field_err("endpoint") }
+    let .Some(rev) = registry_revision else { fail missing_field_err("registry_revision") }
+    let .Some(pkg) = package else { fail missing_field_err("package") }
+    let .Some(sha) = manifest_sha256 else { fail missing_field_err("manifest_sha256") }
+    NeoenvAqua { endpoint: ep, registry_revision: rev, package: pkg, manifest_sha256: sha }
+}
+
+priv fn decode_neoenv_npm(val: ConfigVal) -> NeoenvNpm fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let endpoint: Option<str> = .None
+    let package: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "endpoint" => endpoint = .Some(expect_strict_str(entry.value)?),
+            "package" => package = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(ep) = endpoint else { fail missing_field_err("endpoint") }
+    let .Some(pkg) = package else { fail missing_field_err("package") }
+    NeoenvNpm { endpoint: ep, package: pkg }
+}
+
+priv fn decode_neoenv_dotnet_tool(val: ConfigVal) -> NeoenvDotnetTool fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let source: Option<str> = .None
+    let endpoint: Option<str> = .None
+    let package: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "source" => source = .Some(expect_strict_str(entry.value)?),
+            "endpoint" => endpoint = .Some(expect_strict_str(entry.value)?),
+            "package" => package = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(src) = source else { fail missing_field_err("source") }
+    let .Some(ep) = endpoint else { fail missing_field_err("endpoint") }
+    let .Some(pkg) = package else { fail missing_field_err("package") }
+    NeoenvDotnetTool { source: src, endpoint: ep, package: pkg }
+}
+
+priv fn decode_neoenv_go_module(val: ConfigVal) -> NeoenvGoModule fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let source: Option<str> = .None
+    let endpoint: Option<str> = .None
+    let module: Option<str> = .None
+    let go_sum: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "source" => source = .Some(expect_strict_str(entry.value)?),
+            "endpoint" => endpoint = .Some(expect_strict_str(entry.value)?),
+            "module" => module = .Some(expect_strict_str(entry.value)?),
+            "go_sum" => go_sum = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(src) = source else { fail missing_field_err("source") }
+    let .Some(ep) = endpoint else { fail missing_field_err("endpoint") }
+    let .Some(m) = module else { fail missing_field_err("module") }
+    let .Some(gs) = go_sum else { fail missing_field_err("go_sum") }
+    NeoenvGoModule { source: src, endpoint: ep, module: m, go_sum: gs }
+}
+
+priv fn decode_neoenv_ruby_gems(val: ConfigVal) -> NeoenvRubyGems fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let endpoint: Option<str> = .None
+    let gem: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "endpoint" => endpoint = .Some(expect_strict_str(entry.value)?),
+            "gem" => gem = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(ep) = endpoint else { fail missing_field_err("endpoint") }
+    let .Some(g) = gem else { fail missing_field_err("gem") }
+    NeoenvRubyGems { endpoint: ep, gem: g }
+}
+
+priv fn decode_neoenv_platform(val: ConfigVal) -> NeoenvPlatform fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = NeoenvPlatform {}
+    for entry in entries {
+        match entry.key {
+            "os" => out.os = .Some(expect_strict_str(entry.value)?),
+            "arch" => out.arch = .Some(expect_strict_str(entry.value)?),
+            "url" => out.url = .Some(expect_strict_str(entry.value)?),
+            "sha256" => out.sha256 = .Some(expect_strict_str(entry.value)?),
+            "binaries" => out.binaries = .Some(expect_str_list(entry.value)?),
+            "binpath" => out.binpath = .Some(expect_strict_str(entry.value)?),
+            "bindir" => out.bindir = .Some(expect_strict_str(entry.value)?),
+            "asset" => out.asset = .Some(expect_strict_str(entry.value)?),
+            "grep" => out.grep = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_neoenv_tool(val: ConfigVal) -> NeoenvTool fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let id: Option<str> = .None
+    let version: Option<str> = .None
+    let provider: Option<str> = .None
+    let url: Option<str> = .None
+    let sha256: Option<str> = .None
+    let github_release: Option<NeoenvGithubRelease> = .None
+    let gitlab_release: Option<NeoenvGitlabRelease> = .None
+    let aqua: Option<NeoenvAqua> = .None
+    let npm: Option<NeoenvNpm> = .None
+    let dotnet_tool: Option<NeoenvDotnetTool> = .None
+    let go_module: Option<NeoenvGoModule> = .None
+    let ruby_gems: Option<NeoenvRubyGems> = .None
+    let binaries: Vec<str> = []
+    let binpath: Option<str> = .None
+    let bindir: Option<str> = .None
+    let platforms: Vec<NeoenvPlatform> = []
+    for entry in entries {
+        match entry.key {
+            "id" => id = .Some(expect_strict_str(entry.value)?),
+            "version" => version = .Some(expect_strict_str(entry.value)?),
+            "provider" => provider = .Some(expect_strict_str(entry.value)?),
+            "url" => url = .Some(expect_strict_str(entry.value)?),
+            "sha256" => sha256 = .Some(expect_strict_str(entry.value)?),
+            "github_release" => github_release = .Some(decode_neoenv_github_release(entry.value)?),
+            "gitlab_release" => gitlab_release = .Some(decode_neoenv_gitlab_release(entry.value)?),
+            "aqua" => aqua = .Some(decode_neoenv_aqua(entry.value)?),
+            "npm" => npm = .Some(decode_neoenv_npm(entry.value)?),
+            "dotnet_tool" => dotnet_tool = .Some(decode_neoenv_dotnet_tool(entry.value)?),
+            "go_module" => go_module = .Some(decode_neoenv_go_module(entry.value)?),
+            "ruby_gems" => ruby_gems = .Some(decode_neoenv_ruby_gems(entry.value)?),
+            "binaries" => binaries = expect_str_list(entry.value)?,
+            "binpath" => binpath = .Some(expect_strict_str(entry.value)?),
+            "bindir" => bindir = .Some(expect_strict_str(entry.value)?),
+            "platforms" => {
+                match entry.value {
+                    .Array { items } => {
+                        for item in items {
+                            platforms.push(decode_neoenv_platform(item)?)
+                        }
+                    },
+                    _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+                }
+            },
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(id_val) = id else { fail missing_field_err("id") }
+    let .Some(ver_val) = version else { fail missing_field_err("version") }
+    NeoenvTool {
+        id: id_val,
+        version: ver_val,
+        provider: provider,
+        url: url,
+        sha256: sha256,
+        github_release: github_release,
+        gitlab_release: gitlab_release,
+        aqua: aqua,
+        npm: npm,
+        dotnet_tool: dotnet_tool,
+        go_module: go_module,
+        ruby_gems: ruby_gems,
+        binaries: binaries,
+        binpath: binpath,
+        bindir: bindir,
+        platforms: platforms,
+    }
+}
+
+/// Parse and validate the native Neoenv v1 tool-only profile in declaration order.
+pub fn parse_neoenv_tools(input: str, format: Format) -> Vec<NeoenvTool> fails { vaelget.core.CoreError } {
+    let raw = parse_config_val(input, format)?
+    let entries = expect_table(raw)?
+    let format_version: u32 = 1
+    let tools: Vec<NeoenvTool> = []
+    for entry in entries {
+        match entry.key {
+            "format_version" => format_version = expect_u32(entry.value)?,
+            "tools" => {
+                match entry.value {
+                    .Array { items } => {
+                        for item in items {
+                            tools.push(decode_neoenv_tool(item)?)
+                        }
+                    },
+                    _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+                }
+            },
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    if format_version != 1 {
+        fail invalid("only Neoenv format_version 1 is supported")
+    }
+    if tools.len() > MAX_ENTRIES {
+        fail invalid("tool list exceeds 1024 entries")
+    }
+    let ids: Set<str> = Set.new()
+    for tool in tools {
+        if !atom(tool.id) || !valid_text(tool.version) || !ids.insert(tool.id.clone()) {
+            fail invalid("invalid or duplicate Neoenv tool ID or version")
+        }
+        if tool.binaries.len() > 64 || tool.platforms.len() > 64 {
+            fail invalid("tool exceeds binary or platform bounds")
+        }
+        for platform in tool.platforms {
+            if platform.binaries is .Some(bins) {
+                if bins.len() > 64 {
+                    fail invalid("tool exceeds binary or platform bounds")
+                }
+            }
+        }
+    }
+    tools
+}

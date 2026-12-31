@@ -1,0 +1,973 @@
+namespace vaelget.installer;
+
+/// Snapshot of a pre-existing regular file replaced during an overwrite so
+/// rollback can restore its exact bytes and executable bit.
+@derive(Eq, Show)
+pub struct OverwrittenFileBackup {
+    pub path: str,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Collected entries from a confined source directory (`staging:` or `tmp:`).
+@derive(Eq, Show)
+pub struct CollectedSourceFile {
+    pub rel_path: str,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Collected relative file symlink from a confined source directory.
+@derive(Eq, Show)
+pub struct CollectedSourceSymlink {
+    pub rel_path: str,
+    pub target: str,
+}
+
+/// Collected regular files and validated relative symlinks from a source directory.
+@derive(Eq, Show)
+pub struct CollectedSourceDir {
+    pub files: Vec<CollectedSourceFile>,
+    pub symlinks: Vec<CollectedSourceSymlink>,
+}
+
+/// Result of an atomic confined write, including SHA-256 of the exact written bytes
+/// and an optional backup if an existing regular file was overwritten.
+@derive(Eq, Show)
+pub struct AtomicWriteResult {
+    pub sha256: str,
+    pub backup: Option<OverwrittenFileBackup>,
+}
+
+/// Maximum size for a single confined file read/copy when no tighter limit is supplied (256 MiB).
+pub const MAX_CONFINED_FILE_BYTES: u64 = 268_435_456
+
+priv const MODE_FILE_DEFAULT: u32 = 0o644
+priv const MODE_EXEC_DEFAULT: u32 = 0o755
+priv const EXEC_BIT_MASK_U16: u16 = 0o111u16
+
+// ----- Re-exported / wrapped confined helpers from `vaelget.env` -----
+
+/// Verifies that no path component between `anchor` and `target` is a symlink or reparse point.
+pub fn verify_no_symlinks_from_anchor(anchor: str, target: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.verify_no_symlinks_from_anchor(anchor, target)?
+}
+
+/// Verifies that no path component of `target` (optionally anchored under `root`) is a symlink.
+pub fn verify_no_symlinks_path(root: Option<str>, target: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.verify_no_symlinks_path(root, target)?
+}
+
+/// Returns `true` when `st` represents a symbolic link or reparse point.
+pub fn is_symlink_or_reparse(st: std.sys.Stat) -> bool {
+    vaelget.env.is_symlink_or_reparse(st)
+}
+
+/// Reads regular file `filename` inside `dir` (confined to `anchor`), enforcing `max_bytes`.
+pub fn read_regular_file_confined_from_anchor(
+    anchor: str,
+    dir: str,
+    filename: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.read_regular_file_confined_from_anchor(anchor, dir, filename, max_bytes)?
+}
+
+/// Reads regular file `filename` inside `dir`, enforcing `max_bytes` and no-symlink checks.
+pub fn read_regular_file_confined(
+    dir: str,
+    filename: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.read_regular_file_confined(dir, filename, max_bytes)?
+}
+
+/// Lists filenames inside `dir` (confined to `anchor`), rejecting symlinks.
+pub fn list_dir_filenames_confined_from_anchor(
+    anchor: str,
+    dir: str,
+) -> Option<Vec<str>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.list_dir_filenames_confined_from_anchor(anchor, dir)?
+}
+
+/// Lists filenames inside `dir`, rejecting symlinks.
+pub fn list_dir_filenames_confined(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.list_dir_filenames_confined(dir)?
+}
+
+/// Removes a regular file `filename` inside `dir` (confined to `anchor`), never following symlinks.
+pub fn remove_regular_file_confined_from_anchor(
+    anchor: str,
+    dir: str,
+    filename: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.env.remove_regular_file_confined_from_anchor(anchor, dir, filename)?
+}
+
+// ----- Core confinement & path helpers -----
+
+/// Returns `true` if `st` has any POSIX executable bit (`0o111`) set.
+pub fn meta_is_executable(st: std.sys.Stat) -> bool {
+    (st.mode & EXEC_BIT_MASK_U16) != 0u16
+}
+
+/// Splits a relative or absolute path into normalized segments while rejecting
+/// `..`, NUL, control characters, empty input, or prefix escapes.
+priv fn split_safe_rel_segments(rel: str) -> Vec<str> fails { vaelget.core.CoreError } {
+    let validated = vaelget.core.validate_relative_path(rel)?
+    let out: Vec<str> = []
+    for seg in validated.split("/") {
+        if !seg.is_empty() && seg != "." {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+/// Verifies that `dest` is lexically confined beneath `root` and contains no
+/// symlink components along the path from `root` to `dest`. Returns the normalized path.
+pub fn verify_dest_confined(root: str, dest: str) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if root.is_empty() || dest.is_empty() {
+        fail installer_err("root and destination paths must not be empty")
+    }
+    let norm_root = vaelget.env.normalize_lexical(root)
+    let norm_dest = vaelget.env.normalize_lexical(dest)
+    let same = norm_dest == norm_root
+    let root_prefix = if norm_root.ends_with("/") { norm_root.clone() } else { "$norm_root/" }
+    let under_root = same || norm_dest.starts_with(root_prefix)
+    if !under_root {
+        fail installer_err("destination escapes root: $dest (root: $root)")
+    }
+    vaelget.env.verify_no_symlinks_from_anchor(norm_root, norm_dest)?
+    norm_dest
+}
+
+/// Ensures `root` itself exists as a real directory without traversing symlinks in
+/// existing or newly created segments. Newly created directories are appended to
+/// `created_dirs` in creation order.
+pub fn ensure_root_dir(
+    root: str,
+    mut created_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if root.is_empty() || str_has_control(root) {
+        fail installer_err("invalid root directory path")
+    }
+    let probe = try std.sys.Fs.lstat(root)
+    if probe is .Ok(st) {
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing symlink root $root")
+        }
+        if !(st.kind is .Dir) {
+            fail installer_err("root $root exists and is not a directory")
+        }
+        return
+    }
+    let missing: Vec<str> = []
+    let cur = root.clone()
+    loop {
+        let res = try std.sys.Fs.lstat(cur)
+        if res is .Ok(st) {
+            if is_symlink_or_reparse(st) {
+                fail installer_err("refusing to traverse symlink ancestor $cur")
+            }
+            if !(st.kind is .Dir) {
+                fail installer_err("ancestor $cur is not a directory")
+            }
+            break
+        }
+        missing.push(cur.clone())
+        let parent = std.path.parent(cur) catch {
+            NotFound {} => break,
+        }
+        if parent.is_empty() || parent == cur {
+            break
+        }
+        cur = parent
+    }
+    let i = missing.len()
+    while i > 0 {
+        i -= 1
+        let dir = missing[i]
+        std.sys.Fs.create_dir(dir) catch {
+            err => {
+                // Re-check in case a concurrent creator created a real directory.
+                let st2 = std.sys.Fs.lstat(dir) catch {
+                    _ => fail vaelget.core.io_error(err),
+                }
+                if is_symlink_or_reparse(st2) || !(st2.kind is .Dir) {
+                    fail vaelget.core.io_error(err)
+                }
+                continue
+            },
+        }
+        created_dirs.push(dir.clone())
+    }
+}
+
+/// Ensures `root` exists (without crossing symlinks) and walks `rel` component by
+/// component, creating missing directories and appending them to `created_dirs`.
+/// Returns the resulting absolute directory path.
+pub fn ensure_contained_dir(
+    root: str,
+    rel: str,
+    mut created_dirs: Vec<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    ensure_root_dir(root, mut created_dirs)?
+    if rel.is_empty() || rel == "." {
+        return root.clone()
+    }
+    let segs = split_safe_rel_segments(rel)?
+    let cur = root.clone()
+    for seg in segs {
+        cur = std.path.join(cur, seg)
+        let res = try std.sys.Fs.lstat(cur)
+        if res is .Ok(st) {
+            if is_symlink_or_reparse(st) {
+                fail installer_err("refusing to traverse symlink at $cur")
+            }
+            if !(st.kind is .Dir) {
+                fail installer_err("expected directory at $cur, found non-directory")
+            }
+        } else {
+            std.sys.Fs.create_dir(cur) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            created_dirs.push(cur.clone())
+        }
+    }
+    cur
+}
+
+/// Public alias for [[ensure_contained_dir]]: ensures `root/rel` exists as a real
+/// directory confined to `root` without crossing symlinks.
+pub fn ensure_dir_confined(
+    root: str,
+    rel: str,
+    mut created_dirs: Vec<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    ensure_contained_dir(root, rel, mut created_dirs)?
+}
+
+/// Resolves `root/rel` for file writing, creating missing parent directories inside
+/// `root` without crossing symlinks and verifying that any existing leaf is not a symlink.
+pub fn resolve_contained_file(
+    root: str,
+    rel: str,
+    mut created_dirs: Vec<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let segs = split_safe_rel_segments(rel)?
+    if segs.is_empty() {
+        fail installer_err("missing file name in relative path: $rel")
+    }
+    let parent_abs = if segs.len() == 1 {
+        ensure_root_dir(root, mut created_dirs)?
+        root.clone()
+    } else {
+        let parent_segs = segs.slice(0, segs.len() - 1)
+        ensure_contained_dir(root, std.text.join(parent_segs, "/"), mut created_dirs)?
+    }
+    let leaf = segs[segs.len() - 1]
+    let dest = std.path.join(parent_abs, leaf)
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) {
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing to write through symlink $dest")
+        }
+    }
+    dest
+}
+
+/// Resolves `root/rel` for symlink creation, creating missing parent directories
+/// inside `root` without crossing symlinks while leaving leaf handling to the caller.
+pub fn resolve_contained_symlink_dest(
+    root: str,
+    rel: str,
+    mut created_dirs: Vec<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let segs = split_safe_rel_segments(rel)?
+    if segs.is_empty() {
+        fail installer_err("missing symlink name in relative path: $rel")
+    }
+    let parent_abs = if segs.len() == 1 {
+        ensure_root_dir(root, mut created_dirs)?
+        root.clone()
+    } else {
+        let parent_segs = segs.slice(0, segs.len() - 1)
+        ensure_contained_dir(root, std.text.join(parent_segs, "/"), mut created_dirs)?
+    }
+    let leaf = segs[segs.len() - 1]
+    std.path.join(parent_abs, leaf)
+}
+
+/// Ensures owner read/write (and execute for directories) permissions so removal
+/// of read-only package-owned entries succeeds cleanly.
+pub fn ensure_removable_permissions(path: str) needs { std.sys.Fs } {
+    let Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
+    if is_symlink_or_reparse(st) {
+        return
+    }
+    if st.kind is .Dir {
+        let cur = st.mode.to_u32() & 0o7777u32
+        let needed = cur | 0o700u32
+        if cur != needed {
+            let Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return }
+            if std.sys.Fs.native_fd(fd) is .Some(_) {
+                let _ = try std.sys.set_file_mode(fd, needed)
+            }
+            let _ = try std.sys.Fs.close(move fd)
+        }
+    } else if st.kind is .File {
+        let cur = st.mode.to_u32() & 0o7777u32
+        let needed = cur | 0o600u32
+        if cur != needed {
+            let Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return }
+            if std.sys.Fs.native_fd(fd) is .Some(_) {
+                let _ = try std.sys.set_file_mode(fd, needed)
+            }
+            let _ = try std.sys.Fs.close(move fd)
+        }
+    }
+}
+
+/// Sets POSIX mode bits on an open file descriptor when supported by the active `Fs` layer.
+pub fn set_mode_on_fd(fd: std.os.Fd, mode: u32) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if std.sys.Fs.native_fd(fd) is .Some(_) {
+        std.sys.set_file_mode(fd, mode & 0o7777u32) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+}
+
+/// Sets POSIX mode bits on a regular file or directory without following symlinks.
+pub fn set_path_mode_nofollow(path: str, mode: u32) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) {
+        fail installer_err("refusing chmod on symlink $path")
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let fstat_res = try std.sys.Fs.stat_fd(fd)
+    let mode_res: Result<(), std.sys.IoError> = match fstat_res {
+        .Ok(fst) => {
+            if is_symlink_or_reparse(fst) {
+                let _ = try std.sys.Fs.close(move fd)
+                fail installer_err("refusing chmod on symlink $path")
+            }
+            if std.sys.Fs.native_fd(fd) is .Some(_) {
+                try std.sys.set_file_mode(fd, mode & 0o7777u32)
+            } else {
+                .Ok(())
+            }
+        },
+        .Err(err) => .Err(err),
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    if mode_res is .Err(err) {
+        fail vaelget.core.io_error(err)
+    }
+    if close_res is .Err(err) {
+        fail vaelget.core.io_error(err)
+    }
+}
+
+/// Atomically writes `bytes` to `dest` via a sibling exclusive temp file (`CreateNew`),
+/// setting POSIX mode `0o755` (executable) or `0o644` (non-executable) before rename.
+/// Never follows a symlink at `dest`. Returns the SHA-256 of the exact written bytes
+/// and an optional backup if an existing regular file was overwritten.
+pub fn atomic_write_bytes(
+    dest: str,
+    bytes: [u8],
+    executable: bool,
+    overwrite: bool,
+) -> AtomicWriteResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let backup: Option<OverwrittenFileBackup> = .None
+    if (try std.sys.Fs.lstat(dest)) is .Ok(st) {
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing to overwrite symlink $dest")
+        }
+        if !overwrite {
+            fail installer_err("destination already exists and overwrite=false: $dest")
+        }
+        if st.kind is .File {
+            let existing_raw = std.sys.Fs.read_regular_bounded_nofollow(dest, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let existing_bytes = std.bytes.Bytes.into_vec(move existing_raw)
+            backup = .Some(OverwrittenFileBackup {
+                path: dest.clone(),
+                bytes: existing_bytes,
+                executable: meta_is_executable(st),
+            })
+        } else {
+            fail installer_err("refusing to overwrite non-regular destination: $dest")
+        }
+    }
+
+    let parent = std.path.parent(dest) catch {
+        NotFound {} => fail installer_err("destination has no parent: $dest"),
+    }
+    let leaf = path_basename(dest)
+    let tmp_path = create_and_write_sibling_temp(parent, leaf, bytes, executable)?
+    // Rename atomically over dest; remove temp on failure.
+    std.sys.Fs.rename(tmp_path, dest) catch {
+        err => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            fail vaelget.core.io_error(err)
+        },
+    }
+    let digest = vaelget.core.sha256_hex(bytes)
+    AtomicWriteResult { sha256: digest, backup: backup }
+}
+
+/// Atomically writes `bytes` to `dest` and verifies the exact bytes match `expected_sha256`
+/// before publishing them to `dest` (no TOCTOU gap).
+pub fn atomic_write_bytes_verified(
+    dest: str,
+    bytes: [u8],
+    executable: bool,
+    overwrite: bool,
+    expected_sha256: Option<str>,
+) -> AtomicWriteResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if expected_sha256 is .Some(exp) {
+        let csum = vaelget.core.Checksum.sha256(exp)?
+        csum.verify_bytes(bytes)?
+    }
+    atomic_write_bytes(dest, bytes, executable, overwrite)?
+}
+
+/// Writes `bytes` to `root/rel` safely (creating confined parent directories, rejecting
+/// symlinks, verifying optional SHA-256 over the exact bytes written).
+pub fn write_file_confined(
+    root: str,
+    rel: str,
+    bytes: [u8],
+    executable: bool,
+    overwrite: bool,
+    expected_sha256: Option<str>,
+    mut created_dirs: Vec<str>,
+) -> (str, AtomicWriteResult) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let dest = resolve_contained_file(root, rel, mut created_dirs)?
+    let res = atomic_write_bytes_verified(dest, bytes, executable, overwrite, expected_sha256)?
+    (dest, res)
+}
+
+/// Copies a regular file from `src_root/src_rel` to `dest_root/dest_rel` without
+/// following symlinks at either end. Reads source bytes once, optionally verifies
+/// SHA-256 over those exact bytes, and atomically writes the same bytes to destination.
+pub fn copy_file_confined(
+    src_root: str,
+    src_rel: str,
+    dest_root: str,
+    dest_rel: str,
+    executable: bool,
+    overwrite: bool,
+    expected_sha256: Option<str>,
+    mut created_dirs: Vec<str>,
+) -> (str, AtomicWriteResult) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = read_source_file(src_root, .None, src_rel)?
+    if expected_sha256 is .Some(exp) {
+        let csum = vaelget.core.Checksum.sha256(exp)?
+        csum.verify_bytes(bytes.view_of())?
+    }
+    let dest = resolve_contained_file(dest_root, dest_rel, mut created_dirs)?
+    let res = atomic_write_bytes(dest, bytes.view_of(), executable, overwrite)?
+    (dest, res)
+}
+
+/// Removes a regular file at `root/rel` without following symlinks in any ancestor
+/// or at the leaf. Returns `true` if a file was removed, `false` if already absent.
+pub fn remove_file_confined(
+    root: str,
+    rel: str,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let segs = split_safe_rel_segments(rel)?
+    if segs.is_empty() {
+        fail installer_err("missing filename in remove_file_confined: $rel")
+    }
+    let cur = root.clone()
+    let i: u64 = 0
+    while i < segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let res = try std.sys.Fs.lstat(cur)
+        let Ok(st) = res else { return false }
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing symlink in remove_file_confined: $cur")
+        }
+        if i + 1 < segs.len() {
+            if !(st.kind is .Dir) {
+                return false
+            }
+        } else {
+            if !(st.kind is .File) {
+                fail installer_err("refusing non-regular file removal: $cur")
+            }
+            ensure_removable_permissions(cur)
+            std.sys.Fs.remove(cur) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Verifies the regular file at `path` matches `expected_sha256` without following symlinks.
+pub fn verify_file_sha256(path: str, expected_sha256: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let csum = vaelget.core.Checksum.sha256(expected_sha256)?
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail installer_err("refusing checksum verification on non-regular path: $path")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFINED_FILE_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    csum.verify_bytes(raw.view_of())?
+}
+
+priv fn create_and_write_sibling_temp(
+    parent: str,
+    leaf: str,
+    bytes: [u8],
+    executable: bool,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let mode = if executable { MODE_EXEC_DEFAULT } else { MODE_FILE_DEFAULT }
+    let attempt: u64 = 0
+    loop {
+        let nonce = seed + attempt
+        let tmp_name = ".vaelget-tmp-$pid-$nonce"
+        let tmp_path = std.path.join(parent, tmp_name)
+        let opened = try std.sys.Fs.open(tmp_path, .CreateNew)
+        match opened {
+            .Ok(fd) => {
+                let wres = try std.sys.Fs.write_all(fd, bytes)
+                let mres: Result<(), std.sys.IoError> = if wres.is_ok() && std.sys.Fs.native_fd(fd) is .Some(_) {
+                    try std.sys.set_file_mode(fd, mode)
+                } else {
+                    .Ok(())
+                }
+                let cres = try std.sys.Fs.close(move fd)
+                if wres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                    fail vaelget.core.io_error(err)
+                }
+                if mres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                    fail vaelget.core.io_error(err)
+                }
+                if cres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                    fail vaelget.core.io_error(err)
+                }
+                return tmp_path
+            },
+            .Err(err) => {
+                if attempt >= 128 || !(err.kind is .Exists) {
+                    fail vaelget.core.io_error(err)
+                }
+                attempt += 1
+            },
+        }
+    }
+    fail installer_err("exhausted temporary file attempts in $parent")
+}
+
+// ----- Symlink target validation & ephemeral symlinks -----
+
+/// Validates a relative file symlink target anchored at `rel_dest` inside a
+/// contained root, returning the normalized relative target path within that root.
+pub fn validate_and_resolve_symlink_target(rel_dest: str, link_target: str) -> str fails { vaelget.core.CoreError } {
+    if link_target.is_empty() || link_target.len() > 512 {
+        fail archive_err("invalid symlink target length: \"$link_target\"")
+    }
+    if str_has_control(link_target) {
+        fail archive_err("symlink target contains control character")
+    }
+    if link_target.starts_with("/")
+        || link_target.starts_with("\\")
+        || link_target.ends_with("/")
+        || link_target.contains("\\")
+        || link_target.contains(":")
+    {
+        fail archive_err("symlink target must be a relative POSIX file path: \"$link_target\"")
+    }
+    let dest_segs = split_safe_rel_segments(rel_dest)?
+    if dest_segs.is_empty() {
+        fail archive_err("invalid symlink destination name")
+    }
+    let dest_name = dest_segs[dest_segs.len() - 1]
+    if dest_name.is_empty() || dest_name == "." || dest_name == ".." {
+        fail archive_err("invalid symlink destination name")
+    }
+    let stack: Vec<str> = []
+    if dest_segs.len() > 1 {
+        for i in 0..dest_segs.len() - 1 {
+            stack.push(dest_segs[i].clone())
+        }
+    }
+    for seg in link_target.split("/") {
+        if seg.is_empty() {
+            fail archive_err("symlink target contains empty path segment: \"$link_target\"")
+        }
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.is_empty() {
+                fail archive_err("symlink target escapes root: \"$link_target\"")
+            }
+            let _ = stack.pop() catch {
+                NotFound {} => fail archive_err("symlink target escapes root: \"$link_target\""),
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    if stack.is_empty() {
+        fail archive_err("symlink target resolves to root directory: \"$link_target\"")
+    }
+    vaelget.core.validate_relative_path(std.text.join(stack, "/"))?
+}
+
+/// Writes a validated relative symlink into an ephemeral directory (`staging` or `tmp`).
+pub fn write_ephemeral_symlink(
+    root: str,
+    rel: str,
+    target: str,
+    overwrite: bool,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let created: Vec<str> = []
+    let abs = resolve_contained_symlink_dest(root, rel, mut created)?
+    if (try std.sys.Fs.lstat(abs)) is .Ok(st) {
+        if !is_symlink_or_reparse(st) && st.kind is .Dir {
+            fail installer_err("cannot replace directory with symlink: $abs")
+        }
+        if !overwrite {
+            fail installer_err("destination already exists and overwrite=false: $abs")
+        }
+        std.sys.Fs.remove(abs) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+    std.sys.Fs.symlink(target, abs) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+// ----- SourceRef reading & directory walking -----
+
+/// Resolves a `SourceRef` against `staging_dir` or `tmp_dir` and returns `(base_dir, rel_path)`.
+pub fn resolve_source_base(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_src: str,
+) -> (str, str) fails { vaelget.core.CoreError } {
+    match vaelget.core.SourceRef.parse(raw_src)? {
+        .Staging { rel_path } => (staging_dir.clone(), rel_path),
+        .Tmp { rel_path } => match tmp_dir {
+            .Some(tmp) => (tmp.clone(), rel_path),
+            .None => fail installer_err("`tmp:` source used without active SafeRoot.Tmp"),
+        },
+    }
+}
+
+priv fn resolve_source_dir_base(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_dir: str,
+) -> (str, str) fails { vaelget.core.CoreError } {
+    if raw_dir == "." {
+        return (staging_dir.clone(), "")
+    }
+    if raw_dir == "tmp:." {
+        return match tmp_dir {
+            .Some(tmp) => (tmp.clone(), ""),
+            .None => fail installer_err("`tmp:` source used without active SafeRoot.Tmp"),
+        }
+    }
+    resolve_source_base(staging_dir, tmp_dir, raw_dir)?
+}
+
+/// Validates a regular source path under `staging_dir` or `tmp_dir` without crossing symlinks.
+pub fn resolve_source_path(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_src: str,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_src)?
+    let candidate = std.path.join(base, rel)
+    verify_no_symlinks_path(.Some(base), candidate)?
+    candidate
+}
+
+/// Resolves a `SourceRef` against `staging_dir` or `tmp_dir` and reads the regular file bytes
+/// without following any symlinks along the path or at the leaf.
+pub fn read_source_file(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_src: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (base, rel) = resolve_source_base(staging_dir, tmp_dir, raw_src)?
+    let segs = split_safe_rel_segments(rel)?
+    let cur = base.clone()
+    for seg in segs {
+        cur = std.path.join(cur, seg)
+        let st = std.sys.Fs.lstat(cur) catch {
+            err => fail installer_err("missing source entry $rel: ${std.text.show(err)}"),
+        }
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing symlink in source: $cur")
+        }
+    }
+    let st = std.sys.Fs.lstat(cur) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if !(st.kind is .File) {
+        fail installer_err("source path $rel is not a regular file")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(cur, MAX_CONFINED_FILE_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Resolves a source directory and collects regular files, rejecting any symlinks.
+pub fn collect_source_dir(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_dir: str,
+) -> Vec<CollectedSourceFile> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let collected = collect_source_dir_with_symlinks(staging_dir, tmp_dir, raw_dir, false)?
+    collected.files
+}
+
+/// Resolves a source directory (`<rel>`, `"."`, `tmp:<rel>`, or `"tmp:."`) and collects
+/// regular files and (when `allow_relative_symlinks` is `true`) validated relative file symlinks.
+pub fn collect_source_dir_with_symlinks(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    raw_dir: str,
+    allow_relative_symlinks: bool,
+) -> CollectedSourceDir needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (base, rel) = resolve_source_dir_base(staging_dir, tmp_dir, raw_dir)?
+    let root = if rel.is_empty() { base.clone() } else { std.path.join(base, rel) }
+    verify_no_symlinks_path(.Some(base), root)?
+    let st = std.sys.Fs.lstat(root) catch {
+        err => fail installer_err("missing source dir $raw_dir: ${std.text.show(err)}"),
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .Dir) {
+        fail installer_err("source $raw_dir is not a real directory")
+    }
+    let files: Vec<CollectedSourceFile> = []
+    let regular_files: Set<str> = Set.new()
+    let pending_symlinks: Vec<(str, str, str)> = []
+    walk_staging(root, "", allow_relative_symlinks, mut files, mut regular_files, mut pending_symlinks)?
+    files.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+
+    let symlinks: Vec<CollectedSourceSymlink> = []
+    for (rel_path, target, resolved) in pending_symlinks {
+        if !regular_files.contains(resolved) {
+            fail installer_err("source symlink $rel_path -> $target target \"$resolved\" is missing, a directory, or another symlink")
+        }
+        symlinks.push(CollectedSourceSymlink { rel_path: rel_path.clone(), target: target.clone() })
+    }
+    symlinks.sort_by { a, b => a.rel_path.cmp(b.rel_path) }
+    CollectedSourceDir { files: files, symlinks: symlinks }
+}
+
+priv fn walk_staging(
+    abs_dir: str,
+    rel_prefix: str,
+    allow_relative_symlinks: bool,
+    mut files: Vec<CollectedSourceFile>,
+    mut regular_files: Set<str>,
+    mut pending_symlinks: Vec<(str, str, str)>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let name = entry.name
+        let path = std.path.join(abs_dir, name)
+        let st = std.sys.Fs.lstat(path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        let next_rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        if st.kind is .Symlink {
+            if !allow_relative_symlinks {
+                fail installer_err("refusing symlink inside source directory: $path")
+            }
+            let target = std.sys.Fs.read_link(path) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let resolved = validate_and_resolve_symlink_target(next_rel, target)?
+            pending_symlinks.push((next_rel, target, resolved))
+            continue
+        }
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing reparse point inside source directory: $path")
+        }
+        if st.kind is .Dir {
+            walk_staging(path, next_rel, allow_relative_symlinks, mut files, mut regular_files, mut pending_symlinks)?
+        } else if st.kind is .File {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let bytes = std.bytes.Bytes.into_vec(move raw)
+            let _ = regular_files.insert(next_rel.clone())
+            files.push(CollectedSourceFile {
+                rel_path: next_rel,
+                bytes: bytes,
+                executable: meta_is_executable(st),
+            })
+        }
+    }
+}
+
+// ----- Shared crate-private string & path utilities -----
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn installer_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Installer { message: message.clone() }
+}
+
+priv fn archive_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Archive { message: message.clone() }
+}
+
+priv fn unsupported_err(op: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Unsupported { op: op.clone() }
+}
+
+priv fn str_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_prefix_or_self(s: str, prefix: str) -> str {
+    match strip_prefix_opt(s, prefix) {
+        .Some(rest) => rest,
+        .None => s.clone(),
+    }
+}
+
+priv fn strip_suffix_opt(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(idx) => path[idx + 1..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn path_extension_lower(path: str) -> Option<str> {
+    let base = path_basename(path)
+    let dot: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(idx) if idx + 1 < base.len() => .Some(ascii_lower(base[idx + 1..base.len()].clone())),
+        _ => .None,
+    }
+}
+
+priv fn trim_trailing_byte(s: str, target: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == target {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn xml_escape(input: str) -> str {
+    input
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+}
+
+priv fn posix_single_quote(raw: str) -> str {
+    let escaped = raw.replace("'", "'\"'\"'")
+    "'$escaped'"
+}
+
+priv fn two_digit(n: u8) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

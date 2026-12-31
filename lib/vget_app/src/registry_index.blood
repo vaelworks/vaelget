@@ -1,0 +1,1169 @@
+namespace vaelget.vget_app;
+
+pub const MAX_CRAWL_DEPTH: u64 = 16
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576
+pub const MAX_PUBKEY_FILE_BYTES: u64 = 16_384
+
+/// Checks whether `path` is a real (non-symlink) directory.
+pub fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether `path` is a real (non-symlink) regular file.
+pub fn is_real_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether `path` exists as a directory (following symlinks for user-passed roots).
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    match try std.sys.Fs.stat_follow_os(os_path) {
+        .Ok(st) => st.kind == .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// Checks whether `path` exists as a regular file (following symlinks for explicit CLI inputs).
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let os_path = std.path.OsPath.from_str(path)
+    match try std.sys.Fs.stat_follow_os(os_path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Ensures the parent directory of `path` exists.
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parent = std.path.parent(path) catch {
+        NotFound {} => return,
+    }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+}
+
+/// Returns the parent directory of `path`, or `"."` when none exists.
+pub fn dirname_or_dot(path: str) -> str {
+    let parent = std.path.parent(path) catch {
+        NotFound {} => return ".",
+    }
+    if parent.is_empty() { "." } else { parent }
+}
+
+/// Returns the filename stem of `path` (dropping the last `.ext` if present).
+pub fn path_file_stem(path: str) -> Option<str> {
+    let name = std.path.file_name(path) catch {
+        NotFound {} => return .None,
+    }
+    if name.is_empty() {
+        return .None
+    }
+    let ext = std.path.extension(name) catch {
+        NotFound {} => return .Some(name),
+    }
+    if ext.is_empty() || ext.len() + 1 >= name.len() {
+        return .Some(name)
+    }
+    .Some(name[0..name.len() - ext.len() - 1].clone())
+}
+
+/// Returns the lowercase extension of `path` (without leading `.`), or `""`.
+pub fn path_ext_lower(path: str) -> str {
+    let ext = std.path.extension(path) catch {
+        NotFound {} => return "",
+    }
+    std.text.ascii_lower_str(ext)
+}
+
+/// Reads a regular non-symlink UTF-8 file up to `max_bytes`.
+pub fn read_text_bounded_nofollow(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed {} => fail vaelget.core.CoreError.Manifest {
+            message: "file '$path' is not valid UTF-8",
+        },
+    }
+}
+
+/// Reads a regular UTF-8 file up to `max_bytes` (for CLI-supplied input paths).
+pub fn read_text_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) catch {
+        std.Malformed {} => fail vaelget.core.CoreError.Manifest {
+            message: "file '$path' is not valid UTF-8",
+        },
+    }
+}
+
+/// Resolves `path` to an absolute path without failing on missing leaf segments.
+pub fn abs_path(path: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(path) catch {
+        _ => {
+            if std.path.is_abs(path) {
+                std.path.normalize(path)
+            } else {
+                let cwd = std.path.resolve(".") catch {
+                    _ => return path.clone(),
+                }
+                std.path.normalize(std.path.join(cwd, path))
+            }
+        },
+    }
+}
+
+/// Parses `--var KEY=VALUE` pairs into an insertion-ordered map.
+pub fn parse_var_pairs(raw_vars: [str]) -> std.OrderedMap<str, str> fails { vaelget.core.CoreError } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for entry in raw_vars {
+        let pos = entry.find("=") catch {
+            NotFound {} => fail vaelget.core.CoreError.Manifest {
+                message: "invalid --var '$entry': expected KEY=VALUE",
+            },
+        }
+        let key = entry[0..pos].trim()
+        if key.is_empty() {
+            fail vaelget.core.CoreError.Manifest {
+                message: "invalid --var: key cannot be empty",
+            }
+        }
+        let val = entry[pos + 1..entry.len()].clone()
+        out.insert(key, val)
+    }
+    out
+}
+
+/// Parses `id@version` into `(base, Some(version))`, or `(spec, None)`.
+pub fn split_package_ref(spec: str) -> (str, Option<str>) {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < spec.len() {
+        if spec.byte(i) == '@' {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    if idx is .Some(pos) {
+        if pos > 0 && pos + 1 < spec.len() {
+            return (spec[0..pos].clone(), .Some(spec[pos + 1..spec.len()].clone()))
+        }
+    }
+    (spec.clone(), .None)
+}
+
+/// Converts an optional version string into a normalized SemVer requirement string.
+pub fn version_req_from_spec(version: Option<str>) -> Option<str> fails { vaelget.core.CoreError } {
+    let .Some(raw) = version else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "latest" || trimmed == "*" {
+        return .None
+    }
+    if (try semver.Version.parse(trimmed)).is_ok() {
+        return .Some("=$trimmed")
+    }
+    if (try semver.VersionReq.parse(trimmed)).is_ok() {
+        return .Some(trimmed.clone())
+    }
+    fail vaelget.core.CoreError.Manifest {
+        message: "invalid version requirement '$raw'",
+    }
+}
+
+/// Parses public keys from inline `vaelget-ed25519:...` strings or regular `.pub` files.
+pub fn parse_public_keys(values: [str]) -> Vec<vaelget.core.VerifyingKey> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.VerifyingKey> = []
+    for value in values {
+        if value.starts_with("vaelget-ed25519:") || value.starts_with("ed25519:") {
+            out.push(vaelget.core.VerifyingKey.parse(value)?)
+        } else {
+            let st = std.sys.Fs.lstat(value) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if path_ext_lower(value) != "pub" || st.kind != .File || st.len > MAX_PUBKEY_FILE_BYTES {
+                fail vaelget.core.CoreError.Archive {
+                    message: "public key must be a regular non-symlink .pub file",
+                }
+            }
+            let raw = read_text_bounded_nofollow(value, MAX_PUBKEY_FILE_BYTES)?
+            out.push(vaelget.core.VerifyingKey.parse(raw.trim())?)
+        }
+    }
+    out
+}
+
+/// Returns `true` when `path` carries a package or manifest extension.
+pub fn is_package_artifact(path: str) -> bool {
+    match path_ext_lower(path) {
+        "vpkg" | "toml" | "yaml" | "yml" | "json" => true,
+        _ => false,
+    }
+}
+
+/// Returns whether environment disables the built-in official feed.
+pub fn env_disables_default_feed() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("VAELGET_DISABLE_DEFAULT_FEED") {
+        .Some(v) => {
+            let lower = std.text.ascii_lower_str(v.trim())
+            lower == "1" || lower == "true"
+        },
+        .None => false,
+    }
+}
+
+/// Resolves a feed spec against `cfg` and default-feed policy.
+pub fn resolve_feed_spec(
+    cfg: vaelget.config.VaelgetConfig,
+    explicit: Option<str>,
+    no_default_source: bool,
+) -> Option<vaelget.config.ResolvedFeed> needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let allow_default = !no_default_source && !env_disables_default_feed()
+    cfg.resolve_feed(explicit, allow_default)?
+}
+
+/// Resolves an optional feed for CLI options.
+pub fn resolve_feed_optional(
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    explicit: Option<str>,
+) -> Option<vaelget.config.ResolvedFeed> needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let spec: Option<str> = match explicit {
+        .Some(s) => .Some(s.clone()),
+        .None => opts.registry,
+    }
+    resolve_feed_spec(cfg, spec, opts.no_default_source)?
+}
+
+/// Resolves a required feed for CLI options.
+pub fn resolve_active_feed(
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    explicit: Option<str>,
+) -> vaelget.config.ResolvedFeed needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let .Some(feed) = resolve_feed_optional(opts, cfg, explicit)? else {
+        fail vaelget.core.CoreError.Registry {
+            message: "no package feed selected: pass --registry <path|name|url> or configure a default source",
+        }
+    }
+    feed
+}
+
+/// Opens a `ResolvedFeed` and enforces feed signature trust verification.
+pub fn open_resolved_feed(
+    feed: vaelget.config.ResolvedFeed,
+    cli_feed_pubkeys: [str],
+    cfg: vaelget.config.VaelgetConfig,
+) -> vaelget.registry.RegistryClient needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let client = vaelget.registry.RegistryClient.open(feed.location)?
+    let trusted = cfg.trust.keys_for_feed(feed.location, feed.name)?
+    for k in parse_public_keys(feed.public_keys.view_of())? {
+        trusted.push(k.clone())
+    }
+    for k in parse_public_keys(cli_feed_pubkeys)? {
+        trusted.push(k.clone())
+    }
+    let require_sig = feed.require_signed || !trusted.is_empty()
+    client.verify_client_trust(trusted, require_sig)?
+    client
+}
+
+/// Opens the configured/selected feed for `opts`.
+pub fn open_configured_feed(
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    explicit: Option<str>,
+) -> vaelget.registry.RegistryClient needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let feed = resolve_active_feed(opts, cfg, explicit)?
+    open_resolved_feed(feed, opts.source_pubkeys.view_of(), cfg)?
+}
+
+/// Resolves a package reference or alias against a registry client.
+pub fn lookup_package_ref(
+    client: vaelget.registry.RegistryClient,
+    spec: str,
+) -> (vaelget.core.PackageId, Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let (base, ver) = split_package_ref(spec)
+    let id = client.resolve_ref(base)?
+    let req = version_req_from_spec(ver)?
+    (id, req)
+}
+
+/// Attaches conventional `bin/`, `files/`, and `scripts/` directories if present under `base_dir`.
+pub fn attach_default_dirs(
+    mut builder: vaelget.vpkg.VpkgBuilder,
+    base_dir: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bin_dir = std.path.join(base_dir, "bin")
+    if is_real_dir(bin_dir) {
+        builder.add_bins_dir(bin_dir)?
+    }
+    let files_dir = std.path.join(base_dir, "files")
+    if is_real_dir(files_dir) {
+        builder.add_dir(files_dir)?
+    }
+    let scripts_dir = std.path.join(base_dir, "scripts")
+    if is_real_dir(scripts_dir) {
+        builder.add_scripts_dir(scripts_dir)?
+    }
+}
+
+priv fn resolve_safe_bundle_path(
+    base_dir: str,
+    rel: str,
+    expect_dir: bool,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let safe_rel = vaelget.core.validate_relative_path(rel)?
+    let parts = safe_rel.split("/")
+    let cur = base_dir.clone()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        cur = std.path.join(cur, part)
+        let st = std.sys.Fs.lstat(cur) catch {
+            err => fail vaelget.core.CoreError.Archive {
+                message: "bundle path '$cur' cannot be accessed: ${err}",
+            },
+        }
+        if st.kind == .Symlink {
+            fail vaelget.core.CoreError.Archive {
+                message: "refusing symlink in bundle path: $cur",
+            }
+        }
+    }
+    let leaf = std.sys.Fs.lstat(cur) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if expect_dir && leaf.kind != .Dir {
+        fail vaelget.core.CoreError.Archive {
+            message: "expected directory for bundle path '$cur'",
+        }
+    }
+    if !expect_dir && leaf.kind != .File {
+        fail vaelget.core.CoreError.Archive {
+            message: "expected regular file for bundle path '$cur'",
+        }
+    }
+    cur
+}
+
+/// Builds a `.vpkg` archive for one evaluated bundle entry.
+pub fn build_bundle_vpkg(
+    base_dir: str,
+    entry: vaelget.script.BundlePackageEntry,
+    out_path: str,
+) -> vaelget.vpkg.VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let builder = vaelget.vpkg.VpkgBuilder.from_manifest_json(entry.manifest)?
+    if entry.bin_dir is .Some(dir_rel) {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?
+        builder.add_bins_dir(resolved)?
+    }
+    if entry.files_dir is .Some(dir_rel) {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?
+        builder.add_dir(resolved)?
+    }
+    if entry.scripts_dir is .Some(dir_rel) {
+        let resolved = resolve_safe_bundle_path(base_dir, dir_rel, true)?
+        builder.add_scripts_dir(resolved)?
+    }
+    for mapping in entry.bins {
+        let src_path = resolve_safe_bundle_path(base_dir, mapping.src, false)?
+        let dest_rel = match mapping.dest {
+            .Some(d) => d.clone(),
+            .None => std.path.file_name(mapping.src) catch {
+                NotFound {} => fail vaelget.core.CoreError.Archive {
+                    message: "invalid binary filename '${mapping.src}'",
+                },
+            },
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(src_path, vaelget.vpkg.MAX_VPKG_FILE_BYTES) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        builder.add_bin(dest_rel, bytes.view_of())?
+    }
+    for mapping in entry.files {
+        let src_path = resolve_safe_bundle_path(base_dir, mapping.src, false)?
+        let dest_rel = match mapping.dest {
+            .Some(d) => d.clone(),
+            .None => {
+                if mapping.src.starts_with("files/") {
+                    mapping.src[6..mapping.src.len()].clone()
+                } else {
+                    mapping.src.clone()
+                }
+            },
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(src_path, vaelget.vpkg.MAX_VPKG_FILE_BYTES) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        builder.add_file(dest_rel, bytes.view_of(), mapping.executable)?
+    }
+    for mapping in entry.scripts {
+        let src_path = resolve_safe_bundle_path(base_dir, mapping.src, false)?
+        let dest_rel = match mapping.dest {
+            .Some(d) => d.clone(),
+            .None => std.path.file_name(mapping.src) catch {
+                NotFound {} => fail vaelget.core.CoreError.Archive {
+                    message: "invalid script filename '${mapping.src}'",
+                },
+            },
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(src_path, vaelget.vpkg.MAX_VPKG_FILE_BYTES) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        builder.add_script(dest_rel, bytes.view_of())?
+    }
+    builder.write_to_file(out_path)?
+}
+
+/// Configuration options for `vget registry index`.
+pub struct RegistryIndexOptions {
+    pub source: str,
+    pub out: str,
+    pub name: str,
+    pub base_url: Option<str>,
+    pub force: bool,
+    pub vars: std.OrderedMap<str, str>,
+    pub sign_key: Option<vaelget.core.SigningKeyPair>,
+    pub sign_packages: bool,
+    pub expires_in_secs: Option<u64>,
+    pub aliases_file: Option<str>,
+}
+
+/// Summary of one package version processed by the crawler.
+@derive(Eq, Show)
+pub struct IndexedPackageRecord {
+    pub id: str,
+    pub version: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub artifact: str,
+    pub sha256: str,
+    pub source: str,
+}
+
+/// Record of a package whose catalog `latest` version changed during indexing.
+@derive(Eq, Show)
+pub struct LatestUpdateRecord {
+    pub id: str,
+    pub latest: str,
+}
+
+/// Summary of an entry skipped during directory crawling.
+@derive(Eq, Show)
+pub struct SkippedCrawlEntry {
+    pub path: str,
+    pub reason: str,
+}
+
+/// Complete report emitted by `vget registry index`.
+@derive(Eq, Show)
+pub struct RegistryIndexReport {
+    pub feed: str,
+    pub indexed: Vec<IndexedPackageRecord>,
+    pub unchanged: Vec<IndexedPackageRecord>,
+    pub latest_updated: Vec<LatestUpdateRecord>,
+    pub skipped: Vec<SkippedCrawlEntry>,
+    pub snapshot_version: u64,
+    pub catalog_sha256: str,
+    pub aliases_updated: bool,
+    pub signed: bool,
+    pub expires_at: Option<str>,
+}
+
+/// Serializes a `RegistryIndexReport` as pretty JSON.
+pub fn index_report_to_json(rep: RegistryIndexReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("feed", rep.feed)
+    w.key("indexed")
+    write_indexed_records(mut w, rep.indexed.view_of())
+    w.key("unchanged")
+    write_indexed_records(mut w, rep.unchanged.view_of())
+    w.key("latest_updated")
+    w.begin_array()
+    for u in rep.latest_updated {
+        w.begin_object()
+        w.field_str("id", u.id)
+        w.field_str("latest", u.latest)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("skipped")
+    w.begin_array()
+    for sk in rep.skipped {
+        w.begin_object()
+        w.field_str("path", sk.path)
+        w.field_str("reason", sk.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("snapshot_version", rep.snapshot_version)
+    w.field_str("catalog_sha256", rep.catalog_sha256)
+    w.field_bool("aliases_updated", rep.aliases_updated)
+    w.field_bool("signed", rep.signed)
+    match rep.expires_at {
+        .Some(exp) => w.field_str("expires_at", exp),
+        .None => w.field_null("expires_at"),
+    }
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+priv fn write_indexed_records(mut w: std.json.Writer, records: [IndexedPackageRecord]) {
+    w.begin_array()
+    for r in records {
+        w.begin_object()
+        w.field_str("id", r.id)
+        w.field_str("version", r.version)
+        w.field_str("kind", r.kind.as_str())
+        w.field_str("artifact", r.artifact)
+        w.field_str("sha256", r.sha256)
+        w.field_str("source", r.source)
+        w.end_object()
+    }
+    w.end_array()
+}
+
+/// Formats search matches for human readers.
+pub fn format_search_results(matches: [vaelget.registry.SearchMatch], level: ColorLevel) -> str {
+    if matches.is_empty() {
+        return "no matching packages found\n"
+    }
+    let lines: Vec<str> = []
+    for m in matches {
+        let e = m.entry
+        let desc = match e.description {
+            .Some(d) => " — ${sanitize_terminal_text(d)}",
+            .None => "",
+        }
+        let alias_note = match m.matched_alias {
+            .Some(a) => " [alias: ${sanitize_terminal_text(a.as_str())}]",
+            .None => "",
+        }
+        let id = paint(level, .Brand, sanitize_terminal_text(e.id.as_str()), true)
+        let ver = paint(level, .Version, sanitize_terminal_text(e.latest_version), false)
+        lines.push("$id $ver (${e.kind.as_str()})$alias_note$desc")
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+/// Formats a `PackageIndex` as human-readable info output.
+pub fn format_package_info(info: vaelget.registry.PackageIndex, level: ColorLevel) -> str {
+    let lines: Vec<str> = []
+    lines.push("${paint(level, .Brand, sanitize_terminal_text(info.id.as_str()), true)} (${sanitize_terminal_text(info.name)})")
+    if info.description is .Some(d) {
+        lines.push("  ${sanitize_terminal_text(d)}")
+    }
+    if !info.tags.is_empty() {
+        let tag_strs: Vec<str> = []
+        for t in info.tags {
+            tag_strs.push(sanitize_terminal_text(t.as_str()))
+        }
+        lines.push("  tags: ${std.text.join(tag_strs, ", ")}")
+    }
+    lines.push("  versions (${info.versions.len()}):")
+    for v in info.versions {
+        let yank = if v.yanked { " ${paint(level, .Danger, "[yanked]", true)}" } else { "" }
+        lines.push("    ${paint(level, .Version, sanitize_terminal_text(v.version), false)} (${v.kind.as_str()}) sha256=${v.sha256}$yank")
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+/// Serializes a `PackageIndex` as pretty JSON.
+pub fn package_index_to_json(info: vaelget.registry.PackageIndex) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", info.id.as_str())
+    w.field_str("name", info.name)
+    match info.description {
+        .Some(d) => w.field_str("description", d),
+        .None => w.field_null("description"),
+    }
+    w.key("tags")
+    w.begin_array()
+    for t in info.tags {
+        w.str(t.as_str())
+    }
+    w.end_array()
+    w.key("versions")
+    w.begin_array()
+    for v in info.versions {
+        w.begin_object()
+        w.field_str("version", v.version)
+        w.field_str("kind", v.kind.as_str())
+        w.field_str("sha256", v.sha256)
+        w.field_str("artifact", v.artifact)
+        w.field_bool("yanked", v.yanked)
+        w.key("targets")
+        w.begin_array()
+        for tgt in v.targets {
+            w.str(tgt.to_str())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    pretty_json(w.finish())
+}
+
+/// Serializes `SearchMatch` entries as pretty JSON.
+pub fn search_matches_to_json(matches: [vaelget.registry.SearchMatch]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in matches {
+        let e = m.entry
+        w.begin_object()
+        w.field_str("id", e.id.as_str())
+        w.field_str("name", e.name)
+        w.field_str("kind", e.kind.as_str())
+        w.field_str("latest_version", e.latest_version)
+        match e.description {
+            .Some(d) => w.field_str("description", d),
+            .None => w.field_null("description"),
+        }
+        w.field_u64("score", m.score.to_u64())
+        match m.matched_alias {
+            .Some(a) => w.field_str("matched_alias", a.as_str()),
+            .None => w.field_null("matched_alias"),
+        }
+        w.key("tags")
+        w.begin_array()
+        for t in e.tags {
+            w.str(t.as_str())
+        }
+        w.end_array()
+        w.key("aliases")
+        w.begin_array()
+        for a in e.aliases {
+            w.str(a.as_str())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    pretty_json(w.finish())
+}
+
+priv struct CrawlState {
+    pub excluded_out: str,
+    pub indexed: Vec<IndexedPackageRecord>,
+    pub unchanged: Vec<IndexedPackageRecord>,
+    pub latest_updated: Vec<LatestUpdateRecord>,
+    pub skipped: Vec<SkippedCrawlEntry>,
+}
+
+priv fn should_skip_dir_name(name: str, has_package_entrypoint: bool) -> bool {
+    if name.starts_with(".") || name == "node_modules" || name == "target" || name == "__pycache__" {
+        return true
+    }
+    if has_package_entrypoint {
+        match name {
+            "bin" | "files" | "scripts" | "dist" | "targets" => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn is_non_package_filename(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.starts_with(".") || lower.starts_with("machine.") {
+        return true
+    }
+    match lower {
+        "feed.json" | "aliases.toml" | "aliases.json" | "registry.toml"
+        | "cargo.toml" | "package.json" | "tsconfig.json" | "deno.json"
+        | "vael.json" | "vael.jsonc" => true,
+        _ => false,
+    }
+}
+
+priv fn sorted_regular_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.kind == .File {
+            files.push(std.path.join(dir, e.name))
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn record_publish_status(
+    mut state: CrawlState,
+    id: str,
+    status: vaelget.registry.PublishStatus,
+    source: str,
+) {
+    let was_pub = status.was_published()
+    let ver = status.into_version()
+    let rec = IndexedPackageRecord {
+        id: id.clone(),
+        version: ver.version,
+        kind: ver.kind,
+        artifact: ver.artifact,
+        sha256: ver.sha256,
+        source: source.clone(),
+    }
+    if was_pub {
+        state.indexed.push(rec)
+    } else {
+        state.unchanged.push(rec)
+    }
+}
+
+priv fn publish_evaluated_manifest(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+    source_path: str,
+    manifest: vaelget.manifest.VaelManifest,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let pkg_id = manifest.package.id.as_str()
+    if manifest.package.kind == .Package {
+        let stage = std.r#test.TempDir.with_prefix("vaelget-idx-") catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        let res = try {
+            let builder = vaelget.vpkg.VpkgBuilder.from_manifest_json(manifest.clone())?
+            attach_default_dirs(mut builder, dir)?
+            let vpkg_path = std.path.join(
+                stage.path(),
+                "${manifest.package.id.file_slug()}-${manifest.package.version}.vpkg",
+            )
+            let _ = builder.write_to_file(vpkg_path)?
+            if opts.sign_packages {
+                if opts.sign_key is .Some(key) {
+                    let _ = vaelget.vpkg.sign_artifact_file(vpkg_path, key, .None)?
+                }
+            }
+            let status = vaelget.registry.publish_vpkg_idempotent(opts.out, vpkg_path, opts.force)?
+            record_publish_status(mut state, pkg_id, status, source_path)
+        }
+        let _ = try stage.close()
+        res?
+    } else {
+        let status = vaelget.registry.publish_manifest_value_idempotent(opts.out, manifest, opts.force)?
+        record_publish_status(mut state, pkg_id, status, source_path)
+    }
+}
+
+priv fn index_dir_vpkg_files(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    for path in sorted_regular_files(dir)? {
+        if path_ext_lower(path) == "vpkg" {
+            let info = vaelget.vpkg.inspect_vpkg(path)?
+            let status = vaelget.registry.publish_vpkg_idempotent(opts.out, path, opts.force)?
+            record_publish_status(mut state, info.manifest.package.id.as_str(), status, path)
+        }
+    }
+}
+
+priv fn index_standalone_manifests(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    for path in sorted_regular_files(dir)? {
+        let name = std.path.file_name(path) catch {
+            NotFound {} => continue,
+        }
+        if is_non_package_filename(name) {
+            if std.text.ascii_lower_str(name).starts_with("machine.") {
+                state.skipped.push(SkippedCrawlEntry {
+                    path: path.clone(),
+                    reason: "machine DSC profile",
+                })
+            }
+            continue
+        }
+        let fmt = vaelget.manifest.ManifestFormat.from_path(path) catch {
+            _ => continue,
+        }
+        let raw = read_text_bounded_nofollow(path, MAX_CONFIG_FILE_BYTES) catch {
+            _ => continue,
+        }
+        match try vaelget.manifest.VaelManifest.parse(raw, fmt) {
+            .Ok(m) if m.package.kind != .Package => {
+                let pkg_id = m.package.id.as_str()
+                let status = vaelget.registry.publish_manifest_value_idempotent(opts.out, m, opts.force)?
+                record_publish_status(mut state, pkg_id, status, path)
+            },
+            .Ok(_) => {
+                state.skipped.push(SkippedCrawlEntry {
+                    path: path.clone(),
+                    reason: "standalone package manifest requires vpkg.* entrypoint",
+                })
+            },
+            .Err(_) => {
+                state.skipped.push(SkippedCrawlEntry {
+                    path: path.clone(),
+                    reason: "not a VaelManifest document",
+                })
+            },
+        }
+    }
+}
+
+priv fn index_config_script(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+    cfg_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let eval = vaelget.script.eval_config_output_file(
+        cfg_path,
+        opts.vars.clone(),
+        vaelget.script.ScriptOptions.default(),
+    )?
+    match eval.kind {
+        .MachineProfile { .. } => {
+            state.skipped.push(SkippedCrawlEntry {
+                path: cfg_path.clone(),
+                reason: "machine DSC profile",
+            })
+        },
+        .Single { manifest } => {
+            publish_evaluated_manifest(opts, mut state, dir, cfg_path, manifest)?
+        },
+        .Bundle { bundle } => {
+            let latest_pkg_id: Option<vaelget.core.PackageId> = .None
+            if bundle.latest.is_some() {
+                let ids: Set<str> = Set.new()
+                for entry in bundle.packages {
+                    let _ = ids.insert(entry.manifest.package.id.as_str())
+                }
+                if ids.len() != 1 {
+                    fail vaelget.core.CoreError.Manifest {
+                        message: "bundle with explicit `latest` must contain a single package id",
+                    }
+                }
+                let first_id = bundle.packages[0].manifest.package.id.clone()
+                latest_pkg_id = .Some(first_id)
+            }
+            let stage = std.r#test.TempDir.with_prefix("vaelget-idx-bundle-") catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let res = try {
+                for entry in bundle.packages {
+                    match entry.manifest.package.kind {
+                        .Package => {
+                            let vpkg_path = std.path.join(
+                                stage.path(),
+                                "${entry.manifest.package.id.file_slug()}-${entry.manifest.package.version}.vpkg",
+                            )
+                            let _ = build_bundle_vpkg(dir, entry, vpkg_path)?
+                            if opts.sign_packages {
+                                if opts.sign_key is .Some(key) {
+                                    let _ = vaelget.vpkg.sign_artifact_file(vpkg_path, key, .None)?
+                                }
+                            }
+                            let status = vaelget.registry.publish_vpkg_idempotent(opts.out, vpkg_path, opts.force)?
+                            record_publish_status(mut state, entry.manifest.package.id.as_str(), status, cfg_path)
+                        },
+                        .External | .Meta => {
+                            let pkg_id = entry.manifest.package.id.as_str()
+                            let status = vaelget.registry.publish_manifest_value_idempotent(opts.out, entry.manifest, opts.force)?
+                            record_publish_status(mut state, pkg_id, status, cfg_path)
+                        },
+                    }
+                }
+            }
+            let _ = try stage.close()
+            res?
+            if latest_pkg_id is .Some(pkg_id) {
+                if bundle.latest is .Some(latest_ver) {
+                    if vaelget.registry.set_package_latest(opts.out, pkg_id, latest_ver)? {
+                        state.latest_updated.push(LatestUpdateRecord {
+                            id: pkg_id.as_str(),
+                            latest: latest_ver.clone(),
+                        })
+                    }
+                }
+            }
+            if bundle.meta is .Some(meta) {
+                let meta_id = meta.package.id.as_str()
+                let status = vaelget.registry.publish_manifest_value_idempotent(opts.out, meta, opts.force)?
+                record_publish_status(mut state, meta_id, status, cfg_path)
+            }
+        },
+    }
+}
+
+priv fn recurse_subdirs(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+    depth: u64,
+    has_package_entrypoint: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let children: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir && !should_skip_dir_name(e.name, has_package_entrypoint) {
+            children.push(std.path.join(dir, e.name))
+        }
+    }
+    children.sort()
+    for child in children {
+        walk_dir(opts, mut state, child, depth + 1)?
+    }
+}
+
+priv fn walk_dir(
+    opts: RegistryIndexOptions,
+    mut state: CrawlState,
+    dir: str,
+    depth: u64,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+    if depth > MAX_CRAWL_DEPTH {
+        state.skipped.push(SkippedCrawlEntry {
+            path: dir.clone(),
+            reason: "maximum crawl depth reached",
+        })
+        return
+    }
+    if abs_path(dir) == state.excluded_out {
+        return
+    }
+    if vaelget.script.find_config_script_in_dir(dir) is .Some(cfg_path) {
+        index_config_script(opts, mut state, dir, cfg_path)?
+        index_dir_vpkg_files(opts, mut state, dir)?
+        recurse_subdirs(opts, mut state, dir, depth, true)?
+        return
+    }
+    if vaelget.vpkg.discover_declarative_manifest(dir) is .Some(manifest_path) {
+        let raw = read_text_bounded_nofollow(manifest_path, MAX_CONFIG_FILE_BYTES)?
+        let fmt = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+        let manifest = vaelget.manifest.VaelManifest.parse(raw, fmt)?
+        publish_evaluated_manifest(opts, mut state, dir, manifest_path, manifest)?
+        index_dir_vpkg_files(opts, mut state, dir)?
+        recurse_subdirs(opts, mut state, dir, depth, true)?
+        return
+    }
+    index_dir_vpkg_files(opts, mut state, dir)?
+    index_standalone_manifests(opts, mut state, dir)?
+    recurse_subdirs(opts, mut state, dir, depth, false)?
+}
+
+priv fn validate_alias_entries(
+    raw: Map<str, str>,
+) -> Map<vaelget.core.PackageAlias, vaelget.core.PackageId> fails { vaelget.core.CoreError } {
+    let out: Map<vaelget.core.PackageAlias, vaelget.core.PackageId> = Map.new()
+    for k in raw.keys_view() {
+        let v = raw.get(k) catch {
+            NotFound {} => continue,
+        }
+        let alias = vaelget.core.PackageAlias.new(k)?
+        let id = vaelget.core.PackageId.new(v)?
+        if out.contains(alias) {
+            fail vaelget.core.CoreError.Registry {
+                message: "duplicate alias '${alias.as_str()}' in aliases file",
+            }
+        }
+        out.insert(alias, id)
+    }
+    out
+}
+
+priv fn parse_aliases_json(
+    raw: str,
+) -> Map<vaelget.core.PackageAlias, vaelget.core.PackageId> fails { vaelget.core.CoreError } {
+    let val = std.json.Value.parse(raw) catch {
+        err => fail vaelget.core.CoreError.Registry {
+            message: "invalid aliases JSON: ${err.format()}",
+        },
+    }
+    match val {
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0] == "aliases" {
+                match values[0] {
+                    .Object { keys: ikeys, values: ivals } => {
+                        let inner: Map<str, str> = Map.new()
+                        let i: u64 = 0
+                        while i < ikeys.len() {
+                            if inner.contains(ikeys[i]) {
+                                fail vaelget.core.CoreError.Registry {
+                                    message: "duplicate alias key '${ikeys[i]}' in aliases JSON",
+                                }
+                            }
+                            let .Some(s) = ivals[i].as_str() else {
+                                fail vaelget.core.CoreError.Registry {
+                                    message: "aliases JSON value must be a string package id",
+                                }
+                            }
+                            inner.insert(ikeys[i].clone(), s)
+                            i += 1
+                        }
+                        return validate_alias_entries(inner)?
+                    },
+                    _ => {},
+                }
+            }
+            let flat: Map<str, str> = Map.new()
+            let i: u64 = 0
+            while i < keys.len() {
+                if flat.contains(keys[i]) {
+                    fail vaelget.core.CoreError.Registry {
+                        message: "duplicate alias key '${keys[i]}' in aliases JSON",
+                    }
+                }
+                let .Some(s) = values[i].as_str() else {
+                    fail vaelget.core.CoreError.Registry {
+                        message: "aliases JSON must be a flat object of strings or {\"aliases\": {...}}",
+                    }
+                }
+                flat.insert(keys[i].clone(), s)
+                i += 1
+            }
+            validate_alias_entries(flat)?
+        },
+        _ => fail vaelget.core.CoreError.Registry {
+            message: "aliases JSON must be an object",
+        },
+    }
+}
+
+priv fn parse_aliases_toml(
+    raw: str,
+) -> Map<vaelget.core.PackageAlias, vaelget.core.PackageId> fails { vaelget.core.CoreError } {
+    let doc = toml.parse(raw) catch {
+        _ => fail vaelget.core.CoreError.Registry {
+            message: "invalid aliases TOML",
+        },
+    }
+    let toml.Value.Table { entries } = doc else {
+        fail vaelget.core.CoreError.Registry {
+            message: "aliases TOML must be a table",
+        }
+    }
+    let selected = entries
+    if entries.len() == 1 && entries[0].key == "aliases" {
+        if entries[0].value is .Table { entries: inner } {
+            selected = inner
+        }
+    }
+    let flat: Map<str, str> = Map.new()
+    for e in selected {
+        match e.value {
+            .Str { v } => flat.insert(e.key.clone(), v.clone()),
+            _ => fail vaelget.core.CoreError.Registry {
+                message: "aliases TOML entry '${e.key}' must be a string package id",
+            },
+        }
+    }
+    validate_alias_entries(flat)?
+}
+
+priv fn load_approved_aliases(
+    path: str,
+) -> Map<vaelget.core.PackageAlias, vaelget.core.PackageId> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let ext = path_ext_lower(path)
+    if ext != "toml" && ext != "json" {
+        fail vaelget.core.CoreError.Registry {
+            message: "aliases file must end in .toml or .json",
+        }
+    }
+    let raw = read_text_bounded_nofollow(path, MAX_CONFIG_FILE_BYTES)?
+    if ext == "toml" {
+        parse_aliases_toml(raw)?
+    } else {
+        parse_aliases_json(raw)?
+    }
+}
+
+/// Crawls `opts.source` deterministically and indexes discovered packages into the v2 flat feed at `opts.out`.
+pub fn index_directory_into_feed(
+    opts: RegistryIndexOptions,
+) -> RegistryIndexReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+    if !is_real_dir(opts.source) {
+        fail vaelget.core.CoreError.Registry {
+            message: "index source '${opts.source}' must be a real non-symlink directory",
+        }
+    }
+    let feed_json = std.path.join(opts.out, "feed.json")
+    let reg_toml = std.path.join(opts.out, "registry.toml")
+    if !is_file(feed_json) && !is_file(reg_toml) {
+        vaelget.registry.init_registry(opts.out, opts.name, opts.base_url)?
+    }
+    let approved_aliases: Option<Map<vaelget.core.PackageAlias, vaelget.core.PackageId>> = match opts.aliases_file {
+        .Some(p) => .Some(load_approved_aliases(p)?),
+        .None => .None,
+    }
+    let state = CrawlState {
+        excluded_out: abs_path(opts.out),
+        indexed: [],
+        unchanged: [],
+        latest_updated: [],
+        skipped: [],
+    }
+    walk_dir(opts, mut state, opts.source, 0)?
+
+    let aliases_updated = match approved_aliases {
+        .Some(map) => vaelget.registry.set_approved_aliases(opts.out, map)?,
+        .None => false,
+    }
+    let signed = match opts.sign_key {
+        .Some(key) => {
+            let _ = vaelget.registry.sign_feed(opts.out, key, opts.expires_in_secs)?
+            true
+        },
+        .None => {
+            if opts.expires_in_secs is .Some(ttl) {
+                let _ = vaelget.registry.update_feed_expiry(opts.out, ttl)?
+            }
+            false
+        },
+    }
+    let snapshot_version: u64 = 0
+    let catalog_sha256 = ""
+    let expires_at: Option<str> = .None
+    if is_file(feed_json) {
+        let raw = std.sys.Fs.read_regular_bounded(feed_json, vaelget.registry.MAX_METADATA_FILE_BYTES) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        let desc = vaelget.registry.FeedDescriptor.from_json_bytes(raw.view_of())?
+        snapshot_version = desc.snapshot_version
+        expires_at = desc.expires_at
+        if desc.flat is .Some(f) {
+            catalog_sha256 = f.catalog_sha256
+        }
+    }
+    RegistryIndexReport {
+        feed: opts.out.clone(),
+        indexed: state.indexed,
+        unchanged: state.unchanged,
+        latest_updated: state.latest_updated,
+        skipped: state.skipped,
+        snapshot_version: snapshot_version,
+        catalog_sha256: catalog_sha256,
+        aliases_updated: aliases_updated,
+        signed: signed,
+        expires_at: expires_at,
+    }
+}

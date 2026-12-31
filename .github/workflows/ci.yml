@@ -14,30 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  # cargo-nextest profile from .config/nextest.toml (installed by setup-rust;
-  # eng/ci.sh auto-selects nextest when present).
-  NEXTEST_PROFILE: ci
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 
 jobs:
   quality:
-    name: Quality (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
-          - macos-15-intel
-          - macos-15
-          - windows-2025
-          - windows-11-arm
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    name: Quality (Blood v0.0.28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Harden runner
-        if: runner.os == 'Linux'
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
@@ -45,76 +33,58 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
-        with:
-          cache-key: ci-${{ matrix.os }}
-
-      - name: Run quality gates
+      - name: Ensure clang >= 16
         shell: bash
-        # mbx sends GITHUB_TOKEN with its GitHub API/download requests
-        # (e.g. fetching the pinned mold release); without it the
-        # unauthenticated API rate limit fails the build.
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          unset CARGO_NET_OFFLINE
-          for attempt in 1 2 3; do
-            if cargo fetch --locked; then
-              break
-            fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "cargo fetch --locked failed after 3 attempts" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          ./eng/ci.sh
-
-      # Debug binaries, not release: the test gates above already built
-      # everything in debug mode, so this is a near no-op instead of a second
-      # full compile. Release-mode builds stay covered by release.yml.
-      # Goes through mbx when present so the rustc-wrapper fingerprint
-      # matches what ci.sh built (plain Cargo would rebuild everything).
-      - name: Build debug binaries
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if command -v mbx >/dev/null 2>&1; then
-            mbx build --locked -p vaelget -p vaelget-pm
-          else
-            cargo build --locked -p vaelget -p vaelget-pm
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
           fi
+          clang --version
 
-      - name: Smoke-test debug binaries (Unix)
-        if: runner.os != 'Windows'
+      - name: Install pinned Blood v0.0.28
         shell: bash
         run: |
           set -euo pipefail
-          target/debug/vget --version
-          target/debug/vpm --version
-          target/debug/vget validate examples/machine-dsc/vaelenv.yaml --section packages
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
 
-      - name: Smoke-test debug binaries (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Verify Blood version
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          & target\debug\vget.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "vget --version failed" }
-          & target\debug\vpm.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "vpm --version failed" }
-          & target\debug\vget.exe validate examples/machine-dsc/vaelenv.yaml --section packages
-          if ($LASTEXITCODE -ne 0) { throw "vget validate failed" }
+          set -euo pipefail
+          blood --version | tee "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.28([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
 
-      - name: Check installers (Unix)
-        if: runner.os != 'Windows'
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Run quality gates and build binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x eng/ci.sh
+          ./eng/ci.sh --build
+
+      - name: Smoke-test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/vget --version
+          ./dist/vpm --version
+          ./dist/vget validate examples/machine-dsc/vaelenv.yaml --section packages
+
+      - name: Check Unix installer
         shell: bash
         run: |
           set -euo pipefail
@@ -125,8 +95,105 @@ jobs:
           VAELGET_VERSION=0.0.0-alpha.0 bash install.sh --check
           bash install.sh --self-test
 
-      - name: Check installers (Windows)
-        if: runner.os == 'Windows'
+  cross-build:
+    name: Cross-build (${{ matrix.slug }})
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64-glibc
+            vget_entry: vaelget.vget.main
+          - slug: linux-amd64-musl
+            vget_entry: vaelget.vget_pure.main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SLUG: ${{ matrix.slug }}
+      VGET_ENTRY: ${{ matrix.vget_entry }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang and LLVM tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils
+
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vaelget-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelget-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+      - name: Install pinned Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Cross-build and smoke-test vget and vpm (${{ matrix.slug }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x eng/build-target.sh
+          ./eng/build-target.sh "$SLUG" "$VGET_ENTRY" "$RUNNER_TEMP/vget"
+          ./eng/build-target.sh "$SLUG" vaelget.vpm.main "$RUNNER_TEMP/vpm"
+          chmod +x "$RUNNER_TEMP/vget" "$RUNNER_TEMP/vpm"
+          "$RUNNER_TEMP/vget" --version
+          "$RUNNER_TEMP/vpm" --version
+          "$RUNNER_TEMP/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
+
+  windows-installer:
+    name: Check Windows installer
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check install.ps1
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

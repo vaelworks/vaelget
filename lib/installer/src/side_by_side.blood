@@ -1,0 +1,817 @@
+namespace vaelget.installer;
+
+/// Result returned by side-by-side multi-version installation helpers.
+@derive(Eq, Show)
+pub struct SideBySideInstallReport {
+    pub version: vaelget.core.InstalledVersion,
+    pub outcome: InstallOutcome,
+}
+
+/// Installs `source` into an isolated side-by-side directory
+/// `<vael_data_home>/installs/vpkg/<scope>/<name>/<version>/` and records it in `journal`.
+/// When `activate` is `true`, updates shared shims to point to this version.
+pub fn install_side_by_side(
+    source: PackageSource,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-sbs-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_package(source, td.path(), options)?
+        commit_compiled_side_by_side_with_project(
+            compiled,
+            td.path(),
+            bases,
+            sandbox_root,
+            .None,
+            mut journal,
+            activate,
+            force_overwrite,
+        )?
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Installs a single standalone binary side-by-side into
+/// `<installs>/<scope>/<name>/<version>/bin/<bin_name>`.
+pub fn install_binary_side_by_side(
+    bin: BinaryInstall,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    install_binary_side_by_side_with_project(
+        bin,
+        bases,
+        sandbox_root,
+        .None,
+        mut journal,
+        options,
+        activate,
+        force_overwrite,
+    )?
+}
+
+/// Installs a standalone binary side-by-side within the requested project or host scope.
+pub fn install_binary_side_by_side_with_project(
+    bin: BinaryInstall,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-sbs-bin-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_binary(bin, td.path(), options)?
+        commit_compiled_side_by_side_with_project(
+            compiled,
+            td.path(),
+            bases,
+            sandbox_root,
+            project_root,
+            mut journal,
+            activate,
+            force_overwrite,
+        )?
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Installs a standalone binary side-by-side backed by a SQLite [[vaelget.state.StateStore]].
+pub fn install_binary_side_by_side_with_store(
+    bin: BinaryInstall,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut store: vaelget.state.StateStore,
+    options: PrepareOptions,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-sbs-bin-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_binary(bin, td.path(), options)?
+        commit_compiled_side_by_side_with_store(
+            compiled,
+            td.path(),
+            bases,
+            sandbox_root,
+            project_root,
+            mut store,
+            activate,
+            force_overwrite,
+        )?
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Commits an already-prepared [[CompiledPackage]] into an isolated side-by-side slot
+/// `<installs>/<scope>/<name>/<version>/` and optionally activates its shims.
+pub fn commit_compiled_side_by_side(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    commit_compiled_side_by_side_with_project(
+        compiled,
+        staging_dir,
+        bases,
+        sandbox_root,
+        .None,
+        mut journal,
+        activate,
+        force_overwrite,
+    )?
+}
+
+/// Commits a side-by-side package into `MemoryJournal` within the requested project or host scope.
+pub fn commit_compiled_side_by_side_with_project(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let id = compiled.manifest.package.id
+    let version = compiled.manifest.package.version
+    let scope = compiled.plan.scope
+    let os = compiled.plan.target.os
+    let version_dir = vaelget.config.PlatformRoots.version_dir_with_project(
+        scope, os, bases, id, version, sandbox_root, project_root,
+    )?
+    let versioned_roots = vaelget.config.PlatformRoots.resolve_versioned_with_project(
+        scope, os, bases, id, version, sandbox_root, project_root,
+    )?
+    let install_opts = build_sbs_install_options(compiled, version_dir, scope, project_root, force_overwrite, sandbox_root.is_some())?
+    let existing = if force_overwrite {
+        journal.get_version_artifacts(id, version, scope)
+    } else {
+        []
+    }
+    let version_bin_dir = versioned_roots.get(.Bin)
+    let prev_active = match journal.get_version(id, version, scope) {
+        .Some(v) => v.active,
+        .None => false,
+    }
+    let staged = stage_plan_execution(compiled.plan, staging_dir, versioned_roots, install_opts, existing.view_of())?
+    let bins = collect_slot_bins(staged.pending.artifacts.view_of(), version_bin_dir)
+    let record = vaelget.core.InstalledVersion {
+        id: id.as_str(),
+        version: version.clone(),
+        scope: scope.as_str(),
+        kind: install_opts.package_kind.clone(),
+        source: install_opts.source_label.clone(),
+        manifest_sha256: install_opts.manifest_sha256.clone(),
+        install_dir: version_dir.clone(),
+        bins: bins,
+        active: prev_active,
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    journal.record_version(record, staged.pending.artifacts.clone()) catch {
+        err => {
+            rollback_staged(staged, install_opts)
+            fail err
+        },
+    }
+    let final_version = if activate {
+        activate_version_with_project(id, version, scope, os, bases, sandbox_root, project_root, mut journal)?
+    } else {
+        let .Some(v) = journal.get_version(id, version, scope) else {
+            fail installer_err("installed version record vanished")
+        }
+        v
+    }
+    SideBySideInstallReport {
+        version: final_version,
+        outcome: staged.outcome,
+    }
+}
+
+/// Commits a side-by-side package into a SQLite [[vaelget.state.StateStore]].
+pub fn commit_compiled_side_by_side_with_store(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut store: vaelget.state.StateStore,
+    activate: bool,
+    force_overwrite: bool,
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let id = compiled.manifest.package.id
+    let version = compiled.manifest.package.version
+    let scope = compiled.plan.scope
+    let os = compiled.plan.target.os
+    let version_dir = vaelget.config.PlatformRoots.version_dir_with_project(
+        scope, os, bases, id, version, sandbox_root, project_root,
+    )?
+    let versioned_roots = vaelget.config.PlatformRoots.resolve_versioned_with_project(
+        scope, os, bases, id, version, sandbox_root, project_root,
+    )?
+    let install_opts = build_sbs_install_options(compiled, version_dir, scope, project_root, force_overwrite, sandbox_root.is_some())?
+    let existing = if force_overwrite {
+        store.get_version_artifacts(id, version, scope)?
+    } else {
+        []
+    }
+    let version_bin_dir = versioned_roots.get(.Bin)
+    let prev_active = match store.get_version(id, version, scope)? {
+        .Some(v) => v.active,
+        .None => false,
+    }
+    let staged = stage_plan_execution(compiled.plan, staging_dir, versioned_roots, install_opts, existing.view_of())?
+    let bins = collect_slot_bins(staged.pending.artifacts.view_of(), version_bin_dir)
+    let record = vaelget.core.InstalledVersion {
+        id: id.as_str(),
+        version: version.clone(),
+        scope: scope.as_str(),
+        kind: install_opts.package_kind.clone(),
+        source: install_opts.source_label.clone(),
+        manifest_sha256: install_opts.manifest_sha256.clone(),
+        install_dir: version_dir.clone(),
+        bins: bins,
+        active: prev_active,
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    store.record_version(record, staged.pending.artifacts.clone()) catch {
+        err => {
+            rollback_staged(staged, install_opts)
+            fail err
+        },
+    }
+    let final_version = if activate {
+        activate_version_with_store(id, version, scope, os, bases, sandbox_root, project_root, mut store)?
+    } else {
+        let .Some(v) = store.get_version(id, version, scope)? else {
+            fail installer_err("installed version record vanished")
+        }
+        v
+    }
+    SideBySideInstallReport {
+        version: final_version,
+        outcome: staged.outcome,
+    }
+}
+
+/// Switches active shims in `shims_dir` / `SafeRoot.Bin` for `(id, scope)` to point to `version`,
+/// removing stale shims left by any previously active version.
+pub fn activate_version(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> vaelget.core.InstalledVersion needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    activate_version_with_project(id, version, scope, target_os, bases, sandbox_root, .None, mut journal)?
+}
+
+/// Activates a side-by-side version in `MemoryJournal` with optional project root.
+pub fn activate_version_with_project(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> vaelget.core.InstalledVersion needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let .Some(target) = journal.get_version(id, version, scope) else {
+        fail installer_err("version ${id.as_str()} $version (${scope.as_str()}) is not installed")
+    }
+    if scope == .Project {
+        journal.set_active_version(id, version, scope)?
+        let .Some(updated) = journal.get_version(id, version, scope) else {
+            fail installer_err("activated version record vanished")
+        }
+        return updated
+    }
+    let all_versions = journal.list_versions(.Some(id.clone()), .Some(scope))
+    project_active_shims_and_env(id, version, target, all_versions.view_of(), scope, target_os, bases, sandbox_root, project_root)?
+    journal.set_active_version(id, version, scope)?
+    let .Some(updated) = journal.get_version(id, version, scope) else {
+        fail installer_err("activated version record vanished")
+    }
+    updated
+}
+
+/// Activates a side-by-side version backed by a SQLite [[vaelget.state.StateStore]].
+pub fn activate_version_with_store(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut store: vaelget.state.StateStore,
+) -> vaelget.core.InstalledVersion needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let .Some(target) = store.get_version(id, version, scope)? else {
+        fail installer_err("version ${id.as_str()} $version (${scope.as_str()}) is not installed")
+    }
+    if scope == .Project {
+        store.set_active_version(id, version, scope)?
+        let .Some(updated) = store.get_version(id, version, scope)? else {
+            fail installer_err("activated version record vanished")
+        }
+        return updated
+    }
+    let all_versions = store.list_versions(.Some(id.clone()), .Some(scope))?
+    project_active_shims_and_env(id, version, target, all_versions.view_of(), scope, target_os, bases, sandbox_root, project_root)?
+    store.set_active_version(id, version, scope)?
+    let .Some(updated) = store.get_version(id, version, scope)? else {
+        fail installer_err("activated version record vanished")
+    }
+    updated
+}
+
+/// Deactivates the active side-by-side version for `(id, scope)`, removing its projected
+/// shims and env fragments without uninstalling the version slot.
+pub fn deactivate_version(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    deactivate_version_with_project(id, scope, target_os, bases, sandbox_root, .None, mut journal)?
+}
+
+/// Deactivates the active version for `(id, scope)` in `MemoryJournal`.
+pub fn deactivate_version_with_project(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let all = journal.list_versions(.Some(id.clone()), .Some(scope))
+    let active: Option<vaelget.core.InstalledVersion> = .None
+    for v in all {
+        if v.active {
+            active = .Some(v.clone())
+            break
+        }
+    }
+    let .Some(cur) = active else { return .None }
+    if scope != .Project {
+        remove_active_shims_and_env(id, cur, scope, target_os, bases, sandbox_root, project_root)?
+    }
+    // Re-record current version with active = false.
+    let artifacts = journal.get_version_artifacts(id, cur.version, scope)
+    let updated = vaelget.core.InstalledVersion {
+        id: cur.id,
+        version: cur.version.clone(),
+        scope: cur.scope,
+        kind: cur.kind,
+        source: cur.source,
+        manifest_sha256: cur.manifest_sha256,
+        install_dir: cur.install_dir,
+        bins: cur.bins,
+        active: false,
+        installed_at: cur.installed_at,
+    }
+    journal.record_version(updated, artifacts)?
+    .Some(cur.version)
+}
+
+/// Deactivates the active version for `(id, scope)` in a SQLite [[vaelget.state.StateStore]].
+pub fn deactivate_version_with_store(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut store: vaelget.state.StateStore,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let all = store.list_versions(.Some(id.clone()), .Some(scope))?
+    let active: Option<vaelget.core.InstalledVersion> = .None
+    for v in all {
+        if v.active {
+            active = .Some(v.clone())
+            break
+        }
+    }
+    let .Some(cur) = active else { return .None }
+    if scope != .Project {
+        remove_active_shims_and_env(id, cur, scope, target_os, bases, sandbox_root, project_root)?
+    }
+    let artifacts = store.get_version_artifacts(id, cur.version, scope)?
+    let updated = vaelget.core.InstalledVersion {
+        id: cur.id,
+        version: cur.version.clone(),
+        scope: cur.scope,
+        kind: cur.kind,
+        source: cur.source,
+        manifest_sha256: cur.manifest_sha256,
+        install_dir: cur.install_dir,
+        bins: cur.bins,
+        active: false,
+        installed_at: cur.installed_at,
+    }
+    store.record_version(updated, artifacts)?
+    .Some(cur.version)
+}
+
+/// Uninstalls a single side-by-side version from `MemoryJournal`. If it was active,
+/// removes its shims and activates the highest remaining SemVer version.
+pub fn uninstall_version(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    uninstall_version_with_project(id, version, scope, target_os, bases, sandbox_root, .None, mut journal)?
+}
+
+/// Uninstalls a side-by-side version from `MemoryJournal` with optional project root.
+pub fn uninstall_version_with_project(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut journal: vaelget.core.MemoryJournal,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let .Some(target) = journal.get_version(id, version, scope) else {
+        fail installer_err("version ${id.as_str()} $version (${scope.as_str()}) is not installed")
+    }
+    let artifacts = journal.get_version_artifacts(id, version, scope)
+    let removed = cleanup_side_by_side_slot(target, artifacts.view_of(), scope, project_root)?
+    journal.remove_version(id, version, scope)
+
+    if target.active {
+        if scope != .Project {
+            let shim_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?
+            for b in target.bins {
+                remove_shim_file(shim_dir, b, target_os)?
+            }
+        }
+        let remaining = journal.list_versions(.Some(id.clone()), .Some(scope))
+        remaining.sort_by { a, b => compare_versions(b.version, a.version) }
+        if !remaining.is_empty() {
+            let _ = activate_version_with_project(id, remaining[0].version, scope, target_os, bases, sandbox_root, project_root, mut journal)?
+        } else if scope != .Project {
+            remove_projected_env_files(id, scope, target_os, bases, sandbox_root, project_root)?
+        }
+    }
+    removed
+}
+
+/// Uninstalls a side-by-side version from a SQLite [[vaelget.state.StateStore]].
+pub fn uninstall_version_with_store(
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+    mut store: vaelget.state.StateStore,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let .Some(target) = store.get_version(id, version, scope)? else {
+        fail installer_err("version ${id.as_str()} $version (${scope.as_str()}) is not installed")
+    }
+    let artifacts = store.get_version_artifacts(id, version, scope)?
+    let removed = cleanup_side_by_side_slot(target, artifacts.view_of(), scope, project_root)?
+    store.remove_version(id, version, scope)?
+
+    if target.active {
+        if scope != .Project {
+            let shim_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?
+            for b in target.bins {
+                remove_shim_file(shim_dir, b, target_os)?
+            }
+        }
+        let remaining = store.list_versions(.Some(id.clone()), .Some(scope))?
+        remaining.sort_by { a, b => compare_versions(b.version, a.version) }
+        if !remaining.is_empty() {
+            let _ = activate_version_with_store(id, remaining[0].version, scope, target_os, bases, sandbox_root, project_root, mut store)?
+        } else if scope != .Project {
+            remove_projected_env_files(id, scope, target_os, bases, sandbox_root, project_root)?
+        }
+    }
+    removed
+}
+
+// ----- Private side-by-side helpers -----
+
+priv fn build_sbs_install_options(
+    compiled: CompiledPackage,
+    version_dir: str,
+    scope: vaelget.core.InstallScope,
+    project_root: Option<str>,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOptions needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let opts = compiled.install_options(force_overwrite, sandboxed)
+    if scope == .Project || scope == .User {
+        opts.allow_identical_existing = true
+        opts.shared_slot_dir = .Some(version_dir.clone())
+        opts.shared_slot_owner = .Some(slot_owner_key(scope, project_root)?)
+    }
+    opts
+}
+
+priv fn collect_slot_bins(
+    artifacts: [vaelget.core.InstalledArtifact],
+    version_bin_dir: str,
+) -> Vec<str> {
+    let bins: Vec<str> = []
+    let norm_bin_dir = vaelget.env.normalize_lexical(version_bin_dir)
+    for art in artifacts {
+        if art.kind == "bin" && !is_shim_metadata(art.metadata_json) {
+            if (try std.path.parent(art.path)) is .Ok(parent) {
+                if vaelget.env.normalize_lexical(parent) == norm_bin_dir {
+                    let fname = path_basename(art.path)
+                    if !bins.contains(fname) {
+                        bins.push(fname)
+                    }
+                }
+            }
+        }
+    }
+    bins
+}
+
+priv fn project_active_shims_and_env(
+    id: vaelget.core.PackageId,
+    version: str,
+    target: vaelget.core.InstalledVersion,
+    all_versions: [vaelget.core.InstalledVersion],
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let expected_dir = vaelget.config.PlatformRoots.version_dir_with_project(
+        scope, target_os, bases, id, version, sandbox_root, project_root,
+    )?
+    if vaelget.env.normalize_lexical(target.install_dir) != vaelget.env.normalize_lexical(expected_dir) {
+        fail installer_err("journal install_dir for ${id.as_str()}@$version does not match canonical slot")
+    }
+    let anchor = resolve_sbs_anchor(scope, target_os, bases, sandbox_root, project_root)?
+    let shim_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?
+
+    let target_bins: Set<str> = Set.new()
+    for b in target.bins {
+        let _ = target_bins.insert(b.clone())
+    }
+    for old in all_versions {
+        if old.active && old.version != version {
+            for old_bin in old.bins {
+                if !target_bins.contains(old_bin) {
+                    remove_shim_file(shim_dir, old_bin, target_os)?
+                }
+            }
+        }
+    }
+
+    let created_dirs: Vec<str> = []
+    let version_bin_dir = std.path.join(target.install_dir, "bin")
+    verify_no_symlinks_from_anchor(anchor, version_bin_dir)?
+    for bin_name in target.bins {
+        let safe_bin = vaelget.core.validate_filename(bin_name)?
+        let target_exe = std.path.join(version_bin_dir, safe_bin)
+        write_version_shim(shim_dir, safe_bin, target_exe, target_os, mut created_dirs)?
+    }
+
+    let shared_env_dir = vaelget.config.PlatformRoots.resolve_with_project(
+        scope, target_os, bases, id, sandbox_root, project_root,
+    )?.get(.Env)
+    let shared_env_anchor = match sandbox_root {
+        .Some(r) => r.clone(),
+        .None => shared_env_dir.clone(),
+    }
+    let version_env_dir = std.path.join(target.install_dir, "env")
+    verify_no_symlinks_from_anchor(shared_env_anchor, shared_env_dir)?
+    for fname in managed_env_filenames(id) {
+        match read_regular_file_confined_from_anchor(anchor, version_env_dir, fname, vaelget.env.MAX_MANAGED_ENV_FILE_BYTES)? {
+            .Some(bytes) => {
+                let dest = resolve_contained_file(shared_env_dir, fname, mut created_dirs)?
+                let _ = atomic_write_bytes(dest, bytes.view_of(), false, true)?
+            },
+            .None => {
+                remove_regular_file_confined_from_anchor(shared_env_anchor, shared_env_dir, fname)?
+            },
+        }
+    }
+}
+
+priv fn remove_active_shims_and_env(
+    id: vaelget.core.PackageId,
+    cur: vaelget.core.InstalledVersion,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let shim_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target_os, bases, sandbox_root, project_root)?
+    for b in cur.bins {
+        remove_shim_file(shim_dir, b, target_os)?
+    }
+    remove_projected_env_files(id, scope, target_os, bases, sandbox_root, project_root)?
+}
+
+priv fn remove_projected_env_files(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let shared_env_dir = vaelget.config.PlatformRoots.resolve_with_project(
+        scope, target_os, bases, id, sandbox_root, project_root,
+    )?.get(.Env)
+    let shared_env_anchor = match sandbox_root {
+        .Some(r) => r.clone(),
+        .None => shared_env_dir.clone(),
+    }
+    for fname in managed_env_filenames(id) {
+        remove_regular_file_confined_from_anchor(shared_env_anchor, shared_env_dir, fname)?
+    }
+}
+
+priv fn cleanup_side_by_side_slot(
+    target: vaelget.core.InstalledVersion,
+    artifacts: [vaelget.core.InstalledArtifact],
+    scope: vaelget.core.InstallScope,
+    project_root: Option<str>,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let ver_dir = target.install_dir
+    let shared = scope == .Project || scope == .User
+    let owner: Option<str> = if shared { .Some(slot_owner_key(scope, project_root)?) } else { .None }
+    let last_owner = match owner {
+        .Some(o) => deregister_slot_owner(ver_dir, o)?,
+        .None => true,
+    }
+    let removed: u64 = 0
+    let cleanup_res: Result<(), vaelget.core.CoreError> = try {
+        let i = artifacts.len()
+        while i > 0 {
+            i -= 1
+            let art = artifacts[i]
+            if !last_owner && path_starts_with(art.path, ver_dir) {
+                continue
+            }
+            let final_art = if is_shared_metadata(art.metadata_json) {
+                vaelget.core.InstalledArtifact {
+                    seq: art.seq,
+                    kind: art.kind.clone(),
+                    path: art.path.clone(),
+                    sha256: art.sha256.clone(),
+                    metadata_json: "{}",
+                }
+            } else {
+                art.clone()
+            }
+            if revert_artifact(final_art)? {
+                removed += 1
+            }
+        }
+        if last_owner {
+            remove_empty_directory_tree(ver_dir, 0)?
+            if shared {
+                if (try std.path.parent(ver_dir)) is .Ok(pkg_dir) {
+                    remove_package_dir_nonrecursive(pkg_dir)
+                }
+            }
+        }
+    }
+    if cleanup_res is .Err(err) {
+        if owner is .Some(o) {
+            let _ = try register_slot_owner(ver_dir, o)
+        }
+        fail err
+    }
+    removed
+}
+
+priv fn resolve_sbs_anchor(
+    scope: vaelget.core.InstallScope,
+    target_os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    match sandbox_root {
+        .Some(root) => {
+            vaelget.env.reject_symlink_component(root)?
+            root.clone()
+        },
+        .None => if scope == .User {
+            let data_home = vaelget.config.PlatformRoots.vael_data_home(target_os, bases, .None)?
+            vaelget.env.reject_symlink_component(data_home)?
+            data_home
+        } else {
+            let installs = vaelget.config.PlatformRoots.installs_root_with_project(scope, target_os, bases, .None, project_root)?
+            vaelget.env.reject_symlink_component(installs)?
+            installs
+        },
+    }
+}
+
+priv fn write_version_shim(
+    shim_dir: str,
+    bin_name: str,
+    target_exe: str,
+    target_os: vaelget.core.TargetOs,
+    mut created_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if str_has_control(target_exe) {
+        fail installer_err("versioned binary path contains control characters")
+    }
+    if target_os == .Windows {
+        if target_exe.contains("\"") {
+            fail installer_err("versioned binary path contains quotes")
+        }
+        let stem = windows_bin_stem(bin_name)
+        let shim_name = vaelget.core.validate_filename("$stem.cmd")?
+        let shim_path = resolve_contained_file(shim_dir, shim_name, mut created_dirs)?
+        let esc = target_exe.replace("%", "%%")
+        let body = "@echo off\r\n\"$esc\" %*\r\n"
+        let _ = atomic_write_bytes(shim_path, std.bytes.of_str(body).view_of(), false, true)?
+    } else {
+        let shim_path = resolve_contained_file(shim_dir, bin_name, mut created_dirs)?
+        let body = "#!/bin/sh\nexec ${posix_single_quote(target_exe)} \"$$@\"\n"
+        let _ = atomic_write_bytes(shim_path, std.bytes.of_str(body).view_of(), true, true)?
+    }
+}
+
+priv fn remove_shim_file(
+    shim_dir: str,
+    bin_name: str,
+    target_os: vaelget.core.TargetOs,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let filename = if target_os == .Windows {
+        vaelget.core.validate_filename("${windows_bin_stem(bin_name)}.cmd")?
+    } else {
+        vaelget.core.validate_filename(bin_name)?
+    }
+    let path = std.path.join(shim_dir, filename)
+    verify_no_symlinks_path(.Some(shim_dir.clone()), shim_dir)?
+    let Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
+    if is_symlink_or_reparse(st) {
+        fail installer_err("refusing symlink shim removal at $path")
+    }
+    ensure_removable_permissions(path)
+    std.sys.Fs.remove(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn managed_env_filenames(id: vaelget.core.PackageId) -> Vec<str> {
+    let slug = id.file_slug()
+    [
+        "vaelget-$slug.json",
+        "vaelget-$slug.sh",
+        "vaelget-$slug.ps1",
+    ]
+}
+
+priv fn compare_versions(a: str, b: str) -> Ordering {
+    match (try semver.Version.parse(a), try semver.Version.parse(b)) {
+        (.Ok(va), .Ok(vb)) => va.cmp(vb),
+        _ => a.cmp(b),
+    }
+}

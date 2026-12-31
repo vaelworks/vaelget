@@ -1,0 +1,948 @@
+namespace vaelget.manifest;
+
+/// Maximum nesting depth accepted in a bounded document tree.
+pub const MAX_VALUE_DEPTH: u64 = 64
+
+/// Maximum number of nodes accepted in a bounded document tree.
+pub const MAX_VALUE_NODES: u64 = 65536
+
+/// Maximum bytes accepted for a raw manifest document.
+priv const MAX_MANIFEST_BYTES: u64 = 1048576
+
+/// Shared internal dynamic value model so TOML, YAML, and JSON flow through
+/// one strict schema decoder, bounds checker, and canonical serializer.
+priv enum DynVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Uint { v: u64 },
+    Float { v: f64 },
+    Str { v: str },
+    Array { items: Vec<DynVal> },
+    Object { entries: Vec<DynEntry> },
+}
+
+priv struct DynEntry {
+    key: str,
+    value: DynVal,
+}
+
+priv fn manifest_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Manifest { message: message.clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn basename_after_slash(s: str) -> str {
+    match rfind_byte(s, '/') {
+        .Some(idx) => s[idx + 1..s.len()].clone(),
+        .None => s.clone(),
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ws_or_control(s: str) -> bool {
+    for c in s.chars() {
+        if c <= 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_ascii_digit(b)
+}
+
+priv fn trim_edges(s: str, chars: [u8]) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let b = s.byte(start)
+        let matched = for c in chars {
+            if b == c {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            break
+        }
+        start += 1
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let b = s.byte(end - 1)
+        let matched = for c in chars {
+            if b == c {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            break
+        }
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+priv fn push_hex_2(mut out: std.bytes.Bytes, value: u32) {
+    let digits = "0123456789abcdef"
+    let hi = ((value >> 4) & 0x0f).to_u64()
+    let lo = (value & 0x0f).to_u64()
+    out.push_byte(digits.byte(hi))
+    out.push_byte(digits.byte(lo))
+}
+
+priv fn push_hex_4(mut out: std.bytes.Bytes, value: u32) {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((value >> 12) & 0x0f).to_u64()))
+    out.push_byte(digits.byte(((value >> 8) & 0x0f).to_u64()))
+    out.push_byte(digits.byte(((value >> 4) & 0x0f).to_u64()))
+    out.push_byte(digits.byte((value & 0x0f).to_u64()))
+}
+
+priv fn push_two_digits(mut out: str, n: u8) {
+    if n < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, n.to_u64())
+}
+
+// ----- Format parsing into bounded DynVal -----
+
+priv fn parse_dyn(input: str, format: ManifestFormat, label: str) -> DynVal fails { vaelget.core.CoreError } {
+    let val = match format {
+        .Toml => {
+            let tv = toml.parse(input) catch {
+                err => fail manifest_err("invalid TOML $label: ${err.msg}"),
+            }
+            dyn_from_toml(tv, 1, mut 0u64)?
+        },
+        .Yaml => {
+            let doc = yaml.parse(input) catch {
+                err => fail manifest_err("invalid YAML $label: ${err.msg}"),
+            }
+            if doc.doc_count() == 0 {
+                fail manifest_err("invalid YAML $label: empty document")
+            }
+            if doc.doc_count() > 1 {
+                fail manifest_err("invalid YAML $label: multiple documents are not allowed")
+            }
+            let root = match doc.doc_root(0) {
+                .Some(id) => id,
+                .None => fail manifest_err("invalid YAML $label: empty document"),
+            }
+            dyn_from_yaml(doc, root, 1, mut 0u64)?
+        },
+        .Json => {
+            let jv = std.json.Value.parse(input) catch {
+                err => fail manifest_err("invalid JSON $label: ${err.format()}"),
+            }
+            dyn_from_json(jv, 1, mut 0u64)?
+        },
+    }
+    val
+}
+
+priv fn bump_budget(depth: u64, mut nodes: u64) fails { vaelget.core.CoreError } {
+    if depth > MAX_VALUE_DEPTH {
+        fail manifest_err("document exceeds maximum nesting depth")
+    }
+    nodes += 1
+    if nodes > MAX_VALUE_NODES {
+        fail manifest_err("document exceeds maximum node count")
+    }
+}
+
+priv fn dyn_from_toml(v: toml.Value, depth: u64, mut nodes: u64) -> DynVal fails { vaelget.core.CoreError } {
+    bump_budget(depth, mut nodes)?
+    match v {
+        .Str { v: s } => DynVal.Str { v: s.clone() },
+        .Int { v: n } => DynVal.Int { v: n },
+        .Float { v: f } => DynVal.Float { v: f },
+        .Bool { v: b } => DynVal.Bool { v: b },
+        .DateTime { raw, .. } => DynVal.Str { v: raw.clone() },
+        .Array { items } => {
+            let out: Vec<DynVal> = []
+            for item in items {
+                out.push(dyn_from_toml(item, depth + 1, mut nodes)?)
+            }
+            DynVal.Array { items: out }
+        },
+        .Table { entries } => {
+            let out: Vec<DynEntry> = []
+            let seen = Set.new<str>()
+            for entry in entries {
+                if !seen.insert(entry.key.clone()) {
+                    fail manifest_err("duplicate key \"${entry.key}\"")
+                }
+                out.push(DynEntry {
+                    key: entry.key.clone(),
+                    value: dyn_from_toml(entry.value, depth + 1, mut nodes)?,
+                })
+            }
+            DynVal.Object { entries: out }
+        },
+    }
+}
+
+priv fn dyn_from_yaml(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    depth: u64,
+    mut nodes: u64,
+) -> DynVal fails { vaelget.core.CoreError } {
+    bump_budget(depth, mut nodes)?
+    let resolved = match doc.resolve(id) {
+        .Some(r) => r,
+        .None => fail manifest_err("invalid YAML alias or alias expansion budget exceeded"),
+    }
+    match doc.kind(resolved) {
+        .Doc => {
+            match doc.first_child(resolved) {
+                .Some(child) => dyn_from_yaml(doc, child, depth + 1, mut nodes)?,
+                .None => DynVal.Null,
+            }
+        },
+        .Scalar => {
+            if doc.is_null(resolved) {
+                return DynVal.Null
+            }
+            if doc.as_bool(resolved) is .Some(b) {
+                return DynVal.Bool { v: b }
+            }
+            if doc.as_i64(resolved) is .Some(n) {
+                return DynVal.Int { v: n }
+            }
+            if doc.as_u64(resolved) is .Some(u) {
+                return DynVal.Uint { v: u }
+            }
+            if doc.as_f64(resolved) is .Some(f) {
+                return DynVal.Float { v: f }
+            }
+            match doc.as_str(resolved) {
+                .Some(s) => DynVal.Str { v: s },
+                .None => fail manifest_err("invalid YAML scalar"),
+            }
+        },
+        .Seq => {
+            let out: Vec<DynVal> = []
+            let cur = doc.first_child(resolved)
+            while cur is .Some(child_id) {
+                out.push(dyn_from_yaml(doc, child_id, depth + 1, mut nodes)?)
+                cur = doc.next_child(resolved, child_id)
+            }
+            DynVal.Array { items: out }
+        },
+        .Map => {
+            let out: Vec<DynEntry> = []
+            let seen = Set.new<str>()
+            let cur = doc.first_child(resolved)
+            while cur is .Some(key_id) {
+                let val_opt = doc.next_child(resolved, key_id)
+                let val_id = match val_opt {
+                    .Some(vid) => vid,
+                    .None => fail manifest_err("malformed YAML mapping entry"),
+                }
+                let key_res = match doc.resolve(key_id) {
+                    .Some(kr) => kr,
+                    .None => fail manifest_err("invalid YAML mapping key alias"),
+                }
+                if doc.kind(key_res) != .Scalar {
+                    fail manifest_err("YAML mapping key must be a scalar string")
+                }
+                let key_str = match doc.as_str(key_res) {
+                    .Some(ks) => ks,
+                    .None => fail manifest_err("YAML mapping key must be valid UTF-8"),
+                }
+                if !seen.insert(key_str.clone()) {
+                    fail manifest_err("duplicate YAML key \"$key_str\"")
+                }
+                out.push(DynEntry {
+                    key: key_str,
+                    value: dyn_from_yaml(doc, val_id, depth + 1, mut nodes)?,
+                })
+                cur = doc.next_child(resolved, val_id)
+            }
+            DynVal.Object { entries: out }
+        },
+        .Alias => fail manifest_err("unresolved YAML alias"),
+    }
+}
+
+priv fn dyn_from_json(v: std.json.Value, depth: u64, mut nodes: u64) -> DynVal fails { vaelget.core.CoreError } {
+    bump_budget(depth, mut nodes)?
+    match v {
+        .Null => DynVal.Null,
+        .Bool { value } => DynVal.Bool { v: value },
+        .Number { value } => {
+            let text = value.text
+            if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+                let parsed_i64: Option<i64> = try std.num.parse_i64(text)
+                if parsed_i64 is .Some(n) {
+                    return DynVal.Int { v: n }
+                }
+                let parsed_u64: Option<u64> = try std.num.parse_u64(text)
+                if parsed_u64 is .Some(u) {
+                    return DynVal.Uint { v: u }
+                }
+            }
+            let f = std.num.parse_f64(text) catch {
+                _ => fail manifest_err("invalid JSON number \"$text\""),
+            }
+            DynVal.Float { v: f }
+        },
+        .Str { value } => DynVal.Str { v: value.clone() },
+        .List { items } => {
+            let out: Vec<DynVal> = []
+            for i in 0..items.len() {
+                out.push(dyn_from_json(items[i], depth + 1, mut nodes)?)
+            }
+            DynVal.Array { items: out }
+        },
+        .Object { keys, values } => {
+            let out: Vec<DynEntry> = []
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if !seen.insert(k.clone()) {
+                    fail manifest_err("duplicate JSON key \"$k\"")
+                }
+                out.push(DynEntry {
+                    key: k.clone(),
+                    value: dyn_from_json(values[i], depth + 1, mut nodes)?,
+                })
+            }
+            DynVal.Object { entries: out }
+        },
+    }
+}
+
+// ----- DynVal object access & strict field helpers -----
+
+priv fn dyn_obj_entries(v: DynVal, ctx: str) -> Vec<DynEntry> fails { vaelget.core.CoreError } {
+    match v {
+        .Object { entries } => {
+            let out: Vec<DynEntry> = []
+            for e in entries {
+                out.push(e.clone())
+            }
+            out
+        },
+        _ => fail manifest_err("expected object for $ctx"),
+    }
+}
+
+priv fn dyn_get(entries: [DynEntry], key: str) -> Option<DynVal> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn dyn_has(entries: [DynEntry], key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dyn_check_allowed_keys(entries: [DynEntry], allowed: [str], ctx: str) fails { vaelget.core.CoreError } {
+    for e in entries {
+        let ok = for k in allowed {
+            if e.key == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            fail manifest_err("unknown field \"${e.key}\" in $ctx")
+        }
+    }
+}
+
+priv fn dyn_as_str(v: DynVal, ctx: str) -> str fails { vaelget.core.CoreError } {
+    match v {
+        .Str { v: s } => s.clone(),
+        _ => fail manifest_err("expected string for $ctx"),
+    }
+}
+
+priv fn dyn_as_bool(v: DynVal, ctx: str) -> bool fails { vaelget.core.CoreError } {
+    match v {
+        .Bool { v: b } => b,
+        _ => fail manifest_err("expected boolean for $ctx"),
+    }
+}
+
+priv fn dyn_as_u64(v: DynVal, ctx: str) -> u64 fails { vaelget.core.CoreError } {
+    match v {
+        .Uint { v: u } => u,
+        .Int { v: n } => {
+            if n < 0 {
+                fail manifest_err("expected unsigned integer for $ctx")
+            }
+            n.to_u64()
+        },
+        _ => fail manifest_err("expected integer for $ctx"),
+    }
+}
+
+priv fn dyn_as_u32(v: DynVal, ctx: str) -> u32 fails { vaelget.core.CoreError } {
+    let u = dyn_as_u64(v, ctx)?
+    if u > 4294967295u64 {
+        fail manifest_err("value out of range for u32 in $ctx")
+    }
+    u.to_u32()
+}
+
+priv fn dyn_as_u8(v: DynVal, ctx: str) -> u8 fails { vaelget.core.CoreError } {
+    let u = dyn_as_u64(v, ctx)?
+    if u > 255u64 {
+        fail manifest_err("value out of range for u8 in $ctx")
+    }
+    u.to_u8()
+}
+
+priv fn dyn_as_array(v: DynVal, ctx: str) -> Vec<DynVal> fails { vaelget.core.CoreError } {
+    match v {
+        .Array { items } => {
+            let out: Vec<DynVal> = []
+            for item in items {
+                out.push(item.clone())
+            }
+            out
+        },
+        _ => fail manifest_err("expected array for $ctx"),
+    }
+}
+
+priv fn dyn_opt_str(entries: [DynEntry], key: str, ctx: str) -> Option<str> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None | .Some(.Null) => .None,
+        .Some(v) => .Some(dyn_as_str(v, "$ctx.$key")?),
+    }
+}
+
+priv fn dyn_req_str(entries: [DynEntry], key: str, ctx: str) -> str fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .Some(v) => dyn_as_str(v, "$ctx.$key")?,
+        .None => fail manifest_err("missing required field \"$key\" in $ctx"),
+    }
+}
+
+priv fn dyn_bool_or(entries: [DynEntry], key: str, fallback: bool, ctx: str) -> bool fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None => fallback,
+        .Some(v) => dyn_as_bool(v, "$ctx.$key")?,
+    }
+}
+
+priv fn dyn_u32_or(entries: [DynEntry], key: str, fallback: u32, ctx: str) -> u32 fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None => fallback,
+        .Some(v) => dyn_as_u32(v, "$ctx.$key")?,
+    }
+}
+
+priv fn dyn_u64_or(entries: [DynEntry], key: str, fallback: u64, ctx: str) -> u64 fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None => fallback,
+        .Some(v) => dyn_as_u64(v, "$ctx.$key")?,
+    }
+}
+
+priv fn dyn_str_vec_or_empty(entries: [DynEntry], key: str, ctx: str) -> Vec<str> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None => [],
+        .Some(v) => {
+            let items = dyn_as_array(v, "$ctx.$key")?
+            let out: Vec<str> = []
+            for item in items {
+                out.push(dyn_as_str(item, "$ctx.$key[]")?)
+            }
+            out
+        },
+    }
+}
+
+priv fn dyn_opt_os_vec(entries: [DynEntry], key: str, ctx: str) -> Option<Vec<vaelget.core.TargetOs>> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None | .Some(.Null) => .None,
+        .Some(v) => {
+            let items = dyn_as_array(v, "$ctx.$key")?
+            let out: Vec<vaelget.core.TargetOs> = []
+            for item in items {
+                let s = dyn_as_str(item, "$ctx.$key[]")?
+                out.push(vaelget.core.TargetOs.parse(s)?)
+            }
+            .Some(out)
+        },
+    }
+}
+
+priv fn dyn_opt_arch_vec(entries: [DynEntry], key: str, ctx: str) -> Option<Vec<vaelget.core.TargetArch>> fails { vaelget.core.CoreError } {
+    match dyn_get(entries, key) {
+        .None | .Some(.Null) => .None,
+        .Some(v) => {
+            let items = dyn_as_array(v, "$ctx.$key")?
+            let out: Vec<vaelget.core.TargetArch> = []
+            for item in items {
+                let s = dyn_as_str(item, "$ctx.$key[]")?
+                out.push(vaelget.core.TargetArch.parse(s)?)
+            }
+            .Some(out)
+        },
+    }
+}
+
+// ----- DynVal builders -----
+
+priv fn dyn_obj_new() -> Vec<DynEntry> {
+    []
+}
+
+priv fn dyn_put(mut entries: Vec<DynEntry>, key: str, move value: DynVal) {
+    entries.push(DynEntry { key: key.clone(), value: value })
+}
+
+priv fn dyn_put_str(mut entries: Vec<DynEntry>, key: str, value: str) {
+    dyn_put(mut entries, key, DynVal.Str { v: value.clone() })
+}
+
+priv fn dyn_put_opt_str(mut entries: Vec<DynEntry>, key: str, value: Option<str>) {
+    if value is .Some(s) {
+        dyn_put_str(mut entries, key, s)
+    }
+}
+
+priv fn dyn_put_bool(mut entries: Vec<DynEntry>, key: str, value: bool) {
+    dyn_put(mut entries, key, DynVal.Bool { v: value })
+}
+
+priv fn dyn_put_bool_if_true(mut entries: Vec<DynEntry>, key: str, value: bool) {
+    if value {
+        dyn_put_bool(mut entries, key, true)
+    }
+}
+
+priv fn dyn_put_str_vec_if_nonempty(mut entries: Vec<DynEntry>, key: str, items: [str]) {
+    if items.len() > 0 {
+        let arr: Vec<DynVal> = []
+        for s in items {
+            arr.push(DynVal.Str { v: s.clone() })
+        }
+        dyn_put(mut entries, key, DynVal.Array { items: arr })
+    }
+}
+
+priv fn dyn_put_opt_os_vec(mut entries: Vec<DynEntry>, key: str, items: Option<Vec<vaelget.core.TargetOs>>) {
+    if items is .Some(list) {
+        let arr: Vec<DynVal> = []
+        for o in list {
+            arr.push(DynVal.Str { v: o.as_str() })
+        }
+        dyn_put(mut entries, key, DynVal.Array { items: arr })
+    }
+}
+
+priv fn dyn_put_opt_arch_vec(mut entries: Vec<DynEntry>, key: str, items: Option<Vec<vaelget.core.TargetArch>>) {
+    if items is .Some(list) {
+        let arr: Vec<DynVal> = []
+        for a in list {
+            arr.push(DynVal.Str { v: a.as_str() })
+        }
+        dyn_put(mut entries, key, DynVal.Array { items: arr })
+    }
+}
+
+// ----- DynVal -> JSON / TOML / YAML serializers -----
+
+priv fn write_dyn_json(v: DynVal, mut w: std.json.Writer) {
+    match v {
+        .Null => w.null(),
+        .Bool { v: b } => w.bool(b),
+        .Int { v: n } => w.i64(n),
+        .Uint { v: u } => w.u64(u),
+        .Float { v: f } => w.f64(f),
+        .Str { v: s } => w.str(s),
+        .Array { items } => {
+            w.begin_array()
+            for item in items {
+                write_dyn_json(item, mut w)
+            }
+            w.end_array()
+        },
+        .Object { entries } => {
+            w.begin_object()
+            for e in entries {
+                w.key(e.key)
+                write_dyn_json(e.value, mut w)
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn dyn_to_json_pretty(v: DynVal) -> str fails { vaelget.core.CoreError } {
+    let w = std.json.Writer.new()
+    write_dyn_json(v, mut w)
+    let compact = w.finish()
+    std.json.format_pretty(compact) catch {
+        err => fail manifest_err("failed to format JSON: ${err.format()}"),
+    }
+}
+
+priv fn is_bare_toml_key(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_toml_key(s: str) -> str {
+    if is_bare_toml_key(s) {
+        s.clone()
+    } else {
+        toml.format_toml_string(s)
+    }
+}
+
+priv fn is_array_of_objects(items: [DynVal]) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    for item in items {
+        if !(item is .Object { .. }) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_toml_scalar_or_simple_array(v: DynVal) -> bool {
+    match v {
+        .Object { .. } => false,
+        .Array { items } => !is_array_of_objects(items.view_of()),
+        _ => true,
+    }
+}
+
+priv fn format_toml_inline_value(v: DynVal) -> str fails { vaelget.core.CoreError } {
+    match v {
+        .Null => fail manifest_err("TOML does not support null values"),
+        .Bool { v: b } => if b { "true" } else { "false" },
+        .Int { v: n } => std.text.show(n),
+        .Uint { v: u } => {
+            let s = ""
+            std.text.push_u64(mut s, u)
+            s
+        },
+        .Float { v: f } => std.text.show(f),
+        .Str { v: s } => toml.format_toml_string(s),
+        .Array { items } => {
+            let parts: Vec<str> = []
+            for item in items {
+                parts.push(format_toml_inline_value(item)?)
+            }
+            let joined = std.text.join(parts, ", ")
+            "[$joined]"
+        },
+        .Object { entries } => {
+            let parts: Vec<str> = []
+            for e in entries {
+                let k = format_toml_key(e.key)
+                let val = format_toml_inline_value(e.value)?
+                parts.push("$k = $val")
+            }
+            let joined = std.text.join(parts, ", ")
+            "{ $joined }"
+        },
+    }
+}
+
+priv fn write_toml_table_body(
+    entries: [DynEntry],
+    path: [str],
+    mut out: str,
+) fails { vaelget.core.CoreError } {
+    // 1. Direct key = value entries first.
+    for e in entries {
+        if is_toml_scalar_or_simple_array(e.value) {
+            let k = format_toml_key(e.key)
+            let val = format_toml_inline_value(e.value)?
+            out.push("$k = $val\n")
+        }
+    }
+    // 2. Nested sub-tables.
+    for e in entries {
+        if e.value is .Object { entries: sub } {
+            let child_path: Vec<str> = []
+            for p in path {
+                child_path.push(p.clone())
+            }
+            child_path.push(format_toml_key(e.key))
+            let header = std.text.join(child_path, ".")
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push("[$header]\n")
+            write_toml_table_body(sub.view_of(), child_path.view_of(), mut out)?
+        }
+    }
+    // 3. Arrays of tables (`[[section]]`).
+    for e in entries {
+        if e.value is .Array { items } {
+            if is_array_of_objects(items.view_of()) {
+                let child_path: Vec<str> = []
+                for p in path {
+                    child_path.push(p.clone())
+                }
+                child_path.push(format_toml_key(e.key))
+                let header = std.text.join(child_path, ".")
+                for item in items {
+                    if item is .Object { entries: sub } {
+                        if !out.is_empty() {
+                            out.push("\n")
+                        }
+                        out.push("[[$header]]\n")
+                        write_toml_table_body(sub.view_of(), child_path.view_of(), mut out)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn dyn_to_toml_string(v: DynVal) -> str fails { vaelget.core.CoreError } {
+    let entries = dyn_obj_entries(v, "TOML root")?
+    let out = ""
+    let empty_path: Vec<str> = []
+    write_toml_table_body(entries.view_of(), empty_path.view_of(), mut out)?
+    out
+}
+
+priv fn yaml_needs_quote(s: str) -> bool {
+    if s.is_empty() || s.trim() != s {
+        return true
+    }
+    let lower = ascii_lower(s)
+    match lower {
+        "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        | ".inf" | "-.inf" | "+.inf" | ".nan" => return true,
+        _ => {},
+    }
+    let first = s.byte(0)
+    if is_ascii_digit(first) || first == '-' || first == '+' || first == '.' {
+        return true
+    }
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+            || c == ':' || c == '#' || c == '\'' || c == '"'
+            || c == '[' || c == ']' || c == '{' || c == '}'
+            || c == ',' || c == '&' || c == '*' || c == '?'
+            || c == '|' || c == '>' || c == '!' || c == '%'
+            || c == '@' || c == '`' || c == '\\'
+            || c == 0x2028 || c == 0x2029
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_yaml_str(s: str) -> str {
+    if !yaml_needs_quote(s) {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for c in s.chars() {
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            out.push_str("\\x")
+            push_hex_2(mut out, c)
+        } else if c == 0x2028 || c == 0x2029 {
+            out.push_str("\\u")
+            push_hex_4(mut out, c)
+        } else {
+            let tmp = ""
+            std.text.push_char(mut tmp, c)
+            out.push_str(tmp)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch {
+        std.Malformed {} => "\"\"",
+    }
+}
+
+priv fn push_indent(mut out: str, spaces: u64) {
+    for _ in 0..spaces {
+        out.push(" ")
+    }
+}
+
+priv fn write_yaml_value(v: DynVal, indent: u64, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { v: b } => out.push(if b { "true" } else { "false" }),
+        .Int { v: n } => out.push(std.text.show(n)),
+        .Uint { v: u } => std.text.push_u64(mut out, u),
+        .Float { v: f } => out.push(std.text.show(f)),
+        .Str { v: s } => out.push(format_yaml_str(s)),
+        .Array { items } => {
+            if items.is_empty() {
+                out.push("[]")
+            } else {
+                for item in items {
+                    out.push("\n")
+                    push_indent(mut out, indent)
+                    match item {
+                        .Object { entries } => {
+                            if entries.is_empty() {
+                                out.push("- {}")
+                            } else {
+                                let first = true
+                                for e in entries {
+                                    if first {
+                                        out.push("- ")
+                                        first = false
+                                    } else {
+                                        out.push("\n")
+                                        push_indent(mut out, indent + 2)
+                                    }
+                                    out.push(format_yaml_str(e.key))
+                                    out.push(":")
+                                    write_yaml_map_rhs(e.value, indent + 4, mut out)
+                                }
+                            }
+                        },
+                        .Array { .. } => {
+                            out.push("-")
+                            write_yaml_value(item, indent + 2, mut out)
+                        },
+                        _ => {
+                            out.push("- ")
+                            write_yaml_value(item, indent + 2, mut out)
+                        },
+                    }
+                }
+            }
+        },
+        .Object { entries } => {
+            if entries.is_empty() {
+                out.push("{}")
+            } else {
+                for i in 0..entries.len() {
+                    if i > 0 {
+                        out.push("\n")
+                        push_indent(mut out, indent)
+                    }
+                    let e = entries[i]
+                    out.push(format_yaml_str(e.key))
+                    out.push(":")
+                    write_yaml_map_rhs(e.value, indent + 2, mut out)
+                }
+            }
+        },
+    }
+}
+
+priv fn write_yaml_map_rhs(v: DynVal, child_indent: u64, mut out: str) {
+    match v {
+        .Object { entries } if !entries.is_empty() => {
+            out.push("\n")
+            push_indent(mut out, child_indent)
+            write_yaml_value(v, child_indent, mut out)
+        },
+        .Array { items } if !items.is_empty() => {
+            write_yaml_value(v, child_indent, mut out)
+        },
+        _ => {
+            out.push(" ")
+            write_yaml_value(v, child_indent, mut out)
+        },
+    }
+}
+
+priv fn dyn_to_yaml_string(v: DynVal) -> str {
+    let out = ""
+    write_yaml_value(v, 0, mut out)
+    out.push("\n")
+    out
+}

@@ -1,0 +1,330 @@
+namespace vaelget.installer;
+
+/// Action selected for a desired package step in a DSC convergence plan.
+@derive(Copy, Eq, Show)
+pub enum DscStepAction {
+    Install,
+    Upgrade,
+    Remove,
+    AlreadyConverged,
+    SkipOsMismatch,
+}
+
+/// One package operation in a machine convergence plan.
+@derive(Eq, Show)
+pub struct DscPlannedStep {
+    pub seq: u64,
+    pub id: vaelget.core.PackageId,
+    pub scope: vaelget.core.InstallScope,
+    pub ensure: vaelget.manifest.EnsureState,
+    pub action: DscStepAction,
+    pub current_version: Option<str> = .None,
+    pub target_version: Option<str> = .None,
+    pub reboot_behavior: vaelget.manifest.RebootBehavior,
+    pub reason: Option<str> = .None,
+}
+
+/// Validated, dependency-ordered machine convergence plan.
+@derive(Eq, Show)
+pub struct DscPlan {
+    pub profile_id: vaelget.core.PackageId,
+    pub profile_sha256: str,
+    pub target_triple: str,
+    pub steps: Vec<DscPlannedStep>,
+}
+
+/// Controls run creation, reboot handling, and resume behavior.
+@derive(Eq, Show)
+pub struct DscExecuteOptions {
+    pub run_id: str,
+    pub profile_path: Option<str> = .None,
+    pub profile_section: Option<str> = .None,
+    pub reboot_policy: vaelget.manifest.RebootPolicy,
+    pub resume: bool = false,
+    pub ignore_reboot_barrier: bool = false,
+    pub schedule_resume_on_boot: bool = false,
+    pub resume_command: Vec<str> = [],
+}
+
+/// Result of executing or pausing a machine convergence plan.
+@derive(Eq, Show)
+pub enum DscExecutionOutcome {
+    Converged {
+        run_id: str,
+        applied: u64,
+        skipped: u64,
+        reboot_recommended: bool,
+        reboot_reasons: Vec<str>,
+    },
+    RebootRequired {
+        run_id: str,
+        completed_step_id: vaelget.core.PackageId,
+        remaining_steps: u64,
+        reason: str,
+        resume_scheduled: Option<str>,
+        reboot_triggered: bool,
+    },
+}
+
+/// Detects the current OS boot ID when running outside sandbox mode on Linux.
+/// Returns `.None` when `sandboxed` is `true` or when the platform exposes no boot ID.
+pub fn detect_boot_id(sandboxed: bool) -> Option<str> needs { std.sys.Fs } {
+    if sandboxed || vaelget.core.TargetOs.current() != .Linux {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id")
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Validates whether unattended resume-on-boot can preserve the requested `scope`.
+pub fn validate_resume_scope(
+    scope: vaelget.core.InstallScope,
+    sandboxed: bool,
+) needs { } fails { vaelget.core.CoreError } {
+    if sandboxed {
+        return
+    }
+    let os = vaelget.core.TargetOs.current()
+    if os != .Linux && os != .Macos && os != .Windows {
+        fail installer_err("resume-on-boot is unsupported on this platform")
+    }
+    if scope == .Global && os != .Linux {
+        fail installer_err("global resume-on-boot cannot preserve elevation on this platform")
+    }
+}
+
+/// Registers a boot/resume continuation for `run_id`.
+/// In sandbox mode, writes a marker JSON file under `sandbox_dir` (if provided) and
+/// never modifies host systemd/launchd/registry state.
+pub fn register_resume(
+    run_id: str,
+    resume_command: [str],
+    scope: vaelget.core.InstallScope,
+    sandboxed: bool,
+    sandbox_dir: Option<str>,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    validate_resume_argument(run_id)?
+    if resume_command.is_empty() {
+        fail installer_err("resume command is empty")
+    }
+    let cmd_vec: Vec<str> = []
+    for arg in resume_command {
+        validate_resume_argument(arg)?
+        cmd_vec.push(arg.clone())
+    }
+    let safe_id = safe_run_id(run_id)
+    if sandboxed {
+        if sandbox_dir is .Some(dir) {
+            let created: Vec<str> = []
+            ensure_root_dir(dir, mut created)?
+            let marker = std.path.join(dir, "resume-$safe_id.json")
+            let encoded = std.json.encode<Vec<str>>(cmd_vec)
+            let _ = atomic_write_bytes(marker, std.bytes.of_str(encoded).view_of(), false, true)?
+        }
+        return .Some("sandbox:$run_id")
+    }
+    validate_resume_scope(scope, false)?
+    let os = vaelget.core.TargetOs.current()
+    match os {
+        .Linux | .Any => {
+            let quoted_parts: Vec<str> = []
+            for part in cmd_vec {
+                quoted_parts.push(quote_systemd_argument(part)?)
+            }
+            let command = std.text.join(quoted_parts, " ")
+            let base = if scope == .Global {
+                "/etc/systemd/system"
+            } else {
+                let .Some(home) = std.sys.Env.var("HOME") else {
+                    fail installer_err("HOME is not set")
+                }
+                std.path.join(home, ".config/systemd/user")
+            }
+            let suffix = if scope == .Global { "system" } else { "user" }
+            let created: Vec<str> = []
+            ensure_root_dir(base, mut created)?
+            let unit_name = "vaelget-resume-$safe_id.service"
+            let path = std.path.join(base, unit_name)
+            let body = "[Unit]\nDescription=Resume vaelget run $safe_id\n[Service]\nType=oneshot\nExecStart=$command\n[Install]\nWantedBy=default.target\n"
+            let _ = atomic_write_bytes(path, std.bytes.of_str(body).view_of(), false, true)?
+            let wants = std.path.join(base, "default.target.wants")
+            ensure_root_dir(wants, mut created)?
+            let link = std.path.join(wants, unit_name)
+            if !path_exists_quiet(link) {
+                std.sys.Fs.symlink(path, link) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+            }
+            .Some("systemd:$suffix:$path")
+        },
+        .Macos => {
+            let .Some(home) = std.sys.Env.var("HOME") else {
+                fail installer_err("HOME is not set")
+            }
+            let dir = std.path.join(home, "Library/LaunchAgents")
+            let created: Vec<str> = []
+            ensure_root_dir(dir, mut created)?
+            let path = std.path.join(dir, "com.vaelget.resume.$safe_id.plist")
+            let args_xml = ""
+            for s in cmd_vec {
+                args_xml.push("<string>${xml_escape(s)}</string>")
+            }
+            let body = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Label</key><string>com.vaelget.resume.$safe_id</string><key>ProgramArguments</key><array>$args_xml</array><key>RunAtLoad</key><true/></dict></plist>"
+            let _ = atomic_write_bytes(path, std.bytes.of_str(body).view_of(), false, true)?
+            .Some("launch-agent:$path")
+        },
+        .Windows => fail unsupported_err("live Windows resume-on-boot registration requires Windows"),
+    }
+}
+
+/// Removes the resume-on-boot registration for `run_id`, succeeding if already absent.
+pub fn unregister_resume(
+    run_id: str,
+    scope: vaelget.core.InstallScope,
+    sandboxed: bool,
+    sandbox_dir: Option<str>,
+) needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    validate_resume_argument(run_id)?
+    let safe_id = safe_run_id(run_id)
+    if sandboxed {
+        if sandbox_dir is .Some(dir) {
+            let marker = std.path.join(dir, "resume-$safe_id.json")
+            remove_if_exists(marker)?
+        }
+        return
+    }
+    let os = vaelget.core.TargetOs.current()
+    match os {
+        .Linux | .Any => {
+            let base = if scope == .Global {
+                "/etc/systemd/system"
+            } else {
+                let .Some(home) = std.sys.Env.var("HOME") else {
+                    fail installer_err("HOME is not set")
+                }
+                std.path.join(home, ".config/systemd/user")
+            }
+            let unit = "vaelget-resume-$safe_id.service"
+            remove_if_exists(std.path.join(std.path.join(base, "default.target.wants"), unit))?
+            remove_if_exists(std.path.join(base, unit))?
+        },
+        .Macos => {
+            let .Some(home) = std.sys.Env.var("HOME") else {
+                fail installer_err("HOME is not set")
+            }
+            let path = std.path.join(std.path.join(home, "Library/LaunchAgents"), "com.vaelget.resume.$safe_id.plist")
+            remove_if_exists(path)?
+        },
+        .Windows => fail unsupported_err("live Windows resume-on-boot cleanup requires Windows"),
+    }
+}
+
+/// Rejects resuming an awaiting-reboot checkpoint from the same boot unless overridden.
+pub fn verify_dsc_reboot_barrier(
+    saved_boot: Option<str>,
+    ignore_reboot_barrier: bool,
+    sandboxed: bool,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !ignore_reboot_barrier {
+        if saved_boot is .Some(saved) {
+            if detect_boot_id(sandboxed) is .Some(cur) {
+                if cur == saved {
+                    fail installer_err("DSC run is awaiting a reboot; reboot first or pass --ignore-reboot-barrier")
+                }
+            }
+        }
+    }
+}
+
+/// Encodes one argument for a systemd `ExecStart` command without invoking a shell.
+pub fn quote_systemd_argument(value: str) -> str fails { vaelget.core.CoreError } {
+    validate_resume_argument(value)?
+    let escaped = value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("$", "$$")
+        .replace("%", "%%")
+    "\"$escaped\""
+}
+
+/// Encodes one argument using Windows command-line parsing rules.
+pub fn quote_windows_argument(value: str) -> str fails { vaelget.core.CoreError } {
+    validate_resume_argument(value)?
+    let out = "\""
+    let slashes: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\\' {
+            slashes += 1
+        } else {
+            if b == '"' {
+                push_repeated_byte(mut out, '\\', slashes * 2 + 1)
+            } else {
+                push_repeated_byte(mut out, '\\', slashes)
+            }
+            let ch_buf = std.bytes.Bytes.with_capacity(1)
+            ch_buf.push_byte(b)
+            let ch_s = ch_buf.to_str() catch { std.Malformed {} => continue }
+            out.push(ch_s)
+            slashes = 0
+        }
+    }
+    push_repeated_byte(mut out, '\\', slashes * 2)
+    out.push("\"")
+    out
+}
+
+priv fn validate_resume_argument(value: str) fails { vaelget.core.CoreError } {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            fail installer_err("resume arguments must not contain CR, LF, or NUL")
+        }
+    }
+}
+
+priv fn safe_run_id(run_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(run_id.len())
+    for i in 0..run_id.len() {
+        let b = run_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => "run",
+    }
+}
+
+priv fn push_repeated_byte(mut s: str, b: u8, count: u64) {
+    if count == 0 {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(count)
+    for _ in 0..count {
+        buf.push_byte(b)
+    }
+    if (try buf.to_str()) is .Ok(chunk) {
+        s.push(chunk)
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let exists = path_exists_quiet(path)
+    if exists {
+        std.sys.Fs.remove(path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+}

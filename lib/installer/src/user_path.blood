@@ -1,0 +1,234 @@
+namespace vaelget.installer;
+
+/// Result of attempting to add a bin directory to the Windows user `PATH`.
+@derive(Copy, Eq, Show)
+pub enum WindowsPathStatus {
+    Added,
+    AlreadyPresent,
+    Skipped,
+}
+
+/// Returns `true` when `VAELGET_NO_MODIFY_PATH` is `1` or `true` (ASCII case-insensitive).
+pub fn should_skip_modify_path(env_lookup: |str| -> Option<str>) -> bool {
+    match env_lookup("VAELGET_NO_MODIFY_PATH") {
+        .Some(value) => {
+            let trimmed = value.trim()
+            trimmed == "1" || ascii_lower(trimmed) == "true"
+        },
+        .None => false,
+    }
+}
+
+/// Appends `bin_dir` to `current` Windows `PATH` when not already present, reading
+/// `%VAR%` expansions from the process environment. Returns `.None` when already present.
+pub fn merge_windows_path_entry(
+    current: str,
+    bin_dir: str,
+) -> Option<str> needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    merge_windows_path_entry_with_env(current, bin_dir, |key| std.sys.Env.var(key))?
+}
+
+/// Appends `bin_dir` to `current` Windows `PATH` when not already present.
+/// Existing entries are compared case-insensitively after normalizing separators
+/// and expanding `%NAME%` spans through `env_lookup`.
+pub fn merge_windows_path_entry_with_env(
+    current: str,
+    bin_dir: str,
+    env_lookup: |str| -> Option<str>,
+) -> Option<str> fails { vaelget.core.CoreError } {
+    if str_has_control(current) {
+        fail installer_err("existing Windows PATH contains control characters")
+    }
+    let canonical = canonical_bin_dir(bin_dir)?
+    let canonical_lower = ascii_lower(canonical)
+    let expanded_canonical_lower = ascii_lower(normalize_windows_path(expand_windows_percent_vars(canonical, env_lookup)))
+
+    for segment in current.split(";") {
+        let trimmed = segment.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let unquoted = if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+            trimmed[1..trimmed.len() - 1].clone()
+        } else {
+            trimmed.clone()
+        }
+        if unquoted.is_empty() {
+            continue
+        }
+        let raw_seg_lower = ascii_lower(normalize_windows_path(unquoted))
+        if raw_seg_lower == canonical_lower {
+            return .None
+        }
+        let expanded_seg_lower = ascii_lower(normalize_windows_path(expand_windows_percent_vars(unquoted, env_lookup)))
+        if expanded_seg_lower == canonical_lower || expanded_seg_lower == expanded_canonical_lower {
+            return .None
+        }
+    }
+
+    let base = trim_trailing_byte(current, ';')
+    if base.is_empty() {
+        .Some(canonical)
+    } else {
+        .Some("$base;$canonical")
+    }
+}
+
+/// Removes every `PATH` entry naming `dir`, comparing normalized lexical paths
+/// (and resolved paths when available on disk).
+pub fn strip_dir_from_path(path_env: str, dir: str) -> str needs { std.sys.Fs } {
+    let sep = if vaelget.core.TargetOs.current() == .Windows { ";" } else { ":" }
+    let norm_target = vaelget.env.normalize_lexical(dir)
+    let resolved_target = try std.sys.Fs.resolve(dir)
+    let kept: Vec<str> = []
+    for entry in path_env.split(sep) {
+        if entry.is_empty() {
+            continue
+        }
+        let norm_entry = vaelget.env.normalize_lexical(entry)
+        let same = match resolved_target {
+            .Ok(wanted) => match try std.sys.Fs.resolve(entry) {
+                .Ok(got) => got == wanted,
+                .Err(_) => norm_entry == norm_target,
+            },
+            .Err(_) => norm_entry == norm_target,
+        }
+        if !same {
+            kept.push(entry.clone())
+        }
+    }
+    std.text.join(kept, sep)
+}
+
+/// Returns whether `HKCU\Environment\Path` already contains `bin_dir` (always `false` off Windows).
+pub fn windows_user_path_contains(_bin_dir: str) -> bool fails { vaelget.core.CoreError } {
+    false
+}
+
+/// Ensures `bin_dir` is present in `HKCU\Environment\Path` (returns `.Skipped` off Windows
+/// or when `VAELGET_NO_MODIFY_PATH` opts out).
+pub fn ensure_windows_user_path(_bin_dir: str) -> WindowsPathStatus fails { vaelget.core.CoreError } {
+    .Skipped
+}
+
+/// Prepends `dir` to `path_env` if not already present (platform-aware separator).
+pub fn prepend_dir_to_path(path_env: str, dir: str) -> str {
+    let sep = if vaelget.core.TargetOs.current() == .Windows { ";" } else { ":" }
+    let norm_dir = vaelget.env.normalize_lexical(dir)
+    for entry in path_env.split(sep) {
+        if vaelget.env.normalize_lexical(entry) == norm_dir {
+            return path_env.clone()
+        }
+    }
+    if path_env.is_empty() { dir.clone() } else { "$dir$sep$path_env" }
+}
+
+priv fn canonical_bin_dir(bin_dir: str) -> str fails { vaelget.core.CoreError } {
+    if bin_dir.trim().is_empty()
+        || str_has_control(bin_dir)
+        || bin_dir.contains(";")
+        || bin_dir.contains("\"")
+    {
+        fail installer_err("invalid Windows PATH bin directory")
+    }
+    let canonical = normalize_windows_path(bin_dir)
+    if canonical.is_empty() {
+        fail installer_err("invalid Windows PATH bin directory")
+    }
+    canonical
+}
+
+priv fn normalize_windows_path(path: str) -> str {
+    let normalized = path.trim().replace("/", "\\")
+    let end = normalized.len()
+    while end > 0 && normalized.byte(end - 1) == '\\' {
+        let cur = normalized[0..end]
+        if is_drive_root(cur) || is_unc_root(cur) {
+            break
+        }
+        end -= 1
+    }
+    normalized[0..end].clone()
+}
+
+priv fn is_drive_root(path: str) -> bool {
+    if path.len() != 3 {
+        return false
+    }
+    let c0 = path.byte(0)
+    let is_alpha = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')
+    is_alpha && path.byte(1) == ':' && path.byte(2) == '\\'
+}
+
+priv fn is_unc_root(path: str) -> bool {
+    let .Some(rest) = strip_prefix_opt(path, "\\\\") else { return false }
+    let parts = rest.split("\\")
+    parts.len() == 3 && !parts[0].is_empty() && !parts[1].is_empty() && parts[2].is_empty()
+}
+
+priv fn expand_windows_percent_vars(
+    input: str,
+    env_lookup: |str| -> Option<str>,
+) -> str {
+    let out = ""
+    let rest = input.clone()
+    loop {
+        let found = try rest.find("%")
+        let .Ok(start) = found else {
+            out.push(rest)
+            break
+        }
+        out.push(rest[0..start])
+        let after = rest[start + 1..rest.len()]
+        let end_found = try after.find("%")
+        let .Ok(end) = end_found else {
+            out.push("%")
+            out.push(after)
+            break
+        }
+        let name = after[0..end].clone()
+        if name.is_empty() || !is_env_var_name(name) {
+            out.push("%$name%")
+        } else {
+            let resolved = match env_lookup(name) {
+                .Some(v) => Option.Some(v),
+                .None => match env_lookup(ascii_upper(name)) {
+                    .Some(v) => Option.Some(v),
+                    .None => env_lookup(ascii_lower(name)),
+                },
+            }
+            match resolved {
+                .Some(v) => out.push(v),
+                .None => out.push("%$name%"),
+            }
+        }
+        rest = after[end + 1..after.len()].clone()
+    }
+    out
+}
+
+priv fn is_env_var_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}

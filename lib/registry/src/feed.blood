@@ -1,0 +1,2160 @@
+namespace vaelget.registry;
+
+/// Maximum uncompressed byte limit enforced when decoding zstd NDJSON indexes.
+pub const MAX_CATALOG_DECOMPRESSED_BYTES: u64 = 67_108_864
+/// Maximum byte limit enforced when reading local registry metadata files.
+pub const MAX_METADATA_FILE_BYTES: u64 = 16_777_216
+/// Maximum byte limit enforced when fetching remote HTTPS metadata documents.
+pub const MAX_FETCH_BYTES: u64 = 16_777_216
+/// Maximum byte limit enforced when downloading a `.vpkg` artifact.
+pub const MAX_ARTIFACT_FETCH_BYTES: u64 = 268_435_456
+/// Relative path to the advisory exclusive feed lockfile.
+pub const FEED_LOCK_REL: str = ".vaelget-feed.lock"
+/// Relative path to the recoverable write-ahead transaction marker.
+pub const FEED_TXN_REL: str = ".vaelget-feed.txn"
+/// Default relative path to the Tier-1 zstd-compressed NDJSON catalog.
+pub const DEFAULT_CATALOG_REL: str = "catalog.ndjson.zst"
+/// Default relative path to the approved alias index.
+pub const DEFAULT_ALIASES_REL: str = "aliases.ndjson.zst"
+/// Default relative path to the tag index.
+pub const DEFAULT_TAGS_REL: str = "tags.ndjson.zst"
+/// Relative path to the derived JSON registry index snapshot.
+pub const DEFAULT_INDEX_JSON_REL: str = "index.json"
+/// Relative path to the zstd-compressed derived JSON registry index snapshot.
+pub const DEFAULT_INDEX_ZST_REL: str = "index.json.zst"
+/// Relative path to the root v2 feed discovery descriptor.
+pub const FEED_JSON_REL: str = "feed.json"
+/// Relative path to the detached Ed25519 feed signature file.
+pub const FEED_SIG_REL: str = "feed.json.sig"
+
+priv const MAX_TEMP_ATTEMPTS: u64 = 128
+
+priv fn reg_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Registry { message: message.clone() }
+}
+
+priv fn ascii_lower_reg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn strip_prefix_reg(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_suffix_reg(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn is_ascii_lower_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_two_digits_u64(mut out: str, n: u64) {
+    if n < 10 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, n)
+}
+
+priv fn push_four_digits_i64(mut out: str, n: i64) {
+    if n < 0 {
+        out.push("-")
+        let abs = (0i64 - n).to_u64()
+        if abs < 1000 { out.push("0") }
+        if abs < 100 { out.push("0") }
+        if abs < 10 { out.push("0") }
+        std.text.push_u64(mut out, abs)
+    } else {
+        let v = n.to_u64()
+        if v < 1000 { out.push("0") }
+        if v < 100 { out.push("0") }
+        if v < 10 { out.push("0") }
+        std.text.push_u64(mut out, v)
+    }
+}
+
+priv fn parse_fixed_digits_u64(s: str, want_len: u64, label: str, raw: str) -> u64 fails { vaelget.core.CoreError } {
+    if s.len() != want_len {
+        fail reg_err("invalid $label in timestamp \"$raw\"")
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit_byte(s.byte(i)) {
+            fail reg_err("invalid $label in timestamp \"$raw\"")
+        }
+    }
+    std.num.parse_u64(s) catch {
+        _ => fail reg_err("invalid $label in timestamp \"$raw\""),
+    }
+}
+
+priv fn split_once_char(s: str, sep: str) -> Option<(str, str)> {
+    let pos = s.find(sep) catch {
+        NotFound {} => return .None,
+    }
+    .Some((s[0..pos].clone(), s[pos + sep.len()..s.len()].clone()))
+}
+
+priv fn pretty_json(compact: str) -> str fails { vaelget.core.CoreError } {
+    std.json.format_pretty(compact) catch {
+        err => fail reg_err("failed to format JSON: ${err.format()}"),
+    }
+}
+
+priv fn json_encode_bytes<T: std.Json>(value: T) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode(value))
+}
+
+priv fn json_encode_pretty_bytes<T: std.Json>(value: T) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let compact = std.json.encode(value)
+    let pretty = pretty_json(compact)?
+    std.bytes.of_str(pretty)
+}
+
+priv fn utf8_from_vec(bytes: Vec<u8>, label: str) -> str fails { vaelget.core.CoreError } {
+    std.text.from_utf8(bytes) catch {
+        std.Malformed {} => fail reg_err("$label is not valid UTF-8"),
+    }
+}
+
+priv fn utf8_from_slice(bytes: [u8], label: str) -> str fails { vaelget.core.CoreError } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed {} => fail reg_err("$label is not valid UTF-8"),
+    }
+}
+
+priv fn zstd_compress_str(s: str) -> Vec<u8> {
+    std.compress.zstd.compress(std.bytes.of_str(s).view_of())
+}
+
+priv fn zstd_decompress_utf8(bytes: [u8], label: str) -> str fails { vaelget.core.CoreError } {
+    let raw = std.compress.zstd.decompress(bytes, MAX_CATALOG_DECOMPRESSED_BYTES) catch {
+        err => fail reg_err("invalid $label stream: ${std.text.show(err)}"),
+    }
+    if raw.len() > MAX_CATALOG_DECOMPRESSED_BYTES {
+        fail reg_err("$label exceeds decompressed size limit")
+    }
+    utf8_from_vec(raw, label)?
+}
+
+// ----- Public feed protocol and descriptor types -----
+
+/// Server-assisted `api` protocol endpoints advertised by `feed.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ApiProtocolSpec {
+    pub base_url: str,
+    pub search: str,
+    pub package: str,
+    @std.Json(omit_empty: true) pub auth: Option<str> = .None,
+    @std.Json(omit_empty: true) pub aliases: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tags: Option<str> = .None,
+}
+
+/// Static 3-tier `flat` protocol specification advertised by `feed.json`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct FlatProtocolSpec {
+    pub catalog: str,
+    pub catalog_sha256: str,
+    pub index_template: str,
+    pub shard_scheme: str,
+    pub manifest_format: str,
+    @std.Json(omit_empty: true) pub aliases: Option<str> = .None,
+    @std.Json(omit_empty: true) pub aliases_sha256: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tags: Option<str> = .None,
+    @std.Json(omit_empty: true) pub tags_sha256: Option<str> = .None,
+}
+
+/// Top-level `feed.json` discovery descriptor (`schema_version = 2`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct FeedDescriptor {
+    pub schema_version: u32,
+    pub name: str,
+    @std.Json(omit_empty: true) pub base_url: Option<str> = .None,
+    pub snapshot_version: u64,
+    pub generated_at: str,
+    @std.Json(omit_empty: true) pub expires_at: Option<str> = .None,
+    @std.Json(omit_empty: true) pub api: Option<ApiProtocolSpec> = .None,
+    @std.Json(omit_empty: true) pub flat: Option<FlatProtocolSpec> = .None,
+}
+
+/// Decodes a strict v2 `FeedDescriptor` from JSON bytes.
+pub fn FeedDescriptor.from_json_bytes(bytes: [u8]) -> FeedDescriptor fails { vaelget.core.CoreError } {
+    let text = utf8_from_slice(bytes, "feed.json")?
+    FeedDescriptor.from_json(text)?
+}
+
+/// Decodes a strict v2 `FeedDescriptor` from JSON text.
+pub fn FeedDescriptor.from_json(text: str) -> FeedDescriptor fails { vaelget.core.CoreError } {
+    let desc = std.json.decode<FeedDescriptor>(text) catch {
+        err => fail reg_err("invalid feed.json: ${err.format()}"),
+    }
+    if desc.schema_version != 2 {
+        fail reg_err("unsupported feed schema_version")
+    }
+    desc
+}
+
+/// Encodes a `FeedDescriptor` as pretty-printed canonical JSON bytes.
+pub fn FeedDescriptor.to_json_bytes(desc: FeedDescriptor) -> Vec<u8> fails { vaelget.core.CoreError } {
+    json_encode_pretty_bytes(desc)?
+}
+
+/// Encodes a `FeedDescriptor` as pretty-printed JSON text.
+pub fn FeedDescriptor.to_json_pretty(desc: FeedDescriptor) -> str fails { vaelget.core.CoreError } {
+    pretty_json(std.json.encode(desc))?
+}
+
+/// Wire representation for `vaelget.core.TargetTriple` in JSON indexes.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TargetTripleWire {
+    os: str,
+    arch: str,
+    @std.Json(omit_empty: true) abi: Option<str> = .None,
+}
+
+priv fn target_to_wire(t: vaelget.core.TargetTriple) -> TargetTripleWire {
+    TargetTripleWire {
+        os: t.os.as_str(),
+        arch: t.arch.as_str(),
+        abi: t.abi.clone(),
+    }
+}
+
+priv fn target_from_wire(w: TargetTripleWire) -> vaelget.core.TargetTriple fails { vaelget.core.CoreError } {
+    let os = vaelget.core.TargetOs.parse(w.os)?
+    let arch = vaelget.core.TargetArch.parse(w.arch)?
+    vaelget.core.TargetTriple.new(os, arch, w.abi)?
+}
+
+priv fn targets_to_wire(targets: [vaelget.core.TargetTriple]) -> Vec<TargetTripleWire> {
+    let out: Vec<TargetTripleWire> = []
+    for t in targets {
+        out.push(target_to_wire(t))
+    }
+    out
+}
+
+priv fn targets_from_wire(wires: [TargetTripleWire]) -> Vec<vaelget.core.TargetTriple> fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.TargetTriple> = []
+    for w in wires {
+        out.push(target_from_wire(w)?)
+    }
+    out
+}
+
+priv fn tags_to_strs(tags: [vaelget.core.PackageTag]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags {
+        out.push(t.as_str())
+    }
+    out
+}
+
+priv fn tags_from_strs(raw: [str]) -> Vec<vaelget.core.PackageTag> fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.PackageTag> = []
+    for s in raw {
+        out.push(vaelget.core.PackageTag.new(s)?)
+    }
+    out
+}
+
+priv fn aliases_to_strs(aliases: [vaelget.core.PackageAlias]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in aliases {
+        out.push(a.as_str())
+    }
+    out
+}
+
+priv fn aliases_from_strs(raw: [str]) -> Vec<vaelget.core.PackageAlias> fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.PackageAlias> = []
+    for s in raw {
+        out.push(vaelget.core.PackageAlias.new(s)?)
+    }
+    out
+}
+
+priv fn ids_to_strs(ids: [vaelget.core.PackageId]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in ids {
+        out.push(id.as_str())
+    }
+    out
+}
+
+priv fn ids_from_strs(raw: [str]) -> Vec<vaelget.core.PackageId> fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.PackageId> = []
+    for s in raw {
+        out.push(vaelget.core.PackageId.new(s)?)
+    }
+    out
+}
+
+/// Tier-1 compact search catalog entry serialized as one line in `catalog.ndjson.zst`.
+@derive(Eq, Show)
+pub struct CatalogEntry {
+    pub id: vaelget.core.PackageId,
+    pub name: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub latest: str,
+    pub targets: Vec<vaelget.core.TargetTriple> = [],
+    pub summary: Option<str> = .None,
+    pub tags: Vec<vaelget.core.PackageTag> = [],
+    pub aliases: Vec<vaelget.core.PackageAlias> = [],
+    pub highest_risk: str,
+    pub index_sha256: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CatalogEntryWire {
+    id: str,
+    name: str,
+    kind: str,
+    latest: str,
+    @std.Json(default: false) targets: Vec<TargetTripleWire> = [],
+    @std.Json(omit_empty: true) summary: Option<str> = .None,
+    tags: Vec<str> = [],
+    @std.Json(omit_empty: true) aliases: Vec<str> = [],
+    highest_risk: str,
+    index_sha256: str,
+}
+
+priv fn catalog_entry_to_wire(e: CatalogEntry) -> CatalogEntryWire {
+    CatalogEntryWire {
+        id: e.id.as_str(),
+        name: e.name.clone(),
+        kind: e.kind.as_str(),
+        latest: e.latest.clone(),
+        targets: targets_to_wire(e.targets.view_of()),
+        summary: e.summary.clone(),
+        tags: tags_to_strs(e.tags.view_of()),
+        aliases: aliases_to_strs(e.aliases.view_of()),
+        highest_risk: e.highest_risk.clone(),
+        index_sha256: e.index_sha256.clone(),
+    }
+}
+
+priv fn catalog_entry_from_wire(w: CatalogEntryWire) -> CatalogEntry fails { vaelget.core.CoreError } {
+    CatalogEntry {
+        id: vaelget.core.PackageId.new(w.id)?,
+        name: w.name.clone(),
+        kind: vaelget.manifest.PackageKind.parse(w.kind)?,
+        latest: w.latest.clone(),
+        targets: targets_from_wire(w.targets.view_of())?,
+        summary: w.summary.clone(),
+        tags: tags_from_strs(w.tags.view_of())?,
+        aliases: aliases_from_strs(w.aliases.view_of())?,
+        highest_risk: w.highest_risk.clone(),
+        index_sha256: w.index_sha256.clone(),
+    }
+}
+
+/// Tier-2 per-version line inside `index/<shard>/<scope>/<name>.ndjson`.
+@derive(Eq, Show)
+pub struct FlatIndexVersion {
+    pub version: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub sha256: str,
+    pub artifact: str,
+    pub manifest: str,
+    pub manifest_sha256: str,
+    pub sig: Option<str> = .None,
+    pub targets: Vec<vaelget.core.TargetTriple> = [],
+    pub highest_risk: str,
+    pub yanked: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct FlatIndexVersionWire {
+    version: str,
+    kind: str,
+    sha256: str,
+    artifact: str,
+    manifest: str,
+    manifest_sha256: str,
+    @std.Json(omit_empty: true) sig: Option<str> = .None,
+    targets: Vec<TargetTripleWire> = [],
+    highest_risk: str,
+    yanked: bool = false,
+}
+
+priv fn flat_version_to_wire(v: FlatIndexVersion) -> FlatIndexVersionWire {
+    FlatIndexVersionWire {
+        version: v.version.clone(),
+        kind: v.kind.as_str(),
+        sha256: v.sha256.clone(),
+        artifact: v.artifact.clone(),
+        manifest: v.manifest.clone(),
+        manifest_sha256: v.manifest_sha256.clone(),
+        sig: v.sig.clone(),
+        targets: targets_to_wire(v.targets.view_of()),
+        highest_risk: v.highest_risk.clone(),
+        yanked: v.yanked,
+    }
+}
+
+priv fn flat_version_from_wire(w: FlatIndexVersionWire) -> FlatIndexVersion fails { vaelget.core.CoreError } {
+    FlatIndexVersion {
+        version: w.version.clone(),
+        kind: vaelget.manifest.PackageKind.parse(w.kind)?,
+        sha256: w.sha256.clone(),
+        artifact: w.artifact.clone(),
+        manifest: w.manifest.clone(),
+        manifest_sha256: w.manifest_sha256.clone(),
+        sig: w.sig.clone(),
+        targets: targets_from_wire(w.targets.view_of())?,
+        highest_risk: w.highest_risk.clone(),
+        yanked: w.yanked,
+    }
+}
+
+/// Result of an idempotent publish or crawl operation.
+@derive(Eq, Show)
+pub enum PublishStatus {
+    Published { version: PublishedVersion },
+    Unchanged { version: PublishedVersion },
+}
+
+/// Returns the underlying `PublishedVersion`.
+pub fn PublishStatus.into_version(s: PublishStatus) -> PublishedVersion {
+    match s {
+        .Published { version } => version.clone(),
+        .Unchanged { version } => version.clone(),
+    }
+}
+
+/// Returns `true` when this publish changed feed contents.
+pub fn PublishStatus.was_published(s: PublishStatus) -> bool {
+    s is .Published { .. }
+}
+
+/// Full verification report produced by `verify_feed`.
+@derive(Eq, Show)
+pub struct FeedVerifyReport {
+    pub name: str,
+    pub schema_version: u32,
+    pub snapshot_version: u64,
+    pub generated_at: str,
+    pub expires_at: Option<str> = .None,
+    pub signature_verified: bool,
+    pub verified_key_id: Option<str> = .None,
+    pub package_count: u64,
+    pub catalog_sha256: str,
+    pub alias_count: u64,
+    pub tag_count: u64,
+}
+
+/// High-level summary metadata describing a feed snapshot.
+@derive(Eq, Show)
+pub struct FeedMetadata {
+    pub schema_version: u32,
+    pub name: str,
+    pub base_url: Option<str> = .None,
+    pub snapshot_version: u64,
+    pub generated_at: str,
+    pub expires_at: Option<str> = .None,
+    pub package_count: u64,
+    pub alias_count: u64,
+    pub tag_count: u64,
+    pub has_api: bool,
+    pub has_flat: bool,
+}
+
+/// Origin location for opening a registry feed.
+@derive(Eq, Show)
+pub enum FeedSource {
+    Local { path: str },
+    File { path: str },
+    Https { url: str },
+}
+
+/// Parses a local path, `file://` URI, or `https://` URL into a `FeedSource`.
+pub fn FeedSource.parse(location: str) -> FeedSource fails { vaelget.core.CoreError } {
+    if strip_prefix_reg(location, "file://") is .Some(path) {
+        if path.is_empty() {
+            fail reg_err("file:// feed URI cannot be empty")
+        }
+        return FeedSource.File { path: path }
+    }
+    if location.starts_with("https://") {
+        let clean = trim_trailing_slashes(location)
+        return FeedSource.Https { url: clean }
+    }
+    if location.starts_with("http://") {
+        fail reg_err("refusing insecure http:// registry URL: $location")
+    }
+    if location.trim().is_empty() {
+        fail reg_err("registry location cannot be empty")
+    }
+    FeedSource.Local { path: location.clone() }
+}
+
+/// Returns the canonical string form of this feed source.
+pub fn FeedSource.location(s: FeedSource) -> str {
+    match s {
+        .Local { path } => path.clone(),
+        .File { path } => "file://$path",
+        .Https { url } => url.clone(),
+    }
+}
+
+/// Verification policy applied when opening or verifying a feed.
+@derive(Eq, Show)
+pub struct FeedVerificationPolicy {
+    pub require_signature: bool = false,
+    pub trusted_keys: Vec<vaelget.core.VerifyingKey> = [],
+    pub enforce_expiry: bool = true,
+    pub allow_legacy_v1: bool = true,
+}
+
+/// Constructs a policy that requires a valid Ed25519 signature from `trusted_keys`.
+pub fn FeedVerificationPolicy.signed(trusted_keys: Vec<vaelget.core.VerifyingKey>) -> FeedVerificationPolicy {
+    FeedVerificationPolicy {
+        require_signature: true,
+        trusted_keys: trusted_keys.clone(),
+        enforce_expiry: true,
+        allow_legacy_v1: false,
+    }
+}
+
+/// Constructs a policy allowing unsigned feeds while still checking hashes and expiry.
+pub fn FeedVerificationPolicy.unsigned() -> FeedVerificationPolicy {
+    FeedVerificationPolicy {
+        require_signature: false,
+        trusted_keys: [],
+        enforce_expiry: true,
+        allow_legacy_v1: true,
+    }
+}
+
+/// Options accepted by `open_feed`.
+@derive(Eq, Show)
+pub struct FeedOpenOptions {
+    pub source: FeedSource,
+    pub policy: FeedVerificationPolicy = FeedVerificationPolicy {},
+    pub verify_full: bool = true,
+}
+
+/// Constructs options for opening a local directory feed.
+pub fn FeedOpenOptions.local(path: str, policy: FeedVerificationPolicy = FeedVerificationPolicy {}) -> FeedOpenOptions {
+    FeedOpenOptions {
+        source: FeedSource.Local { path: path.clone() },
+        policy: policy.clone(),
+        verify_full: true,
+    }
+}
+
+/// Constructs options for opening an HTTPS feed.
+pub fn FeedOpenOptions.https(url: str, policy: FeedVerificationPolicy = FeedVerificationPolicy {}) -> FeedOpenOptions {
+    FeedOpenOptions {
+        source: FeedSource.Https { url: trim_trailing_slashes(url) },
+        policy: policy.clone(),
+        verify_full: true,
+    }
+}
+
+/// Trust and integrity outcome returned by `open_feed`.
+@derive(Eq, Show)
+pub struct FeedTrustSummary {
+    pub metadata: FeedMetadata,
+    pub signature_verified: bool,
+    pub verified_key_id: Option<str> = .None,
+    pub catalog_sha256: str,
+    pub index_verified: bool,
+}
+
+/// One line in `aliases.ndjson.zst`: an approved alias bound to a package ID.
+@derive(Eq, Show)
+pub struct ApprovedAliasEntry {
+    pub alias: vaelget.core.PackageAlias,
+    pub id: vaelget.core.PackageId,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ApprovedAliasWire {
+    alias: str,
+    id: str,
+}
+
+/// One line in `tags.ndjson.zst`: a tag and sorted deduplicated package IDs carrying it.
+@derive(Eq, Show)
+pub struct TagIndexEntry {
+    pub tag: vaelget.core.PackageTag,
+    pub packages: Vec<vaelget.core.PackageId>,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TagIndexWire {
+    tag: str,
+    packages: Vec<str>,
+}
+
+// ----- Sharding and Tier-2 / Tier-3 path helpers -----
+
+/// Computes the 27-bucket `<scope>` shard (`"a"`..=`"z"`, else `"0"`).
+pub fn package_shard(id: vaelget.core.PackageId) -> str {
+    let sc = id.scope()
+    if sc.is_empty() {
+        return "0"
+    }
+    let first = sc.byte(0)
+    if is_ascii_lower_byte(first) {
+        sc[0..1].clone()
+    } else {
+        "0"
+    }
+}
+
+/// Computes the scope-sharded Tier-2 path `index/<shard>/<scope>/<name>.ndjson`.
+pub fn index_shard_rel_path(id: vaelget.core.PackageId) -> str {
+    let shard = package_shard(id)
+    let sc = id.scope()
+    let nm = id.name()
+    "index/$shard/$sc/$nm.ndjson"
+}
+
+priv fn validate_version_for_path(version: str) fails { vaelget.core.CoreError } {
+    if version.is_empty() || version.contains("/") || version.contains("\\") || str_contains_byte(version, 0) {
+        fail reg_err("invalid package version for registry path: \"$version\"")
+    }
+    let _ = semver.Version.parse(version) catch {
+        _ => fail reg_err("invalid package version for registry path: \"$version\""),
+    }
+}
+
+priv fn validated_tier3_path(rel: str, label: str) -> str fails { vaelget.core.CoreError } {
+    vaelget.core.validate_relative_path(rel) catch {
+        err => fail reg_err("invalid Tier-3 $label path: ${err.display()}"),
+    }
+}
+
+/// Computes the Tier-3 canonical manifest path `packages/<shard>/<scope>/<name>/vpkg.<version>.json`.
+pub fn package_manifest_rel_path(id: vaelget.core.PackageId, version: str) -> str fails { vaelget.core.CoreError } {
+    validate_version_for_path(version)?
+    let shard = package_shard(id)
+    let sc = id.scope()
+    let nm = id.name()
+    validated_tier3_path("packages/$shard/$sc/$nm/vpkg.$version.json", "manifest")?
+}
+
+/// Computes the Tier-3 `.vpkg` archive path `packages/<shard>/<scope>/<name>/<name>-<version>.vpkg`.
+pub fn package_vpkg_rel_path(id: vaelget.core.PackageId, version: str) -> str fails { vaelget.core.CoreError } {
+    validate_version_for_path(version)?
+    let shard = package_shard(id)
+    let sc = id.scope()
+    let nm = id.name()
+    validated_tier3_path("packages/$shard/$sc/$nm/$nm-$version.vpkg", "archive")?
+}
+
+/// Computes the Tier-3 detached `.vpkg.sig` path `packages/<shard>/<scope>/<name>/<name>-<version>.vpkg.sig`.
+pub fn package_sig_rel_path(id: vaelget.core.PackageId, version: str) -> str fails { vaelget.core.CoreError } {
+    validate_version_for_path(version)?
+    let shard = package_shard(id)
+    let sc = id.scope()
+    let nm = id.name()
+    validated_tier3_path("packages/$shard/$sc/$nm/$nm-$version.vpkg.sig", "signature")?
+}
+
+/// Collects sorted deduplicated target triples explicitly declared in a `VaelManifest`.
+pub fn collect_manifest_targets(manifest: vaelget.manifest.VaelManifest) -> Vec<vaelget.core.TargetTriple> {
+    let seen = Set.new<vaelget.core.TargetTriple>()
+    let out: Vec<vaelget.core.TargetTriple> = []
+    match manifest.package.kind {
+        .Meta => {
+            for t in manifest.targets {
+                if (try vaelget.core.TargetTriple.new(t.os, t.arch, t.abi)) is .Ok(triple) {
+                    if seen.insert(triple.clone()) {
+                        out.push(triple)
+                    }
+                }
+            }
+        },
+        .External => {
+            for s in manifest.sources {
+                if (try vaelget.core.TargetTriple.new(s.os, s.arch, s.abi)) is .Ok(triple) {
+                    if seen.insert(triple.clone()) {
+                        out.push(triple)
+                    }
+                }
+            }
+        },
+        .Package => {},
+    }
+    out.sort()
+    out
+}
+
+// ----- Zstd NDJSON encoders / decoders -----
+
+/// Encodes catalog entries into zstd-compressed NDJSON bytes.
+pub fn encode_catalog_zst(entries: [CatalogEntry]) -> Vec<u8> {
+    let ndjson = ""
+    for entry in entries {
+        let line = std.json.encode(catalog_entry_to_wire(entry))
+        ndjson.push(line)
+        ndjson.push("\n")
+    }
+    zstd_compress_str(ndjson)
+}
+
+/// Decompresses and strictly parses `catalog.ndjson.zst`.
+pub fn decode_catalog_zst(bytes: [u8]) -> Vec<CatalogEntry> fails { vaelget.core.CoreError } {
+    let text = zstd_decompress_utf8(bytes, "catalog.ndjson.zst")?
+    let entries: Vec<CatalogEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let wire = std.json.decode<CatalogEntryWire>(trimmed) catch {
+            err => fail reg_err("invalid catalog NDJSON line: ${err.format()}"),
+        }
+        entries.push(catalog_entry_from_wire(wire)?)
+    }
+    entries
+}
+
+/// Encodes approved aliases into zstd-compressed NDJSON bytes, rejecting duplicates.
+pub fn encode_aliases_zst(entries: [ApprovedAliasEntry]) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let seen = Set.new<str>()
+    let ndjson = ""
+    for entry in entries {
+        let key = entry.alias.as_str()
+        if !seen.insert(key.clone()) {
+            fail reg_err("duplicate approved alias \"$key\"")
+        }
+        let line = std.json.encode(ApprovedAliasWire { alias: key, id: entry.id.as_str() })
+        ndjson.push(line)
+        ndjson.push("\n")
+    }
+    zstd_compress_str(ndjson)
+}
+
+/// Decompresses and strictly parses `aliases.ndjson.zst`, rejecting duplicates.
+pub fn decode_aliases_zst(bytes: [u8]) -> Vec<ApprovedAliasEntry> fails { vaelget.core.CoreError } {
+    let text = zstd_decompress_utf8(bytes, "aliases.ndjson.zst")?
+    let seen = Set.new<str>()
+    let entries: Vec<ApprovedAliasEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let wire = std.json.decode<ApprovedAliasWire>(trimmed) catch {
+            err => fail reg_err("invalid aliases.ndjson.zst NDJSON line: ${err.format()}"),
+        }
+        let alias = vaelget.core.PackageAlias.new(wire.alias)?
+        let id = vaelget.core.PackageId.new(wire.id)?
+        let key = alias.as_str()
+        if !seen.insert(key.clone()) {
+            fail reg_err("duplicate approved alias \"$key\"")
+        }
+        entries.push(ApprovedAliasEntry { alias: alias, id: id })
+    }
+    entries
+}
+
+/// Encodes tag index entries into zstd-compressed NDJSON bytes, rejecting duplicates.
+pub fn encode_tags_zst(entries: [TagIndexEntry]) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let seen = Set.new<str>()
+    let ndjson = ""
+    for entry in entries {
+        let key = entry.tag.as_str()
+        if !seen.insert(key.clone()) {
+            fail reg_err("duplicate tag index entry \"$key\"")
+        }
+        let line = std.json.encode(TagIndexWire {
+            tag: key,
+            packages: ids_to_strs(entry.packages.view_of()),
+        })
+        ndjson.push(line)
+        ndjson.push("\n")
+    }
+    zstd_compress_str(ndjson)
+}
+
+/// Decompresses and strictly parses `tags.ndjson.zst`, rejecting duplicates.
+pub fn decode_tags_zst(bytes: [u8]) -> Vec<TagIndexEntry> fails { vaelget.core.CoreError } {
+    let text = zstd_decompress_utf8(bytes, "tags.ndjson.zst")?
+    let seen = Set.new<str>()
+    let entries: Vec<TagIndexEntry> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let wire = std.json.decode<TagIndexWire>(trimmed) catch {
+            err => fail reg_err("invalid tags.ndjson.zst NDJSON line: ${err.format()}"),
+        }
+        let tag = vaelget.core.PackageTag.new(wire.tag)?
+        let key = tag.as_str()
+        if !seen.insert(key.clone()) {
+            fail reg_err("duplicate tag index entry \"$key\"")
+        }
+        entries.push(TagIndexEntry {
+            tag: tag,
+            packages: ids_from_strs(wire.packages.view_of())?,
+        })
+    }
+    entries
+}
+
+/// Builds the deterministic sorted tag index from catalog entries.
+pub fn build_tag_index(catalog: [CatalogEntry]) -> Vec<TagIndexEntry> {
+    let by_tag: Map<vaelget.core.PackageTag, Set<vaelget.core.PackageId>> = Map.new()
+    for entry in catalog {
+        for tag in entry.tags {
+            match by_tag.get_view(tag) {
+                .Some(_) => {
+                    let s = by_tag.remove(tag) ?? Set.new<vaelget.core.PackageId>()
+                    let _ = s.insert(entry.id.clone())
+                    by_tag.insert(tag.clone(), s)
+                },
+                .None => {
+                    let s = Set.new<vaelget.core.PackageId>()
+                    let _ = s.insert(entry.id.clone())
+                    by_tag.insert(tag.clone(), s)
+                },
+            }
+        }
+    }
+    let tag_keys: Vec<vaelget.core.PackageTag> = []
+    for k in by_tag.keys_view() {
+        tag_keys.push(k.clone())
+    }
+    tag_keys.sort()
+    let out: Vec<TagIndexEntry> = []
+    for tag in tag_keys {
+        let pkgs: Vec<vaelget.core.PackageId> = []
+        if by_tag.lookup(tag) is .Some(set) {
+            for id in set.items_view() {
+                pkgs.push(id.clone())
+            }
+        }
+        pkgs.sort()
+        out.push(TagIndexEntry { tag: tag.clone(), packages: pkgs })
+    }
+    out
+}
+
+/// Encodes sharded `FlatIndexVersion` lines into deterministic NDJSON bytes.
+pub fn encode_ndjson_versions(versions: [FlatIndexVersion]) -> Vec<u8> {
+    let ndjson = ""
+    for ver in versions {
+        let line = std.json.encode(flat_version_to_wire(ver))
+        ndjson.push(line)
+        ndjson.push("\n")
+    }
+    std.bytes.of_str(ndjson)
+}
+
+/// Parses sharded `FlatIndexVersion` lines from NDJSON text.
+pub fn decode_ndjson_versions(raw: str) -> Vec<FlatIndexVersion> fails { vaelget.core.CoreError } {
+    let versions: Vec<FlatIndexVersion> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let wire = std.json.decode<FlatIndexVersionWire>(trimmed) catch {
+            err => fail reg_err("invalid package index NDJSON line: ${err.format()}"),
+        }
+        versions.push(flat_version_from_wire(wire)?)
+    }
+    versions
+}
+
+// ----- Duration, time, and hashing helpers -----
+
+/// Parses a human-friendly TTL duration like `30s`, `15m`, `24h`, `14d`, `2w`, or bare seconds.
+pub fn parse_duration_spec(spec: str) -> u64 fails { vaelget.core.CoreError } {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail reg_err("duration cannot be empty")
+    }
+    let (digits, mult): (str, u64) = if strip_suffix_reg(trimmed, "s") is .Some(n) {
+        (n, 1)
+    } else if strip_suffix_reg(trimmed, "m") is .Some(n) {
+        (n, 60)
+    } else if strip_suffix_reg(trimmed, "h") is .Some(n) {
+        (n, 3600)
+    } else if strip_suffix_reg(trimmed, "d") is .Some(n) {
+        (n, 86_400)
+    } else if strip_suffix_reg(trimmed, "w") is .Some(n) {
+        (n, 7 * 86_400)
+    } else {
+        (trimmed, 1)
+    }
+    if digits.is_empty() {
+        fail reg_err("invalid duration \"$spec\"")
+    }
+    for i in 0..digits.len() {
+        if !is_ascii_digit_byte(digits.byte(i)) {
+            fail reg_err("invalid duration \"$spec\"")
+        }
+    }
+    let count = std.num.parse_u64(digits) catch {
+        _ => fail reg_err("invalid duration \"$spec\""),
+    }
+    if count == 0 {
+        fail reg_err("duration must be greater than zero")
+    }
+    if count > std.u64.MAX / mult {
+        fail reg_err("duration overflows u64")
+    }
+    count * mult
+}
+
+/// Returns current UNIX epoch seconds from `std.sys.Clock`.
+pub fn now_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000_000i64).to_u64()
+    }
+}
+
+/// Returns the current UTC timestamp formatted as RFC-3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn now_rfc3339_utc() -> str needs { std.sys.Clock } {
+    format_epoch_rfc3339(now_epoch_secs())
+}
+
+priv fn civil_from_days_utc(days_since_epoch: i64) -> (i64, u64, u64) {
+    let z = days_since_epoch + 719_468i64
+    let era = if z >= 0 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = (z - era * 146_097i64).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1i64 } else { y }
+    (year, m, d)
+}
+
+priv fn days_from_civil_utc(year_in: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2 { year_in - 1i64 } else { year_in }
+    let era = if y >= 0 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = (y - era * 400i64).to_u64()
+    let m_adj = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * m_adj + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097i64 + doe.to_i64() - 719_468i64
+}
+
+priv fn is_leap_year_i64(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+priv fn days_in_month_utc(year: i64, month: u64) -> u64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year_i64(year) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Formats UNIX epoch seconds as RFC-3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_epoch_rfc3339(secs: u64) -> str {
+    let days = (secs / 86_400).to_i64()
+    let tod = secs % 86_400
+    let hour = tod / 3600
+    let min = (tod % 3600) / 60
+    let sec = tod % 60
+    let (year, month, day) = civil_from_days_utc(days)
+    let out = ""
+    push_four_digits_i64(mut out, year)
+    out.push("-")
+    push_two_digits_u64(mut out, month)
+    out.push("-")
+    push_two_digits_u64(mut out, day)
+    out.push("T")
+    push_two_digits_u64(mut out, hour)
+    out.push(":")
+    push_two_digits_u64(mut out, min)
+    out.push(":")
+    push_two_digits_u64(mut out, sec)
+    out.push("Z")
+    out
+}
+
+/// Parses an RFC-3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `+00:00`) into UNIX epoch seconds.
+pub fn parse_rfc3339_utc(raw: str) -> u64 fails { vaelget.core.CoreError } {
+    let trimmed = raw.trim()
+    let body = match strip_suffix_reg(trimmed, "Z") {
+        .Some(s) => s,
+        .None => match strip_suffix_reg(trimmed, "+00:00") {
+            .Some(s) => s,
+            .None => fail reg_err("expected UTC RFC-3339 timestamp, got \"$raw\""),
+        },
+    }
+    let (date_part, time_part) = match split_once_char(body, "T") {
+        .Some(pair) => pair,
+        .None => fail reg_err("invalid RFC-3339 timestamp \"$raw\""),
+    }
+    let time_no_frac = match split_once_char(time_part, ".") {
+        .Some((head, _)) => head,
+        .None => time_part,
+    }
+    let d_parts = date_part.split("-")
+    if d_parts.len() != 3 {
+        fail reg_err("invalid calendar date in timestamp \"$raw\"")
+    }
+    let year = parse_fixed_digits_u64(d_parts[0], 4, "date", raw)?.to_i64()
+    let month = parse_fixed_digits_u64(d_parts[1], 2, "month", raw)?
+    let day = parse_fixed_digits_u64(d_parts[2], 2, "day", raw)?
+    if month < 1 || month > 12 || day < 1 || day > days_in_month_utc(year, month) {
+        fail reg_err("invalid calendar date in timestamp \"$raw\"")
+    }
+    let t_parts = time_no_frac.split(":")
+    if t_parts.len() != 3 {
+        fail reg_err("invalid time in timestamp \"$raw\"")
+    }
+    let hour = parse_fixed_digits_u64(t_parts[0], 2, "hour", raw)?
+    let min = parse_fixed_digits_u64(t_parts[1], 2, "minute", raw)?
+    let sec = parse_fixed_digits_u64(t_parts[2], 2, "second", raw)?
+    if hour >= 24 || min >= 60 || sec >= 60 {
+        fail reg_err("invalid time in timestamp \"$raw\"")
+    }
+    let days = days_from_civil_utc(year, month, day)
+    if days < 0 {
+        fail reg_err("pre-epoch timestamp is unsupported: \"$raw\"")
+    }
+    days.to_u64() * 86_400 + hour * 3600 + min * 60 + sec
+}
+
+/// Computes lowercase SHA-256 hex for arbitrary bytes.
+pub fn bytes_sha256_hex(bytes: [u8]) -> str {
+    vaelget.core.sha256_hex(bytes)
+}
+
+priv fn check_feed_expiry(feed: FeedDescriptor) needs { std.sys.Clock } fails { vaelget.core.CoreError } {
+    if feed.expires_at is .Some(expires_at) {
+        let exp_epoch = parse_rfc3339_utc(expires_at)?
+        if now_epoch_secs() > exp_epoch {
+            fail reg_err("feed snapshot expired at $expires_at")
+        }
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+// ----- Symlink-safe filesystem, exclusive locking, and WAL commit helpers -----
+
+priv struct FeedWrite {
+    rel: str,
+    label: str,
+    bytes: Vec<u8>,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct FeedTxnEntry {
+    stage_rel: str,
+    target_rel: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct FeedTxn {
+    entries: Vec<FeedTxnEntry>,
+}
+
+priv fn normalize_root_path(root: str) -> str {
+    if std.os.target_os() == 1 {
+        let aliases: Vec<(str, str)> = [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ]
+        for (alias, actual) in aliases {
+            if root == alias {
+                return actual.clone()
+            }
+            if strip_prefix_reg(root, "$alias/") is .Some(rest) {
+                return "$actual/$rest"
+            }
+        }
+    }
+    root.clone()
+}
+
+priv fn split_root_components(path: str) -> (bool, Vec<str>) fails { vaelget.core.CoreError } {
+    if path.is_empty() || str_contains_byte(path, 0) {
+        fail reg_err("registry root path is empty or contains NUL")
+    }
+    let is_abs = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail reg_err("registry root contains an unsafe path component")
+        }
+        parts.push(seg.clone())
+    }
+    (is_abs, parts)
+}
+
+priv fn check_root_dir_nofollow(root: str) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let norm = normalize_root_path(root)
+    let (is_abs, parts) = split_root_components(norm)?
+    let current = if is_abs { "/" } else { "." }
+    let root_st = std.sys.Fs.lstat(current) catch {
+        err => fail reg_err("cannot inspect registry root: ${std.text.show(err.kind)}"),
+    }
+    if root_st.kind != .Dir {
+        fail reg_err("refusing symlink or non-directory in registry root path")
+    }
+    for part in parts {
+        current = if current == "/" { "/$part" } else if current == "." { part.clone() } else { "$current/$part" }
+        let st = std.sys.Fs.lstat(current) catch {
+            err => fail reg_err("cannot inspect registry root: ${std.text.show(err.kind)}"),
+        }
+        if st.kind == .Symlink {
+            fail reg_err("refusing symlink in registry root path")
+        }
+        if st.kind != .Dir {
+            fail reg_err("registry root path component is not a directory")
+        }
+    }
+    current
+}
+
+priv fn ensure_root_dir_nofollow(root: str) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let norm = normalize_root_path(root)
+    let (is_abs, parts) = split_root_components(norm)?
+    let current = if is_abs { "/" } else { "." }
+    for part in parts {
+        current = if current == "/" { "/$part" } else if current == "." { part.clone() } else { "$current/$part" }
+        let exists_st = try std.sys.Fs.lstat(current)
+        match exists_st {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail reg_err("refusing symlink in registry root path")
+                }
+                if st.kind != .Dir {
+                    fail reg_err("registry root path component is not a directory")
+                }
+            },
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail reg_err("cannot inspect registry root: ${std.text.show(err.kind)}")
+                }
+                let mk = try std.sys.Fs.create_dir(current)
+                match mk {
+                    .Ok(_) => {},
+                    .Err(mk_err) => {
+                        if mk_err.kind != .Exists {
+                            fail reg_err("cannot create registry root: ${std.text.show(mk_err.kind)}")
+                        }
+                    },
+                }
+                let st2 = std.sys.Fs.lstat(current) catch {
+                    e2 => fail reg_err("cannot inspect registry root: ${std.text.show(e2.kind)}"),
+                }
+                if st2.kind != .Dir {
+                    fail reg_err("refusing symlink or non-directory in registry root path")
+                }
+            },
+        }
+    }
+    current
+}
+
+priv fn validated_rel_parts(rel: str, label: str) -> Vec<str> fails { vaelget.core.CoreError } {
+    let valid = vaelget.core.validate_relative_path(rel) catch {
+        err => fail reg_err("unsafe $label path: ${err.display()}"),
+    }
+    let parts = valid.split("/")
+    if parts.is_empty() {
+        fail reg_err("$label path must not be empty")
+    }
+    parts
+}
+
+priv fn join_root_rel(root: str, rel: str) -> str {
+    if root == "/" {
+        "/$rel"
+    } else if root == "." {
+        rel.clone()
+    } else {
+        "$root/$rel"
+    }
+}
+
+priv fn ensure_rel_dir_nofollow(root: str, rel: str, label: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parts = validated_rel_parts(rel, label)?
+    let current = root.clone()
+    for part in parts {
+        current = join_root_rel(current, part)
+        let res = try std.sys.Fs.lstat(current)
+        match res {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail reg_err("refusing to follow symlink at $label")
+                }
+                if st.kind != .Dir {
+                    fail reg_err("$label is not a directory")
+                }
+            },
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+                }
+                let mk = try std.sys.Fs.create_dir(current)
+                match mk {
+                    .Ok(_) => {},
+                    .Err(mk_err) => {
+                        if mk_err.kind != .Exists {
+                            fail reg_err("cannot create $label: ${std.text.show(mk_err.kind)}")
+                        }
+                    },
+                }
+                let st2 = std.sys.Fs.lstat(current) catch {
+                    e2 => fail reg_err("cannot inspect $label: ${std.text.show(e2.kind)}"),
+                }
+                if st2.kind == .Symlink {
+                    fail reg_err("refusing to follow symlink at $label")
+                }
+                if st2.kind != .Dir {
+                    fail reg_err("$label is not a directory")
+                }
+            },
+        }
+    }
+}
+
+priv fn ensure_parent_dir_nofollow(root: str, rel: str, label: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parts = validated_rel_parts(rel, label)?
+    if parts.len() <= 1 {
+        return
+    }
+    let dir_parts: Vec<str> = parts.slice(0, parts.len() - 1)
+    let dir_rel = std.text.join(dir_parts, "/")
+    ensure_rel_dir_nofollow(root, dir_rel, label)?
+}
+
+priv fn walk_parent_nofollow(root: str, rel: str, label: str) -> Option<(str, str)> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parts = validated_rel_parts(rel, label)?
+    let parent = root.clone()
+    let dir_count = parts.len() - 1
+    for i in 0..dir_count {
+        parent = join_root_rel(parent, parts[i])
+        let res = try std.sys.Fs.lstat(parent)
+        match res {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail reg_err("refusing to follow symlink at $label")
+                }
+                if st.kind != .Dir {
+                    fail reg_err("$label parent is not a directory")
+                }
+            },
+            .Err(err) => {
+                if err.kind == .NotFound {
+                    return .None
+                }
+                fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+            },
+        }
+    }
+    .Some((parent, parts[dir_count].clone()))
+}
+
+priv fn check_writable_target_nofollow(root: str, rel: str, label: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (parent, leaf) = match walk_parent_nofollow(root, rel, label)? {
+        .Some(pair) => pair,
+        .None => fail reg_err("missing parent directory for $label"),
+    }
+    let full = join_root_rel(parent, leaf)
+    let res = try std.sys.Fs.lstat(full)
+    match res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at $label")
+            }
+            if st.kind != .File {
+                fail reg_err("$label is not a regular file")
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+}
+
+priv fn read_optional_nofollow(root: str, rel: str, label: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (parent, leaf) = match walk_parent_nofollow(root, rel, label)? {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let full = join_root_rel(parent, leaf)
+    let st_res = try std.sys.Fs.lstat(full)
+    match st_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at $label")
+            }
+            if st.kind != .File {
+                fail reg_err("$label is not a regular file")
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .None
+            }
+            fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+        },
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(full, max_bytes) catch {
+        err => {
+            if err.kind == .NotFound {
+                return .None
+            }
+            fail reg_err("failed to read $label: ${std.text.show(err.kind)}")
+        },
+    }
+    .Some(std.bytes.Bytes.into_vec(move raw))
+}
+
+priv fn regular_file_exists_nofollow(root: str, rel: str, label: str) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (parent, leaf) = match walk_parent_nofollow(root, rel, label)? {
+        .Some(pair) => pair,
+        .None => return false,
+    }
+    let full = join_root_rel(parent, leaf)
+    let res = try std.sys.Fs.lstat(full)
+    match res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at $label")
+            }
+            if st.kind != .File {
+                fail reg_err("$label is not a regular file")
+            }
+            true
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                false
+            } else {
+                fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+}
+
+priv fn remove_optional_nofollow(root: str, rel: str, label: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (parent, leaf) = match walk_parent_nofollow(root, rel, label)? {
+        .Some(pair) => pair,
+        .None => return,
+    }
+    let full = join_root_rel(parent, leaf)
+    let res = try std.sys.Fs.lstat(full)
+    match res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at $label")
+            }
+            if st.kind != .File {
+                fail reg_err("$label is not a regular file")
+            }
+            let rm = try std.sys.Fs.remove(full)
+            if rm is .Err(err) {
+                if err.kind != .NotFound {
+                    fail reg_err("failed to remove $label: ${std.text.show(err.kind)}")
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+}
+
+priv fn is_unsupported_sync_err(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.ENOSYS || code == std.os.ENOTSUP || code == std.os.EINVAL,
+        _ => false,
+    }
+}
+
+priv fn sync_dir_best_effort(dir_path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let res = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir_path))
+    if res is .Err(err) {
+        if !is_unsupported_sync_err(err.kind) {
+            fail reg_err("failed to sync directory: ${std.text.show(err.kind)}")
+        }
+    }
+}
+
+priv fn write_stage_nofollow(
+    root: str,
+    target_rel: str,
+    label: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let parts = validated_rel_parts(target_rel, label)?
+    let (parent, leaf) = match walk_parent_nofollow(root, target_rel, label)? {
+        .Some(pair) => pair,
+        .None => fail reg_err("missing parent directory for $label"),
+    }
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    let base_nonce = seed
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let counter = base_nonce + attempt
+        let temp_name = ".$leaf.tmp-$pid-$counter"
+        let stage_full = join_root_rel(parent, temp_name)
+        let open_res = try std.sys.Fs.open(stage_full, .CreateNew)
+        match open_res {
+            .Ok(fd) => {
+                let wres = try std.sys.Fs.write_all(fd, bytes)
+                let sres: Result<(), std.sys.IoError> = if wres.is_ok() {
+                    try std.sys.Fs.sync(fd, .Stable)
+                } else {
+                    .Ok(())
+                }
+                let cres = try std.sys.Fs.close(move fd)
+                if wres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(stage_full)
+                    fail reg_err("failed to write temp file for $label: ${std.text.show(err.kind)}")
+                }
+                if sres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(stage_full)
+                    fail reg_err("failed to sync temp file for $label: ${std.text.show(err.kind)}")
+                }
+                if cres is .Err(err) {
+                    let _ = try std.sys.Fs.remove(stage_full)
+                    fail reg_err("failed to close temp file for $label: ${std.text.show(err.kind)}")
+                }
+                if parts.len() == 1 {
+                    return temp_name
+                } else {
+                    let dir_parts: Vec<str> = parts.slice(0, parts.len() - 1)
+                    let dir_rel = std.text.join(dir_parts, "/")
+                    return "$dir_rel/$temp_name"
+                }
+            },
+            .Err(err) => {
+                if err.kind == .Exists {
+                    continue
+                }
+                fail reg_err("failed to create temp file for $label: ${std.text.show(err.kind)}")
+            },
+        }
+    }
+    fail reg_err("failed to allocate unique temp file for $label")
+}
+
+priv fn rename_staged_nofollow(
+    root: str,
+    stage_rel: str,
+    target_rel: str,
+    label: str,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (stage_parent, stage_leaf) = match walk_parent_nofollow(root, stage_rel, label)? {
+        .Some(pair) => pair,
+        .None => return false,
+    }
+    let stage_full = join_root_rel(stage_parent, stage_leaf)
+    let st_res = try std.sys.Fs.lstat(stage_full)
+    match st_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at staged $label")
+            }
+            if st.kind != .File {
+                fail reg_err("staged $label is not a regular file")
+            }
+        },
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return false
+            }
+            fail reg_err("cannot inspect staged $label: ${std.text.show(err.kind)}")
+        },
+    }
+    let (target_parent, target_leaf) = match walk_parent_nofollow(root, target_rel, label)? {
+        .Some(pair) => pair,
+        .None => fail reg_err("missing parent directory for $label"),
+    }
+    let target_full = join_root_rel(target_parent, target_leaf)
+    let tgt_res = try std.sys.Fs.lstat(target_full)
+    match tgt_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at $label")
+            }
+            if st.kind != .File {
+                fail reg_err("$label is not a regular file")
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail reg_err("cannot inspect $label: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+    std.sys.Fs.rename(stage_full, target_full) catch {
+        err => fail reg_err("failed to commit $label: ${std.text.show(err.kind)}"),
+    }
+    sync_dir_best_effort(target_parent)?
+    true
+}
+
+priv fn write_atomic_nofollow(
+    root: str,
+    rel: str,
+    label: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    check_writable_target_nofollow(root, rel, label)?
+    let stage_rel = write_stage_nofollow(root, rel, label, bytes)?
+    let ok = try rename_staged_nofollow(root, stage_rel, rel, label)
+    match ok {
+        .Ok(true) => {},
+        .Ok(false) => {
+            let _ = try remove_optional_nofollow(root, stage_rel, label)
+            fail reg_err("staged $label disappeared before commit")
+        },
+        .Err(err) => {
+            let _ = try remove_optional_nofollow(root, stage_rel, label)
+            fail err.clone()
+        },
+    }
+}
+
+priv fn lock_feed_exclusive(root: str) -> std.os.Fd needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let lock_path = join_root_rel(root, FEED_LOCK_REL)
+    let pre = try std.sys.Fs.lstat(lock_path)
+    match pre {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail reg_err("feed lock is not a regular non-symlink file")
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail reg_err("cannot inspect feed lock: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
+        err => fail reg_err("cannot open feed lock: ${std.text.show(err.kind)}"),
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind != .File {
+                std.sys.Fs.close_quiet(move fd)
+                fail reg_err("feed lock is not a regular non-symlink file")
+            }
+        },
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail reg_err("cannot inspect feed lock: ${std.text.show(err.kind)}")
+        },
+    }
+    let lres = try std.sys.Fs.lock(fd, .Exclusive)
+    if lres is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail reg_err("cannot lock feed: ${std.text.show(err.kind)}")
+    }
+    fd
+}
+
+priv fn unlock_feed(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(fd, .Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn recover_feed_txn(root: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = match read_optional_nofollow(root, FEED_TXN_REL, "feed transaction", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => return,
+    }
+    let text = utf8_from_vec(bytes, "feed transaction")?
+    let txn = std.json.decode<FeedTxn>(text) catch {
+        err => fail reg_err("cannot parse interrupted feed transaction marker: ${err.format()}"),
+    }
+    for entry in txn.entries {
+        let _ = vaelget.core.validate_relative_path(entry.stage_rel)?
+        let _ = vaelget.core.validate_relative_path(entry.target_rel)?
+        let applied = rename_staged_nofollow(root, entry.stage_rel, entry.target_rel, "feed transaction entry")?
+        if !applied && !regular_file_exists_nofollow(root, entry.target_rel, "feed transaction target")? {
+            fail reg_err("interrupted feed transaction is missing both staged and target files")
+        }
+    }
+    remove_optional_nofollow(root, FEED_TXN_REL, "feed transaction")?
+}
+
+priv fn cleanup_staged_entries(root: str, entries: [FeedTxnEntry]) needs { std.sys.Fs } {
+    for entry in entries {
+        let _ = try remove_optional_nofollow(root, entry.stage_rel, "staged feed file")
+    }
+}
+
+priv fn commit_feed_files_wal(root: str, files: [FeedWrite]) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    for file in files {
+        check_writable_target_nofollow(root, file.rel, file.label)?
+    }
+    let entries: Vec<FeedTxnEntry> = []
+    for file in files {
+        let sres = try write_stage_nofollow(root, file.rel, file.label, file.bytes.view_of())
+        match sres {
+            .Ok(stage_rel) => entries.push(FeedTxnEntry {
+                stage_rel: stage_rel,
+                target_rel: file.rel.clone(),
+            }),
+            .Err(err) => {
+                cleanup_staged_entries(root, entries.view_of())
+                fail err
+            },
+        }
+    }
+    let txn = FeedTxn { entries: entries }
+    let txn_bytes = match try json_encode_pretty_bytes(txn) {
+        .Ok(b) => b,
+        .Err(err) => {
+            cleanup_staged_entries(root, txn.entries.view_of())
+            fail err
+        },
+    }
+    let wtxn = try write_atomic_nofollow(root, FEED_TXN_REL, "feed transaction", txn_bytes.view_of())
+    if wtxn is .Err(err) {
+        cleanup_staged_entries(root, txn.entries.view_of())
+        fail err
+    }
+    for entry in txn.entries {
+        let applied = rename_staged_nofollow(root, entry.stage_rel, entry.target_rel, "feed update")?
+        if !applied {
+            fail reg_err("staged feed update disappeared before commit")
+        }
+    }
+    remove_optional_nofollow(root, FEED_TXN_REL, "feed transaction")?
+}
+
+priv fn check_no_pending_txn_local(root: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let txn_path = join_root_rel(root, FEED_TXN_REL)
+    let res = try std.sys.Fs.lstat(txn_path)
+    match res {
+        .Ok(_) => fail reg_err("interrupted uncommitted feed transaction (.vaelget-feed.txn); run a feed mutation to recover before verifying"),
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail reg_err("cannot inspect feed transaction marker: ${std.text.show(err.kind)}")
+            }
+        },
+    }
+}
+
+priv fn build_feed_metadata(desc: FeedDescriptor, pkg_count: u64, alias_count: u64, tag_count: u64) -> FeedMetadata {
+    FeedMetadata {
+        schema_version: desc.schema_version,
+        name: desc.name.clone(),
+        base_url: desc.base_url.clone(),
+        snapshot_version: desc.snapshot_version,
+        generated_at: desc.generated_at.clone(),
+        expires_at: desc.expires_at.clone(),
+        package_count: pkg_count,
+        alias_count: alias_count,
+        tag_count: tag_count,
+        has_api: desc.api.is_some(),
+        has_flat: desc.flat.is_some(),
+    }
+}
+
+// ----- Public feed lifecycle operations -----
+
+/// Initializes a new local v2 static flat-feed directory and returns its `FeedDescriptor`.
+pub fn init_feed(
+    root: str,
+    name: str,
+    base_url: Option<str>,
+) -> FeedDescriptor needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    if name.trim().is_empty() {
+        fail reg_err("registry name cannot be empty")
+    }
+    let root_norm = ensure_root_dir_nofollow(root)?
+    ensure_rel_dir_nofollow(root_norm, "index", "index directory")?
+    ensure_rel_dir_nofollow(root_norm, "packages", "packages directory")?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let catalog_bytes = encode_catalog_zst([])
+    let catalog_sha256 = bytes_sha256_hex(catalog_bytes.view_of())
+    let aliases_bytes = encode_aliases_zst([])?
+    let aliases_sha256 = bytes_sha256_hex(aliases_bytes.view_of())
+    let tags_bytes = encode_tags_zst([])?
+    let tags_sha256 = bytes_sha256_hex(tags_bytes.view_of())
+
+    let normalized_base: Option<str> = match base_url {
+        .Some(u) => .Some(trim_trailing_slashes(u)),
+        .None => .None,
+    }
+    let feed = FeedDescriptor {
+        schema_version: 2,
+        name: name.trim(),
+        base_url: normalized_base,
+        snapshot_version: 1,
+        generated_at: now_rfc3339_utc(),
+        expires_at: .None,
+        api: .None,
+        flat: .Some(FlatProtocolSpec {
+            catalog: DEFAULT_CATALOG_REL,
+            catalog_sha256: catalog_sha256,
+            index_template: "index/{shard}/{scope}/{name}.ndjson",
+            shard_scheme: "scope-27bucket",
+            manifest_format: "json",
+            aliases: .Some(DEFAULT_ALIASES_REL),
+            aliases_sha256: .Some(aliases_sha256),
+            tags: .Some(DEFAULT_TAGS_REL),
+            tags_sha256: .Some(tags_sha256),
+        }),
+    }
+    let feed_json = feed.to_json_bytes()?
+    let idx = build_registry_index(feed, [], [])
+    let idx_json = idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: DEFAULT_CATALOG_REL, label: "catalog", bytes: catalog_bytes },
+        FeedWrite { rel: DEFAULT_ALIASES_REL, label: "aliases", bytes: aliases_bytes },
+        FeedWrite { rel: DEFAULT_TAGS_REL, label: "tags", bytes: tags_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    feed
+}
+
+/// Signs `feed.json` at `root` with `key` (optionally updating `expires_at` first) and commits
+/// `feed.json.sig` through the exclusive lock and recoverable WAL protocol.
+pub fn sign_feed(
+    root: str,
+    key: vaelget.core.SigningKeyPair,
+    expires_in_secs: Option<u64>,
+) -> FeedDescriptor needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let original_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing feed.json: $root"),
+    }
+    let desc = FeedDescriptor.from_json_bytes(original_bytes.view_of())?
+    let writes: Vec<FeedWrite> = []
+    let feed_bytes = match expires_in_secs {
+        .Some(ttl) => {
+            let now = now_epoch_secs()
+            desc.snapshot_version = sat_add_u64(desc.snapshot_version, 1)
+            desc.generated_at = format_epoch_rfc3339(now)
+            desc.expires_at = .Some(format_epoch_rfc3339(sat_add_u64(now, ttl)))
+            let encoded = desc.to_json_bytes()?
+            writes.push(FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: encoded.clone() })
+            encoded
+        },
+        .None => original_bytes,
+    }
+    let env = key.sign_feed_bytes(feed_bytes.view_of())
+    let sig_file = vaelget.core.FeedSignatureFile.from_bundle([env])
+    let sig_pretty = pretty_json(sig_file.to_json())?
+    writes.push(FeedWrite {
+        rel: FEED_SIG_REL,
+        label: "feed.json.sig",
+        bytes: std.bytes.of_str(sig_pretty),
+    })
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    desc
+}
+
+/// Updates `expires_at` (and bumps `snapshot_version` + `generated_at`) on an unsigned `feed.json`.
+pub fn update_feed_expiry(
+    root: str,
+    expires_in_secs: u64,
+) -> FeedDescriptor needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let raw = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing feed.json: $root"),
+    }
+    let desc = FeedDescriptor.from_json_bytes(raw.view_of())?
+    let now = now_epoch_secs()
+    desc.snapshot_version = sat_add_u64(desc.snapshot_version, 1)
+    desc.generated_at = format_epoch_rfc3339(now)
+    desc.expires_at = .Some(format_epoch_rfc3339(sat_add_u64(now, expires_in_secs)))
+    let encoded = desc.to_json_bytes()?
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: encoded },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    desc
+}
+
+/// Verifies a feed against `policy`, pinning the verified descriptor on `client`.
+pub fn verify_feed(
+    mut client: RegistryClient,
+    policy: FeedVerificationPolicy,
+) -> FeedVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    verify_feed_with_policy(mut client, policy)?
+}
+
+/// Opens a registry feed, verifies trust/integrity according to `options`, and returns
+/// the pinned `RegistryClient` paired with its `FeedTrustSummary`.
+pub fn open_feed(
+    options: FeedOpenOptions,
+) -> (RegistryClient, FeedTrustSummary) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let client = RegistryClient.open(options.source.location())?
+    if options.verify_full {
+        let report = verify_feed_with_policy(mut client, options.policy)?
+        let desc = match client.feed_descriptor_optional()? {
+            .Some(d) => d,
+            .None => fail reg_err("verified feed descriptor missing"),
+        }
+        let summary = FeedTrustSummary {
+            metadata: build_feed_metadata(desc, report.package_count, report.alias_count, report.tag_count),
+            signature_verified: report.signature_verified,
+            verified_key_id: report.verified_key_id,
+            catalog_sha256: report.catalog_sha256,
+            index_verified: true,
+        }
+        return (client, summary)
+    }
+    if options.policy.allow_legacy_v1 && !options.policy.require_signature && options.policy.trusted_keys.is_empty() {
+        if (client.feed_descriptor_optional()?) is .None {
+            let meta = client.metadata()?
+            let summary = FeedTrustSummary {
+                metadata: FeedMetadata {
+                    schema_version: meta.schema_version,
+                    name: meta.name,
+                    base_url: meta.base_url,
+                    snapshot_version: 0,
+                    generated_at: "",
+                    expires_at: .None,
+                    package_count: meta.packages.len(),
+                    alias_count: 0,
+                    tag_count: 0,
+                    has_api: false,
+                    has_flat: false,
+                },
+                signature_verified: false,
+                verified_key_id: .None,
+                catalog_sha256: "",
+                index_verified: false,
+            }
+            return (client, summary)
+        }
+    }
+    let verified_key_id = verify_client_trust_with_policy(mut client, options.policy)?
+    let desc = match client.feed_descriptor_optional()? {
+        .Some(d) => d,
+        .None => fail reg_err("signed feed required, but registry has no v2 feed.json"),
+    }
+    let cat_sha = match desc.flat {
+        .Some(flat) => flat.catalog_sha256.clone(),
+        .None => "",
+    }
+    let pkg_count: u64 = match desc.flat {
+        .Some(_) => client.metadata()?.packages.len(),
+        .None => 0,
+    }
+    let alias_count = client.aliases()?.len()
+    let tag_count = client.tags()?.len()
+    let summary = FeedTrustSummary {
+        metadata: build_feed_metadata(desc, pkg_count, alias_count, tag_count),
+        signature_verified: verified_key_id.is_some(),
+        verified_key_id: verified_key_id,
+        catalog_sha256: cat_sha,
+        index_verified: false,
+    }
+    (client, summary)
+}
+
+/// Publishes either a `.vpkg` archive (idempotently) or a standalone manifest into a feed.
+pub fn publish_to_feed(
+    root: str,
+    path: str,
+    force: bool,
+) -> PublishStatus needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let lower = ascii_lower_reg(path)
+    if lower.ends_with(".vpkg") {
+        publish_vpkg_idempotent(root, path, force)?
+    } else {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, path: err_path } => fail vaelget.core.io_error(std.sys.IoError { kind: kind, path: err_path }),
+            std.Malformed {} => fail reg_err("manifest is not valid UTF-8: $path"),
+        }
+        let format = vaelget.manifest.ManifestFormat.from_path(path)?
+        let manifest = vaelget.manifest.VaelManifest.parse(raw, format)?
+        publish_manifest_value_idempotent(root, manifest, force)?
+    }
+}
+
+priv fn collect_shard_files_nofollow(
+    dir_path: str,
+    rel_prefix: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let listing = std.sys.Fs.list(dir_path) catch {
+        err => {
+            if err.kind == .NotFound {
+                return
+            }
+            fail reg_err("cannot list shard directory: ${std.text.show(err.kind)}")
+        },
+    }
+    for entry in listing {
+        let child_full = join_root_rel(dir_path, entry.name)
+        let child_rel = if rel_prefix.is_empty() { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
+        let st = std.sys.Fs.lstat(child_full) catch {
+            err => fail reg_err("cannot inspect shard entry: ${std.text.show(err.kind)}"),
+        }
+        if st.kind == .Symlink {
+            fail reg_err("refusing symlink inside index directory: $child_rel")
+        }
+        if st.kind == .Dir {
+            collect_shard_files_nofollow(child_full, child_rel, mut out)?
+        } else if st.kind == .File && entry.name.ends_with(".ndjson") {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Rebuilds `catalog.ndjson.zst`, `tags.ndjson.zst`, `index.json`, and `index.json.zst`
+/// from verified `index/` shards and Tier-3 manifests while preserving approved aliases.
+pub fn rebuild_feed_index(
+    root: str,
+) -> FeedDescriptor needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing feed.json: $root"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let catalog_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let tags_rel = match flat.tags {
+        .Some(r) => vaelget.core.validate_relative_path(r)?,
+        .None => DEFAULT_TAGS_REL,
+    }
+    let existing_aliases = read_approved_alias_map_locked(root_norm, feed)?
+    let aliases_by_id: Map<vaelget.core.PackageId, Vec<vaelget.core.PackageAlias>> = Map.new()
+    let alias_entries: Vec<ApprovedAliasEntry> = []
+    let alias_keys: Vec<vaelget.core.PackageAlias> = []
+    for k in existing_aliases.keys_view() {
+        alias_keys.push(k.clone())
+    }
+    alias_keys.sort()
+    for a in alias_keys {
+        if existing_aliases.lookup(a) is .Some(pkg_id) {
+            alias_entries.push(ApprovedAliasEntry { alias: a.clone(), id: pkg_id.clone() })
+            match aliases_by_id.get_view(pkg_id) {
+                .Some(_) => {
+                    let list = aliases_by_id.remove(pkg_id) ?? []
+                    list.push(a.clone())
+                    aliases_by_id.insert(pkg_id, list)
+                },
+                .None => {
+                    aliases_by_id.insert(pkg_id, [a.clone()])
+                },
+            }
+        }
+    }
+
+    let shard_rels: Vec<str> = []
+    collect_shard_files_nofollow(join_root_rel(root_norm, "index"), "index", mut shard_rels)?
+    shard_rels.sort()
+
+    let catalog_entries: Vec<CatalogEntry> = []
+    for shard_rel in shard_rels {
+        let shard_bytes = match read_optional_nofollow(root_norm, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? {
+            .Some(b) => b,
+            .None => continue,
+        }
+        let shard_sha = bytes_sha256_hex(shard_bytes.view_of())
+        let shard_text = utf8_from_vec(shard_bytes, shard_rel)?
+        let versions = decode_ndjson_versions(shard_text)?
+        if versions.is_empty() {
+            continue
+        }
+        sort_flat_versions(mut versions)
+        let selected_opt: Option<u64> = .None
+        for rev in 0..versions.len() {
+            let idx = versions.len() - 1 - rev
+            if !versions[idx].yanked {
+                selected_opt = .Some(idx)
+                break
+            }
+        }
+        let selected_idx = match selected_opt {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        let latest_ver = versions[selected_idx].clone()
+        let _ = vaelget.core.validate_relative_path(latest_ver.manifest)?
+        let _ = vaelget.core.validate_relative_path(latest_ver.artifact)?
+        let m_bytes = match read_optional_nofollow(root_norm, latest_ver.manifest, "manifest", MAX_METADATA_FILE_BYTES)? {
+            .Some(b) => b,
+            .None => fail reg_err("missing Tier-3 manifest ${latest_ver.manifest}"),
+        }
+        if bytes_sha256_hex(m_bytes.view_of()) != latest_ver.manifest_sha256 {
+            fail reg_err("manifest sha256 mismatch for ${latest_ver.manifest}")
+        }
+        let m_text = utf8_from_vec(m_bytes, latest_ver.manifest)?
+        let manifest = vaelget.manifest.VaelManifest.parse(m_text, .Json)?
+        let pkg_id = manifest.package.id
+        if index_shard_rel_path(pkg_id) != shard_rel {
+            fail reg_err("shard path mismatch for ${pkg_id.as_str()}: expected ${index_shard_rel_path(pkg_id)}, got $shard_rel")
+        }
+        let target_set = Set.new<vaelget.core.TargetTriple>()
+        let targets: Vec<vaelget.core.TargetTriple> = []
+        for ver in versions {
+            for t in ver.targets {
+                if target_set.insert(t.clone()) {
+                    targets.push(t.clone())
+                }
+            }
+        }
+        targets.sort()
+        let preserved_aliases: Vec<vaelget.core.PackageAlias> = aliases_by_id.lookup(pkg_id) ?? []
+        catalog_entries.push(CatalogEntry {
+            id: pkg_id.clone(),
+            name: manifest.package.name,
+            kind: manifest.package.kind,
+            latest: latest_ver.version.clone(),
+            targets: targets,
+            summary: manifest.package.description,
+            tags: manifest.package.tags,
+            aliases: preserved_aliases,
+            highest_risk: latest_ver.highest_risk.clone(),
+            index_sha256: shard_sha,
+        })
+    }
+    sort_catalog_entries(mut catalog_entries)
+
+    let catalog_bytes = encode_catalog_zst(catalog_entries.view_of())
+    let catalog_sha = bytes_sha256_hex(catalog_bytes.view_of())
+    let tag_index = build_tag_index(catalog_entries.view_of())
+    let tags_bytes = encode_tags_zst(tag_index.view_of())?
+    let tags_sha = bytes_sha256_hex(tags_bytes.view_of())
+
+    let updated_flat = FlatProtocolSpec {
+        catalog: catalog_rel.clone(),
+        catalog_sha256: catalog_sha,
+        index_template: flat.index_template,
+        shard_scheme: flat.shard_scheme,
+        manifest_format: flat.manifest_format,
+        aliases: flat.aliases,
+        aliases_sha256: flat.aliases_sha256,
+        tags: .Some(tags_rel.clone()),
+        tags_sha256: .Some(tags_sha),
+    }
+    let updated_feed = FeedDescriptor {
+        schema_version: 2,
+        name: feed.name,
+        base_url: feed.base_url,
+        snapshot_version: sat_add_u64(feed.snapshot_version, 1),
+        generated_at: now_rfc3339_utc(),
+        expires_at: feed.expires_at,
+        api: feed.api,
+        flat: .Some(updated_flat),
+    }
+    let feed_json = updated_feed.to_json_bytes()?
+    let idx = build_registry_index(updated_feed, catalog_entries.view_of(), alias_entries.view_of())
+    let idx_json = idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: catalog_rel, label: "catalog", bytes: catalog_bytes },
+        FeedWrite { rel: tags_rel, label: "tags", bytes: tags_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    updated_feed
+}

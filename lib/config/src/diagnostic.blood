@@ -1,0 +1,280 @@
+namespace vaelget.config;
+
+/// Maximum configuration file size in bytes (1 MiB).
+priv const MAX_CONFIG_BYTES: u64 = 1_048_576
+/// Maximum number of entries in bounded mappings or Neoenv tool lists.
+priv const MAX_ENTRIES: u64 = 1024
+
+/// One-based source location and a redacted, actionable parser cause.
+/// No config values, raw input lines, or filesystem paths are included.
+@derive(Eq, Show)
+pub struct ParseDiagnostic {
+    /// One-based line number.
+    pub line: u64,
+    /// One-based column number.
+    pub column: u64,
+    /// Redacted diagnostic explanation.
+    pub message: str,
+}
+
+/// Typed TOML or YAML parser error for redaction via [[parse_diagnostic]].
+@derive(Eq, Show)
+pub enum ConfigParseError {
+    Toml { err: toml.Error },
+    Yaml { err: yaml.Error },
+}
+
+/// Describe a recognized TOML/YAML cause without rendering its raw source.
+pub fn parse_diagnostic(cause: ConfigParseError, input: str) -> ParseDiagnostic {
+    match cause {
+        .Toml { err } => {
+            let line = if err.line > 0 { err.line } else { 1 }
+            let col = if err.col > 0 { err.col } else { 1 }
+            if err.offset <= input.len() && input.is_char_boundary(err.offset) {
+                let before = input[0..err.offset]
+                let counted_line = count_byte(before, '\n') + 1
+                let counted_col = count_chars_since_last_newline(before) + 1
+                return ParseDiagnostic {
+                    line: counted_line,
+                    column: counted_col,
+                    message: safe_reason(err.msg),
+                }
+            }
+            ParseDiagnostic {
+                line: line,
+                column: col,
+                message: safe_reason(err.msg),
+            }
+        },
+        .Yaml { err } => ParseDiagnostic {
+            line: if err.line > 0 { err.line } else { 1 },
+            column: if err.col > 0 { err.col } else { 1 },
+            message: safe_reason(err.msg),
+        },
+    }
+}
+
+/// Redacts a raw parser message into a bounded, source-free explanation.
+pub fn safe_reason(message: str) -> str {
+    let labels: Vec<str> = ["unknown field", "missing field", "duplicate field"]
+    for label in labels {
+        let marker = "$label `"
+        if (try message.find(marker)) is .Ok(idx) {
+            let rest_start = idx + marker.len()
+            let rest = message[rest_start..message.len()]
+            if (try rest.find("`")) is .Ok(end_idx) {
+                let field = rest[0..end_idx]
+                if !field.is_empty() && field.len() <= 64 && is_safe_field_name(field) {
+                    return "$label `$field`"
+                }
+                return label.clone()
+            }
+        }
+    }
+    if message.contains("duplicate") {
+        "duplicate configuration key"
+    } else if message.contains("invalid type") {
+        "invalid value type (strings must not be null, numeric, or boolean)"
+    } else if message.contains("1024 entries") {
+        "mapping exceeds 1024 entries"
+    } else if message.contains("missing") {
+        "missing required configuration component"
+    } else if message.contains("expected") {
+        "unexpected syntax or value; expected the declared configuration shape"
+    } else {
+        "invalid configuration syntax"
+    }
+}
+
+priv fn is_safe_field_name(field: str) -> bool {
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_byte(s: str, target: u8) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn count_chars_since_last_newline(s: str) -> u64 {
+    let last_nl: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            last_nl = .Some(i)
+        }
+    }
+    let tail = match last_nl {
+        .Some(pos) => s[pos + 1..s.len()],
+        .None => s[0..s.len()],
+    }
+    let count: u64 = 0
+    for _ in tail.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn invalid(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Config { code: "CONFIG_INVALID", message: message.clone() }
+}
+
+priv fn syntax_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Config { code: "CONFIG_SYNTAX", message: message.clone() }
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if is_ascii_upper(ba) { ba + 32 } else { ba }
+        let lb = if is_ascii_upper(bb) { bb + 32 } else { bb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_control_scalar(c: u32) -> bool {
+    c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+}
+
+priv fn is_ws_scalar(c: u32) -> bool {
+    c == 0x20
+        || (c >= 0x09 && c <= 0x0d)
+        || c == 0x85
+        || c == 0xa0
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202f
+        || c == 0x205f
+        || c == 0x3000
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if is_control_scalar(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ws_or_control(s: str) -> bool {
+    for c in s.chars() {
+        if is_control_scalar(c) || is_ws_scalar(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    loop {
+        if end > 0 && s.byte(end - 1) == '/' {
+            end -= 1
+            continue
+        }
+        break
+    }
+    s[0..end].clone()
+}
+
+priv fn str_slice_contains(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn atom(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 || value == "." || value == ".." {
+        return false
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_text(value: str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !has_ws_or_control(value)
+}
+
+priv fn executable_name(value: str) -> bool {
+    (try vaelget.core.validate_filename(value)).is_ok()
+}
+
+priv fn validate_root(path: str, _label: str) fails { vaelget.core.CoreError } {
+    if path.is_empty() || has_control(path) {
+        fail invalid("invalid root path")
+    }
+}

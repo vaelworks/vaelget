@@ -1,0 +1,1410 @@
+namespace vaelget.manifest;
+
+priv const MAX_WRITE_FILE_BYTES: u64 = 1048576
+priv const MAX_REGISTRY_BINARY_BYTES: u64 = 65536
+priv const DEFAULT_KILL_TIMEOUT_MS: u64 = 5000
+
+/// Portable filesystem permission presets mapped safely to Unix modes and Windows DACLs.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum PermissionPreset {
+    Private,
+    ReadOnly,
+    PrivateReadOnly,
+    Standard,
+}
+
+/// Returns the canonical `snake_case` name of this preset.
+pub fn PermissionPreset.as_str(p: PermissionPreset) -> str {
+    match p {
+        .Private => "private",
+        .ReadOnly => "read_only",
+        .PrivateReadOnly => "private_read_only",
+        .Standard => "standard",
+    }
+}
+
+/// Parses a `PermissionPreset` from string.
+pub fn PermissionPreset.parse(s: str) -> PermissionPreset fails { vaelget.core.CoreError } {
+    match s {
+        "private" => .Private,
+        "read_only" => .ReadOnly,
+        "private_read_only" => .PrivateReadOnly,
+        "standard" => .Standard,
+        _ => fail manifest_err("invalid permission preset \"$s\""),
+    }
+}
+
+/// Windows ACL principal target.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum WindowsAclPrincipal {
+    CurrentUser,
+    Administrators,
+    System,
+    Users,
+}
+
+/// Returns the canonical `snake_case` name of this principal.
+pub fn WindowsAclPrincipal.as_str(p: WindowsAclPrincipal) -> str {
+    match p {
+        .CurrentUser => "current_user",
+        .Administrators => "administrators",
+        .System => "system",
+        .Users => "users",
+    }
+}
+
+/// Parses a `WindowsAclPrincipal` from string.
+pub fn WindowsAclPrincipal.parse(s: str) -> WindowsAclPrincipal fails { vaelget.core.CoreError } {
+    match s {
+        "current_user" => .CurrentUser,
+        "administrators" => .Administrators,
+        "system" => .System,
+        "users" => .Users,
+        _ => fail manifest_err("invalid windows_acl principal \"$s\""),
+    }
+}
+
+/// Windows ACL access right level.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum WindowsAclAccess {
+    Read,
+    ReadExecute,
+    Modify,
+    FullControl,
+}
+
+/// Returns the canonical `snake_case` name of this access level.
+pub fn WindowsAclAccess.as_str(a: WindowsAclAccess) -> str {
+    match a {
+        .Read => "read",
+        .ReadExecute => "read_execute",
+        .Modify => "modify",
+        .FullControl => "full_control",
+    }
+}
+
+/// Parses a `WindowsAclAccess` from string.
+pub fn WindowsAclAccess.parse(s: str) -> WindowsAclAccess fails { vaelget.core.CoreError } {
+    match s {
+        "read" => .Read,
+        "read_execute" => .ReadExecute,
+        "modify" => .Modify,
+        "full_control" => .FullControl,
+        _ => fail manifest_err("invalid windows_acl access \"$s\""),
+    }
+}
+
+/// One Windows ACL grant rule.
+@derive(Copy, Eq, Show)
+pub struct WindowsAclGrant {
+    pub principal: WindowsAclPrincipal,
+    pub access: WindowsAclAccess,
+}
+
+/// Structured Windows ACL specification.
+@derive(Eq, Show)
+pub struct WindowsAclSpec {
+    pub protected: bool,
+    pub grants: Vec<WindowsAclGrant>,
+}
+
+/// Target shell for managed completion script installation.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Nushell,
+}
+
+/// Returns canonical lowercase shell name.
+pub fn CompletionShell.as_str(s: CompletionShell) -> str {
+    match s {
+        .Bash => "bash",
+        .Zsh => "zsh",
+        .Fish => "fish",
+        .Powershell => "powershell",
+        .Nushell => "nushell",
+    }
+}
+
+/// Parses a `CompletionShell` from string.
+pub fn CompletionShell.parse(s: str) -> CompletionShell fails { vaelget.core.CoreError } {
+    match s {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "fish" => .Fish,
+        "powershell" => .Powershell,
+        "nushell" => .Nushell,
+        _ => fail manifest_err("invalid completion shell \"$s\""),
+    }
+}
+
+/// Service schedule/activation trigger.
+@derive(Copy, Eq, Show)
+pub enum ServiceTrigger {
+    Always { keep_alive: bool },
+    OnBoot,
+    OnLogon,
+    Interval { seconds: u64 },
+    Daily { hour: u8, minute: u8 },
+    Weekly { weekday: u8, hour: u8, minute: u8 },
+}
+
+/// Cross-platform OS service / scheduled task specification.
+@derive(Eq, Show)
+pub struct ServiceSpec {
+    pub name: str,
+    pub description: str,
+    pub exec: str,
+    pub args: Vec<str>,
+    pub working_dir: Option<vaelget.core.SafeRoot>,
+    pub enable: bool,
+    pub start_now: bool,
+    pub os: Option<Vec<vaelget.core.TargetOs>>,
+    pub arch: Option<Vec<vaelget.core.TargetArch>>,
+    pub env: std.OrderedMap<str, str>,
+    pub trigger: ServiceTrigger,
+}
+
+/// Windows Registry hive target.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RegistryHive {
+    Hkcu,
+    Hklm,
+}
+
+/// Canonical uppercase hive name.
+pub fn RegistryHive.as_str(h: RegistryHive) -> str {
+    match h {
+        .Hkcu => "HKCU",
+        .Hklm => "HKLM",
+    }
+}
+
+/// Parses a `RegistryHive` from lowercase serde tag (`hkcu` or `hklm`).
+pub fn RegistryHive.parse(s: str) -> RegistryHive fails { vaelget.core.CoreError } {
+    match s {
+        "hkcu" => .Hkcu,
+        "hklm" => .Hklm,
+        _ => fail manifest_err("invalid registry hive \"$s\""),
+    }
+}
+
+/// Typed Windows Registry value payload.
+@derive(Eq, Show)
+pub enum RegistryValueData {
+    String { value: str },
+    ExpandString { value: str },
+    Dword { value: u32 },
+    Qword { value: u64 },
+    MultiString { items: Vec<str> },
+    Binary { bytes: Vec<u8> },
+}
+
+/// A single cross-platform safe installer operation.
+@derive(Eq, Show)
+pub enum InstallAction {
+    CreateDir {
+        root: vaelget.core.SafeRoot,
+        path: str,
+    },
+    CopyFile {
+        src: str,
+        root: vaelget.core.SafeRoot,
+        dest: str,
+        executable: bool,
+        overwrite: bool,
+    },
+    CopyDir {
+        src: str,
+        root: vaelget.core.SafeRoot,
+        dest: str,
+        overwrite: bool,
+        allow_relative_symlinks: bool,
+    },
+    WriteFile {
+        root: vaelget.core.SafeRoot,
+        dest: str,
+        content: str,
+        executable: bool,
+        overwrite: bool,
+    },
+    InstallBin {
+        src: str,
+        name: Option<str>,
+    },
+    InstallFont {
+        src: str,
+        name: Option<str>,
+    },
+    InstallIcon {
+        src: str,
+        name: str,
+        size: Option<str>,
+    },
+    InstallDesktopIcon {
+        name: str,
+        exec: str,
+        icon: Option<str>,
+        comment: Option<str>,
+        categories: Vec<str>,
+        terminal: bool,
+    },
+    InstallMenuEntry {
+        name: str,
+        exec: str,
+        icon: Option<str>,
+        comment: Option<str>,
+        categories: Vec<str>,
+        terminal: bool,
+        mime_types: Vec<str>,
+    },
+    RegisterFileExtension {
+        extension: str,
+        mime_type: str,
+        app_name: str,
+        exec: str,
+        icon: Option<str>,
+        description: Option<str>,
+    },
+    ExtractArchive {
+        src: str,
+        format: ArchiveFormat,
+        root: vaelget.core.SafeRoot,
+        dest: str,
+        strip_components: u32,
+        members: Vec<str>,
+        sha256: Option<str>,
+        overwrite: bool,
+        allow_relative_symlinks: bool,
+    },
+    SetPermissions {
+        root: vaelget.core.SafeRoot,
+        path: str,
+        preset: Option<PermissionPreset>,
+        unix_mode: Option<u32>,
+        windows_acl: Option<WindowsAclSpec>,
+        recursive: bool,
+    },
+    InstallService {
+        spec: ServiceSpec,
+    },
+    InstallScheduledTask {
+        spec: ServiceSpec,
+    },
+    KillProcess {
+        name: str,
+        graceful_timeout_ms: u64,
+        force: bool,
+    },
+    SetRegistryValue {
+        hive: RegistryHive,
+        subkey: str,
+        name: str,
+        value: RegistryValueData,
+        overwrite: bool,
+    },
+    InstallCompletion {
+        src: str,
+        shell: CompletionShell,
+        name: Option<str>,
+    },
+    InstallManPage {
+        src: str,
+        section: u8,
+        name: Option<str>,
+    },
+    SetEnv {
+        key: str,
+        value: Option<str>,
+        root: Option<vaelget.core.EnvPathRoot>,
+        rel_path: Option<str>,
+        op: vaelget.core.EnvVarOp,
+    },
+    AddToPath {
+        root: vaelget.core.SafeRoot,
+        rel_path: Option<str>,
+    },
+}
+
+/// Complete resolved installation plan ready for preview or execution.
+@derive(Eq, Show)
+pub struct InstallPlan {
+    pub package_id: vaelget.core.PackageId,
+    pub version: str,
+    pub target: vaelget.core.TargetTriple,
+    pub scope: vaelget.core.InstallScope,
+    pub demands: ManifestDemands,
+    pub actions: Vec<InstallAction>,
+}
+
+/// Parses a single `InstallAction` from strict JSON (rejecting unknown fields).
+pub fn InstallAction.from_json(raw: str) -> InstallAction fails { vaelget.core.CoreError } {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        fail manifest_err("install action JSON exceeds 1 MiB limit")
+    }
+    let dv = parse_dyn(raw, .Json, "install action")?
+    action_from_dyn(dv)?
+}
+
+/// Validates `action` structurally (without demand checks).
+pub fn validate_action(action: InstallAction) fails { vaelget.core.CoreError } {
+    match action {
+        .CreateDir { root, path } => {
+            ensure_file_root_writable(root, "create_dir")?
+            let _ = vaelget.core.validate_relative_path(path)?
+        },
+        .CopyFile { src, root, dest, .. } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            ensure_file_root_writable(root, "copy")?
+            let _ = vaelget.core.validate_relative_path(dest)?
+        },
+        .CopyDir { src, root, dest, .. } => {
+            if src != "." && src != "tmp:." {
+                let _ = vaelget.core.SourceRef.parse(src)?
+            }
+            ensure_file_root_writable(root, "copy")?
+            if dest != "." {
+                let _ = vaelget.core.validate_relative_path(dest)?
+            }
+        },
+        .WriteFile { root, dest, content, .. } => {
+            ensure_file_root_writable(root, "write_file")?
+            let _ = vaelget.core.validate_relative_path(dest)?
+            if content.len() > MAX_WRITE_FILE_BYTES {
+                fail manifest_err("write_file content exceeds 1 MiB limit")
+            }
+        },
+        .InstallBin { src, name } => {
+            let fallback_name = if strip_prefix(src, "app:") is .Some(app_rel) {
+                let _ = vaelget.core.validate_relative_path(app_rel)?
+                basename_after_slash(app_rel)
+            } else {
+                let _ = vaelget.core.SourceRef.parse(src)?
+                let stripped = match strip_prefix(src, "tmp:") {
+                    .Some(rest) => rest,
+                    .None => src.clone(),
+                }
+                basename_after_slash(stripped)
+            }
+            let published_name = match name {
+                .Some(n) => {
+                    let _ = vaelget.core.validate_filename(n)?
+                    n.clone()
+                },
+                .None => {
+                    let _ = vaelget.core.validate_filename(fallback_name)?
+                    fallback_name
+                },
+            }
+            if vaelget.core.is_reserved_system_binary(published_name) {
+                fail manifest_err("refusing to publish reserved system binary name \"$published_name\"")
+            }
+        },
+        .InstallFont { src, name } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            let check_name = match name {
+                .Some(n) => n.clone(),
+                .None => src.clone(),
+            }
+            let lower = ascii_lower(check_name)
+            if !(lower.ends_with(".ttf")
+                || lower.ends_with(".otf")
+                || lower.ends_with(".ttc")
+                || lower.ends_with(".woff")
+                || lower.ends_with(".woff2"))
+            {
+                fail manifest_err("unsupported font extension in \"$check_name\"; expected .ttf, .otf, .ttc, .woff, or .woff2")
+            }
+            match name {
+                .Some(n) => {
+                    let _ = vaelget.core.validate_filename(n)?
+                },
+                .None => {
+                    let stripped = match strip_prefix(src, "tmp:") {
+                        .Some(rest) => rest,
+                        .None => src.clone(),
+                    }
+                    let fallback_name = basename_after_slash(stripped)
+                    let _ = vaelget.core.validate_filename(fallback_name)?
+                },
+            }
+        },
+        .InstallIcon { src, name, size } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            let _ = vaelget.core.validate_filename(name)?
+            if size is .Some(sz) {
+                let _ = vaelget.core.validate_filename(sz)?
+            }
+        },
+        .InstallDesktopIcon { name, exec, icon, comment, categories, .. } => {
+            validate_desktop_fields(name, exec, icon, comment, categories.view_of())?
+        },
+        .InstallMenuEntry { name, exec, icon, comment, categories, mime_types, .. } => {
+            validate_desktop_fields(name, exec, icon, comment, categories.view_of())?
+            for mime in mime_types {
+                let _ = vaelget.core.validate_mime_type(mime)?
+            }
+        },
+        .RegisterFileExtension { extension, mime_type, app_name, exec, icon, description } => {
+            let norm_ext = vaelget.core.validate_extension(extension)?
+            if vaelget.core.is_dangerous_file_extension(norm_ext) {
+                fail manifest_err("refusing to register dangerous executable file extension \"$norm_ext\"")
+            }
+            let _ = vaelget.core.validate_mime_type(mime_type)?
+            let _ = vaelget.core.validate_safe_label(app_name, "app_name", 128)?
+            let _ = vaelget.core.validate_exec_ref(exec)?
+            if icon is .Some(ic) {
+                let _ = vaelget.core.validate_safe_label(ic, "icon", 128)?
+            }
+            if description is .Some(desc) {
+                let _ = vaelget.core.validate_safe_label(desc, "description", 256)?
+            }
+        },
+        .ExtractArchive { src, format, root, dest, members, sha256, .. } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            if format == .Raw {
+                fail manifest_err("extract_archive requires an archive format (not `raw`)")
+            }
+            if root != .Tmp && !root.is_package_private() {
+                fail manifest_err("extract_archive cannot target shared/special root ${root.as_str()}")
+            }
+            if dest != "." {
+                let _ = vaelget.core.validate_relative_path(dest)?
+            }
+            for m in members {
+                let _ = vaelget.core.validate_relative_path(m)?
+            }
+            if sha256 is .Some(hex) {
+                let _ = vaelget.core.normalize_hex_64(hex, "extract_archive.sha256")?
+            }
+        },
+        .SetPermissions { root, path, preset, unix_mode, windows_acl, .. } => {
+            if !root.is_package_private() {
+                fail manifest_err("set_permissions is restricted to package-private roots (not ${root.as_str()})")
+            }
+            if path != "." {
+                let _ = vaelget.core.validate_relative_path(path)?
+            }
+            if preset.is_none() && unix_mode.is_none() && windows_acl.is_none() {
+                fail manifest_err("set_permissions requires at least one of preset, unix_mode, or windows_acl")
+            }
+            if unix_mode is .Some(mode) {
+                validate_unix_mode(mode)?
+            }
+            if windows_acl is .Some(acl) {
+                validate_windows_acl(acl)?
+            }
+        },
+        .InstallService { spec } | .InstallScheduledTask { spec } => {
+            validate_service_spec(spec)?
+        },
+        .KillProcess { name, graceful_timeout_ms, .. } => {
+            let _ = vaelget.core.validate_process_name(name)?
+            if graceful_timeout_ms > 60000u64 {
+                fail manifest_err("kill_process graceful_timeout_ms must be <= 60000")
+            }
+        },
+        .SetRegistryValue { subkey, name, value, .. } => {
+            let _ = vaelget.core.validate_registry_subkey(subkey)?
+            if !name.is_empty() {
+                let _ = vaelget.core.validate_safe_label(name, "registry.name", 128)?
+            }
+            validate_registry_value(value)?
+        },
+        .InstallCompletion { src, name, .. } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            if name is .Some(n) {
+                let _ = vaelget.core.validate_filename(n)?
+            }
+        },
+        .InstallManPage { src, section, name } => {
+            let _ = vaelget.core.SourceRef.parse(src)?
+            if section < 1 || section > 8 {
+                fail manifest_err("man page section $section must be between 1 and 8")
+            }
+            if name is .Some(n) {
+                let _ = vaelget.core.validate_filename(n)?
+            }
+        },
+        .SetEnv { key, value, root, rel_path, op } => {
+            let _ = vaelget.core.validate_env_key(key)?
+            if value.is_some() && (root.is_some() || rel_path.is_some()) {
+                fail manifest_err("env entry for $key cannot combine `value` with `root` or `path`")
+            }
+            if value.is_none() && root.is_none() && rel_path.is_none() {
+                fail manifest_err("env entry for $key must specify either `value` or `root`/`path`")
+            }
+            if value is .Some(v) {
+                if v.len() > 1024 || has_control_char(v) {
+                    fail manifest_err("invalid environment value for $key")
+                }
+                if (op == .PrependPath || op == .AppendPath) && v.trim().is_empty() {
+                    fail manifest_err("env entry for $key with ${op.as_str()} must not have an empty value")
+                }
+            } else {
+                if root is .Some(r) {
+                    match r {
+                        .Safe { root: sr } => {
+                            if !vaelget.core.is_safe_env_root(sr) {
+                                fail manifest_err("env entry for $key only supports app, bin, data, config, or cache roots (not ${sr.as_str()})")
+                            }
+                        },
+                        .EnvVar { name: var_name } => {
+                            let _ = vaelget.core.validate_env_root_var_name(var_name)?
+                        },
+                        .SystemRoot => {},
+                    }
+                }
+                if rel_path is .Some(rel) {
+                    let _ = vaelget.core.validate_relative_path(rel)?
+                }
+            }
+        },
+        .AddToPath { root, rel_path } => {
+            match root {
+                .Bin | .App | .Data => {},
+                _ => fail manifest_err("add_to_path only supports bin, app, or data roots (not ${root.as_str()})"),
+            }
+            if rel_path is .Some(rel) {
+                let _ = vaelget.core.validate_relative_path(rel)?
+            }
+        },
+    }
+}
+
+/// Validates `action` structurally AND enforces capability gates declared in `demands` and `scope`.
+pub fn validate_action_with_demands(
+    action: InstallAction,
+    scope: vaelget.core.InstallScope,
+    demands: ManifestDemands,
+) fails { vaelget.core.CoreError } {
+    validate_action(action)?
+
+    if scope == .Project && demands.machine {
+        fail manifest_err("demands.machine = true is forbidden in project scope")
+    }
+    if demands.machine && scope != .Global {
+        fail manifest_err("manifest declares `[demands] machine = true`, which requires machine/global install scope")
+    }
+
+    let uses_tmp_src = match action {
+        .CopyDir { src, .. } => {
+            if src == "." {
+                false
+            } else if src == "tmp:." {
+                true
+            } else {
+                vaelget.core.SourceRef.parse(src)?.is_tmp()
+            }
+        },
+        .InstallBin { src, .. } => {
+            if src.starts_with("app:") {
+                false
+            } else {
+                vaelget.core.SourceRef.parse(src)?.is_tmp()
+            }
+        },
+        .CopyFile { src, .. }
+        | .InstallFont { src, .. }
+        | .InstallIcon { src, .. }
+        | .InstallCompletion { src, .. }
+        | .InstallManPage { src, .. }
+        | .ExtractArchive { src, .. } => vaelget.core.SourceRef.parse(src)?.is_tmp(),
+        _ => false,
+    }
+    let uses_tmp_dest = match action {
+        .CreateDir { root: .Tmp, .. }
+        | .CopyFile { root: .Tmp, .. }
+        | .CopyDir { root: .Tmp, .. }
+        | .WriteFile { root: .Tmp, .. }
+        | .ExtractArchive { root: .Tmp, .. } => true,
+        _ => false,
+    }
+    if (uses_tmp_src || uses_tmp_dest) && !demands.tmp {
+        fail manifest_err("action uses SafeRoot::Tmp or `tmp:` reference, which requires `[demands] tmp = true`")
+    }
+
+    match action {
+        .InstallService { .. } if scope == .Project => {
+            fail manifest_err("install_service is forbidden in project scope")
+        },
+        .InstallScheduledTask { .. } if scope == .Project => {
+            fail manifest_err("install_scheduled_task is forbidden in project scope")
+        },
+        .KillProcess { .. } if scope == .Project => {
+            fail manifest_err("kill_process is forbidden in project scope")
+        },
+        .SetRegistryValue { .. } if scope == .Project => {
+            fail manifest_err("set_registry_value is forbidden in project scope")
+        },
+        .InstallDesktopIcon { .. } if scope == .Project => {
+            fail manifest_err("install_desktop_icon is forbidden in project scope")
+        },
+        .InstallMenuEntry { .. } if scope == .Project => {
+            fail manifest_err("install_menu_entry is forbidden in project scope")
+        },
+        .RegisterFileExtension { .. } if scope == .Project => {
+            fail manifest_err("register_file_extension is forbidden in project scope")
+        },
+        _ => {},
+    }
+
+    match action {
+        .ExtractArchive { root, dest, .. } if root != .Tmp => {
+            let covered = for f in demands.folders {
+                if f.allow_extract && f.root == root && folder_covers(f.path, dest) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !covered {
+                fail manifest_err("extract_archive into ${root.as_str()}/$dest requires a matching `[demands.folders]` entry with `allow_extract = true`")
+            }
+        },
+        .SetPermissions { root, path, preset, unix_mode, windows_acl, .. } => {
+            let need_chmod = unix_mode.is_some() || preset.is_some()
+            let need_acl = windows_acl.is_some() || preset.is_some()
+            let covered = for f in demands.folders {
+                if f.root == root
+                    && folder_covers(f.path, path)
+                    && (!need_chmod || f.allow_chmod)
+                    && (!need_acl || f.allow_acl)
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !covered {
+                fail manifest_err("set_permissions on ${root.as_str()}/$path requires matching `[demands.folders]` permissions (`allow_chmod` / `allow_acl`)")
+            }
+            if windows_acl is .Some(acl) {
+                let invalid_principal = for grant in acl.grants {
+                    if scope == .Project {
+                        if grant.principal != .CurrentUser {
+                            break true
+                        }
+                    } else if grant.principal == .Administrators || grant.principal == .System {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if invalid_principal && (scope == .User || scope == .Project) {
+                    fail manifest_err("windows_acl principals are restricted under user/project scope; use current_user (or machine/global scope)")
+                }
+            }
+        },
+        .InstallDesktopIcon { .. } if !demands.desktop_shortcuts => {
+            fail manifest_err("install_desktop_icon requires `[demands] desktop_shortcuts = true`")
+        },
+        .InstallMenuEntry { .. } if !demands.menu_entries => {
+            fail manifest_err("install_menu_entry requires `[demands] menu_entries = true`")
+        },
+        .RegisterFileExtension { .. } if !demands.file_extensions => {
+            fail manifest_err("register_file_extension requires `[demands] file_extensions = true`")
+        },
+        .InstallService { .. } if !demands.services => {
+            fail manifest_err("install_service requires `[demands] services = true`")
+        },
+        .InstallScheduledTask { .. } if !(demands.scheduled_tasks || demands.services) => {
+            fail manifest_err("install_scheduled_task requires `[demands] scheduled_tasks = true` (or `services = true`)")
+        },
+        .KillProcess { name, .. } => {
+            let norm = normalize_proc_stem(name)
+            let allowed = for d in demands.kill_processes {
+                if normalize_proc_stem(d) == norm {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !allowed {
+                fail manifest_err("kill_process \"$name\" is not listed in `[demands] kill_processes`")
+            }
+        },
+        .SetRegistryValue { hive, subkey, .. } => {
+            let ok_scope = (scope == .User && hive == .Hkcu) || (scope == .Global && hive == .Hklm)
+            if !ok_scope {
+                fail manifest_err("registry hive ${hive.as_str()} is incompatible with install scope ${scope.as_str()}")
+            }
+            let allowed = for prefix in demands.win_registry {
+                if registry_prefix_matches(prefix, subkey) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !allowed {
+                fail manifest_err("registry subkey \"$subkey\" is not covered by `[demands] win_registry`")
+            }
+        },
+        .SetEnv { .. } | .AddToPath { .. } if !demands.env => {
+            fail manifest_err("set_env / add_to_path requires `[demands] env = true`")
+        },
+        _ => {},
+    }
+}
+
+priv fn normalize_proc_stem(name: str) -> str {
+    let lower = ascii_lower(name)
+    match strip_suffix(lower, ".exe") {
+        .Some(stem) => stem,
+        .None => lower,
+    }
+}
+
+priv fn ensure_file_root_writable(root: vaelget.core.SafeRoot, op: str) fails { vaelget.core.CoreError } {
+    match root {
+        .Services | .Registry | .Env => {
+            fail manifest_err("$op cannot target ${root.as_str()}; use dedicated install_service, set_registry_value, or env actions")
+        },
+        _ => {},
+    }
+}
+
+/// Returns true if demanded `folder_path` covers target `target_path` at a component boundary.
+pub fn folder_covers(folder_path: str, target_path: str) -> bool {
+    if folder_path == "." {
+        return true
+    }
+    if target_path == "." {
+        return false
+    }
+    if folder_path == target_path {
+        return true
+    }
+    let prefix = "$folder_path/"
+    target_path.starts_with(prefix)
+}
+
+/// Case-insensitive `\`-boundary prefix match for demanded registry subkey prefixes.
+pub fn registry_prefix_matches(prefix: str, subkey: str) -> bool {
+    let p = ascii_lower(trim_trailing_backslashes(prefix))
+    let s = ascii_lower(trim_trailing_backslashes(subkey))
+    if p == s {
+        return true
+    }
+    s.starts_with("$p\\")
+}
+
+priv fn trim_trailing_backslashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '\\' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn validate_unix_mode(mode: u32) fails { vaelget.core.CoreError } {
+    if (mode & 0xFFFFFE00u32) != 0 {
+        fail manifest_err("unix_mode $mode must not set suid, sgid, or sticky bits")
+    }
+    if (mode & 2u32) != 0 {
+        fail manifest_err("unix_mode $mode must not be world-writable")
+    }
+    if (mode & 256u32) == 0 {
+        fail manifest_err("unix_mode $mode must retain owner read permission (0o400)")
+    }
+}
+
+priv fn validate_windows_acl(acl: WindowsAclSpec) fails { vaelget.core.CoreError } {
+    if acl.grants.is_empty() || acl.grants.len() > 16 {
+        fail manifest_err("windows_acl must declare between 1 and 16 grants")
+    }
+    for grant in acl.grants {
+        if grant.principal == .Users && (grant.access == .Modify || grant.access == .FullControl) {
+            fail manifest_err("windows_acl cannot grant Modify or FullControl to `users`")
+        }
+    }
+}
+
+priv fn validate_service_spec(spec: ServiceSpec) fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_service_name(spec.name)?
+    let _ = vaelget.core.validate_safe_label(spec.description, "service.description", 256)?
+    let _ = vaelget.core.validate_exec_ref(spec.exec)?
+    if spec.args.len() > 64 {
+        fail manifest_err("service.args exceeds 64 arguments")
+    }
+    for arg in spec.args {
+        if arg.len() > 512 || has_control_char(arg) {
+            fail manifest_err("service argument contains control chars or exceeds 512 bytes")
+        }
+    }
+    if spec.working_dir is .Some(wd) {
+        if !wd.is_package_private() {
+            fail manifest_err("service.working_dir must be a package-private root (not ${wd.as_str()})")
+        }
+    }
+    let env_err: Option<vaelget.core.CoreError> = .None
+    spec.env.for_each { k, v =>
+        if env_err.is_none() {
+            if (try vaelget.core.validate_env_key(k)) is .Err(e) {
+                env_err = .Some(e)
+            } else if v.len() > 1024 || has_control_char(v) {
+                env_err = .Some(manifest_err("invalid service environment value for $k"))
+            }
+        }
+    }
+    if env_err is .Some(e) {
+        fail e
+    }
+    match spec.trigger {
+        .Always { .. } | .OnBoot | .OnLogon => {},
+        .Interval { seconds } => {
+            if seconds < 10u64 || seconds > 31536000u64 {
+                fail manifest_err("service interval trigger seconds must be between 10 and 31536000")
+            }
+        },
+        .Daily { hour, minute } => {
+            if hour > 23 || minute > 59 {
+                fail manifest_err("service daily trigger requires hour <= 23 and minute <= 59")
+            }
+        },
+        .Weekly { weekday, hour, minute } => {
+            if weekday > 6 || hour > 23 || minute > 59 {
+                fail manifest_err("service weekly trigger requires weekday <= 6, hour <= 23, minute <= 59")
+            }
+        },
+    }
+}
+
+priv fn validate_registry_value(val: RegistryValueData) fails { vaelget.core.CoreError } {
+    match val {
+        .String { value: s } | .ExpandString { value: s } => {
+            if s.len() > 4096 || has_control_char(s) {
+                fail manifest_err("registry string value exceeds 4096 bytes or contains control chars")
+            }
+        },
+        .Dword { .. } | .Qword { .. } => {},
+        .MultiString { items } => {
+            if items.len() > 256 {
+                fail manifest_err("registry multi_string exceeds 256 items")
+            }
+            for item in items {
+                if item.len() > 1024 || has_control_char(item) {
+                    fail manifest_err("registry multi_string element invalid")
+                }
+            }
+        },
+        .Binary { bytes } => {
+            if bytes.len() > MAX_REGISTRY_BINARY_BYTES {
+                fail manifest_err("registry binary value exceeds 64 KiB")
+            }
+        },
+    }
+}
+
+priv fn validate_desktop_fields(
+    name: str,
+    exec: str,
+    icon: Option<str>,
+    comment: Option<str>,
+    categories: [str],
+) fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_safe_label(name, "name", 128)?
+    let _ = vaelget.core.validate_exec_ref(exec)?
+    if icon is .Some(ic) {
+        let _ = vaelget.core.validate_safe_label(ic, "icon", 128)?
+    }
+    if comment is .Some(cm) {
+        let _ = vaelget.core.validate_safe_label(cm, "comment", 256)?
+    }
+    for cat in categories {
+        let _ = vaelget.core.validate_safe_label(cat, "category", 64)?
+        if cat.contains(";") {
+            fail manifest_err("desktop category must not contain ';'")
+        }
+    }
+}
+
+// ----- Strict DynVal codecs for action types -----
+
+priv fn windows_acl_from_dyn(dv: DynVal, ctx: str) -> WindowsAclSpec fails { vaelget.core.CoreError } {
+    let entries = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(entries.view_of(), ["protected", "grants"], ctx)?
+    let protected = dyn_bool_or(entries.view_of(), "protected", false, ctx)?
+    let grants_val = match dyn_get(entries.view_of(), "grants") {
+        .Some(v) => dyn_as_array(v, "$ctx.grants")?,
+        .None => fail manifest_err("missing required field \"grants\" in $ctx"),
+    }
+    let grants: Vec<WindowsAclGrant> = []
+    for gv in grants_val {
+        let ge = dyn_obj_entries(gv, "$ctx.grants[]")?
+        dyn_check_allowed_keys(ge.view_of(), ["principal", "access"], "$ctx.grants[]")?
+        let principal = WindowsAclPrincipal.parse(dyn_req_str(ge.view_of(), "principal", "$ctx.grants[]")?)?
+        let access = WindowsAclAccess.parse(dyn_req_str(ge.view_of(), "access", "$ctx.grants[]")?)?
+        grants.push(WindowsAclGrant { principal: principal, access: access })
+    }
+    WindowsAclSpec { protected: protected, grants: grants }
+}
+
+priv fn windows_acl_to_dyn(acl: WindowsAclSpec) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_bool_if_true(mut e, "protected", acl.protected)
+    let grants_arr: Vec<DynVal> = []
+    for g in acl.grants {
+        let ge = dyn_obj_new()
+        dyn_put_str(mut ge, "principal", g.principal.as_str())
+        dyn_put_str(mut ge, "access", g.access.as_str())
+        grants_arr.push(DynVal.Object { entries: ge })
+    }
+    dyn_put(mut e, "grants", DynVal.Array { items: grants_arr })
+    DynVal.Object { entries: e }
+}
+
+priv fn trigger_from_dyn(dv: DynVal, ctx: str) -> ServiceTrigger fails { vaelget.core.CoreError } {
+    let entries = dyn_obj_entries(dv, ctx)?
+    let kind = dyn_req_str(entries.view_of(), "kind", ctx)?
+    match kind {
+        "always" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind", "keep_alive"], ctx)?
+            ServiceTrigger.Always {
+                keep_alive: dyn_bool_or(entries.view_of(), "keep_alive", false, ctx)?,
+            }
+        },
+        "on_boot" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind"], ctx)?
+            ServiceTrigger.OnBoot
+        },
+        "on_logon" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind"], ctx)?
+            ServiceTrigger.OnLogon
+        },
+        "interval" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind", "seconds"], ctx)?
+            let sec_val = match dyn_get(entries.view_of(), "seconds") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"seconds\" in $ctx"),
+            }
+            ServiceTrigger.Interval { seconds: dyn_as_u64(sec_val, "$ctx.seconds")? }
+        },
+        "daily" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind", "hour", "minute"], ctx)?
+            let h_val = match dyn_get(entries.view_of(), "hour") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"hour\" in $ctx"),
+            }
+            let m_val = match dyn_get(entries.view_of(), "minute") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"minute\" in $ctx"),
+            }
+            ServiceTrigger.Daily {
+                hour: dyn_as_u8(h_val, "$ctx.hour")?,
+                minute: dyn_as_u8(m_val, "$ctx.minute")?,
+            }
+        },
+        "weekly" => {
+            dyn_check_allowed_keys(entries.view_of(), ["kind", "weekday", "hour", "minute"], ctx)?
+            let w_val = match dyn_get(entries.view_of(), "weekday") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"weekday\" in $ctx"),
+            }
+            let h_val = match dyn_get(entries.view_of(), "hour") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"hour\" in $ctx"),
+            }
+            let m_val = match dyn_get(entries.view_of(), "minute") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"minute\" in $ctx"),
+            }
+            ServiceTrigger.Weekly {
+                weekday: dyn_as_u8(w_val, "$ctx.weekday")?,
+                hour: dyn_as_u8(h_val, "$ctx.hour")?,
+                minute: dyn_as_u8(m_val, "$ctx.minute")?,
+            }
+        },
+        _ => fail manifest_err("invalid service trigger kind \"$kind\""),
+    }
+}
+
+priv fn trigger_to_dyn(t: ServiceTrigger) -> DynVal {
+    let e = dyn_obj_new()
+    match t {
+        .Always { keep_alive } => {
+            dyn_put_str(mut e, "kind", "always")
+            dyn_put_bool_if_true(mut e, "keep_alive", keep_alive)
+        },
+        .OnBoot => dyn_put_str(mut e, "kind", "on_boot"),
+        .OnLogon => dyn_put_str(mut e, "kind", "on_logon"),
+        .Interval { seconds } => {
+            dyn_put_str(mut e, "kind", "interval")
+            dyn_put(mut e, "seconds", DynVal.Uint { v: seconds })
+        },
+        .Daily { hour, minute } => {
+            dyn_put_str(mut e, "kind", "daily")
+            dyn_put(mut e, "hour", DynVal.Uint { v: hour.to_u64() })
+            dyn_put(mut e, "minute", DynVal.Uint { v: minute.to_u64() })
+        },
+        .Weekly { weekday, hour, minute } => {
+            dyn_put_str(mut e, "kind", "weekly")
+            dyn_put(mut e, "weekday", DynVal.Uint { v: weekday.to_u64() })
+            dyn_put(mut e, "hour", DynVal.Uint { v: hour.to_u64() })
+            dyn_put(mut e, "minute", DynVal.Uint { v: minute.to_u64() })
+        },
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn service_spec_from_dyn(dv: DynVal, ctx: str) -> ServiceSpec fails { vaelget.core.CoreError } {
+    let entries = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        entries.view_of(),
+        ["name", "description", "exec", "args", "working_dir", "enable", "start_now", "os", "arch", "env", "trigger"],
+        ctx,
+    )?
+    let working_dir: Option<vaelget.core.SafeRoot> = match dyn_opt_str(entries.view_of(), "working_dir", ctx)? {
+        .Some(s) => .Some(vaelget.core.SafeRoot.parse(s)?),
+        .None => .None,
+    }
+    let env = std.OrderedMap.new<str, str>()
+    if dyn_get(entries.view_of(), "env") is .Some(env_dv) {
+        let env_entries = dyn_obj_entries(env_dv, "$ctx.env")?
+        for ee in env_entries {
+            env.insert(ee.key.clone(), dyn_as_str(ee.value, "$ctx.env.${ee.key}")?)
+        }
+    }
+    let trigger_dv = match dyn_get(entries.view_of(), "trigger") {
+        .Some(v) => v,
+        .None => fail manifest_err("missing required field \"trigger\" in $ctx"),
+    }
+    ServiceSpec {
+        name: dyn_req_str(entries.view_of(), "name", ctx)?,
+        description: dyn_req_str(entries.view_of(), "description", ctx)?,
+        exec: dyn_req_str(entries.view_of(), "exec", ctx)?,
+        args: dyn_str_vec_or_empty(entries.view_of(), "args", ctx)?,
+        working_dir: working_dir,
+        enable: dyn_bool_or(entries.view_of(), "enable", true, ctx)?,
+        start_now: dyn_bool_or(entries.view_of(), "start_now", false, ctx)?,
+        os: dyn_opt_os_vec(entries.view_of(), "os", ctx)?,
+        arch: dyn_opt_arch_vec(entries.view_of(), "arch", ctx)?,
+        env: env,
+        trigger: trigger_from_dyn(trigger_dv, "$ctx.trigger")?,
+    }
+}
+
+priv fn service_spec_to_dyn(s: ServiceSpec) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_str(mut e, "name", s.name)
+    dyn_put_str(mut e, "description", s.description)
+    dyn_put_str(mut e, "exec", s.exec)
+    dyn_put_str_vec_if_nonempty(mut e, "args", s.args.view_of())
+    if s.working_dir is .Some(wd) {
+        dyn_put_str(mut e, "working_dir", wd.as_str())
+    }
+    if !s.enable {
+        dyn_put_bool(mut e, "enable", false)
+    }
+    dyn_put_bool_if_true(mut e, "start_now", s.start_now)
+    dyn_put_opt_os_vec(mut e, "os", s.os)
+    dyn_put_opt_arch_vec(mut e, "arch", s.arch)
+    if s.env.len() > 0 {
+        let env_e = dyn_obj_new()
+        s.env.for_each { k, v =>
+            dyn_put_str(mut env_e, k, v)
+        }
+        dyn_put(mut e, "env", DynVal.Object { entries: env_e })
+    }
+    dyn_put(mut e, "trigger", trigger_to_dyn(s.trigger))
+    DynVal.Object { entries: e }
+}
+
+priv fn reg_value_from_dyn(dv: DynVal, ctx: str) -> RegistryValueData fails { vaelget.core.CoreError } {
+    let entries = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(entries.view_of(), ["type", "data"], ctx)?
+    let typ = dyn_req_str(entries.view_of(), "type", ctx)?
+    let data = match dyn_get(entries.view_of(), "data") {
+        .Some(v) => v,
+        .None => fail manifest_err("missing required field \"data\" in $ctx"),
+    }
+    match typ {
+        "string" => RegistryValueData.String { value: dyn_as_str(data, "$ctx.data")? },
+        "expand_string" => RegistryValueData.ExpandString { value: dyn_as_str(data, "$ctx.data")? },
+        "dword" => RegistryValueData.Dword { value: dyn_as_u32(data, "$ctx.data")? },
+        "qword" => RegistryValueData.Qword { value: dyn_as_u64(data, "$ctx.data")? },
+        "multi_string" => {
+            let items = dyn_as_array(data, "$ctx.data")?
+            let out: Vec<str> = []
+            for item in items {
+                out.push(dyn_as_str(item, "$ctx.data[]")?)
+            }
+            RegistryValueData.MultiString { items: out }
+        },
+        "binary" => {
+            let items = dyn_as_array(data, "$ctx.data")?
+            let out: Vec<u8> = []
+            for item in items {
+                out.push(dyn_as_u8(item, "$ctx.data[]")?)
+            }
+            RegistryValueData.Binary { bytes: out }
+        },
+        _ => fail manifest_err("invalid registry value type \"$typ\""),
+    }
+}
+
+priv fn reg_value_to_dyn(val: RegistryValueData) -> DynVal {
+    let e = dyn_obj_new()
+    match val {
+        .String { value } => {
+            dyn_put_str(mut e, "type", "string")
+            dyn_put_str(mut e, "data", value)
+        },
+        .ExpandString { value } => {
+            dyn_put_str(mut e, "type", "expand_string")
+            dyn_put_str(mut e, "data", value)
+        },
+        .Dword { value } => {
+            dyn_put_str(mut e, "type", "dword")
+            dyn_put(mut e, "data", DynVal.Uint { v: value.to_u64() })
+        },
+        .Qword { value } => {
+            dyn_put_str(mut e, "type", "qword")
+            dyn_put(mut e, "data", DynVal.Uint { v: value })
+        },
+        .MultiString { items } => {
+            dyn_put_str(mut e, "type", "multi_string")
+            let arr: Vec<DynVal> = []
+            for s in items {
+                arr.push(DynVal.Str { v: s.clone() })
+            }
+            dyn_put(mut e, "data", DynVal.Array { items: arr })
+        },
+        .Binary { bytes } => {
+            dyn_put_str(mut e, "type", "binary")
+            let arr: Vec<DynVal> = []
+            for b in bytes {
+                arr.push(DynVal.Uint { v: b.to_u64() })
+            }
+            dyn_put(mut e, "data", DynVal.Array { items: arr })
+        },
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn action_from_dyn(dv: DynVal) -> InstallAction fails { vaelget.core.CoreError } {
+    let ctx = "InstallAction"
+    let e = dyn_obj_entries(dv, ctx)?
+    let kind = dyn_req_str(e.view_of(), "action", ctx)?
+    match kind {
+        "create_dir" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "root", "path"], ctx)?
+            InstallAction.CreateDir {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                path: dyn_req_str(e.view_of(), "path", ctx)?,
+            }
+        },
+        "copy_file" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "root", "dest", "executable", "overwrite"], ctx)?
+            InstallAction.CopyFile {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                dest: dyn_req_str(e.view_of(), "dest", ctx)?,
+                executable: dyn_bool_or(e.view_of(), "executable", false, ctx)?,
+                overwrite: dyn_bool_or(e.view_of(), "overwrite", false, ctx)?,
+            }
+        },
+        "copy_dir" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "root", "dest", "overwrite", "allow_relative_symlinks"], ctx)?
+            InstallAction.CopyDir {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                dest: dyn_req_str(e.view_of(), "dest", ctx)?,
+                overwrite: dyn_bool_or(e.view_of(), "overwrite", false, ctx)?,
+                allow_relative_symlinks: dyn_bool_or(e.view_of(), "allow_relative_symlinks", false, ctx)?,
+            }
+        },
+        "write_file" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "root", "dest", "content", "executable", "overwrite"], ctx)?
+            InstallAction.WriteFile {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                dest: dyn_req_str(e.view_of(), "dest", ctx)?,
+                content: dyn_req_str(e.view_of(), "content", ctx)?,
+                executable: dyn_bool_or(e.view_of(), "executable", false, ctx)?,
+                overwrite: dyn_bool_or(e.view_of(), "overwrite", false, ctx)?,
+            }
+        },
+        "install_bin" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "name"], ctx)?
+            InstallAction.InstallBin {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                name: dyn_opt_str(e.view_of(), "name", ctx)?,
+            }
+        },
+        "install_font" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "name"], ctx)?
+            InstallAction.InstallFont {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                name: dyn_opt_str(e.view_of(), "name", ctx)?,
+            }
+        },
+        "install_icon" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "name", "size"], ctx)?
+            InstallAction.InstallIcon {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                name: dyn_req_str(e.view_of(), "name", ctx)?,
+                size: dyn_opt_str(e.view_of(), "size", ctx)?,
+            }
+        },
+        "install_desktop_icon" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "name", "exec", "icon", "comment", "categories", "terminal"], ctx)?
+            InstallAction.InstallDesktopIcon {
+                name: dyn_req_str(e.view_of(), "name", ctx)?,
+                exec: dyn_req_str(e.view_of(), "exec", ctx)?,
+                icon: dyn_opt_str(e.view_of(), "icon", ctx)?,
+                comment: dyn_opt_str(e.view_of(), "comment", ctx)?,
+                categories: dyn_str_vec_or_empty(e.view_of(), "categories", ctx)?,
+                terminal: dyn_bool_or(e.view_of(), "terminal", false, ctx)?,
+            }
+        },
+        "install_menu_entry" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "name", "exec", "icon", "comment", "categories", "terminal", "mime_types"], ctx)?
+            InstallAction.InstallMenuEntry {
+                name: dyn_req_str(e.view_of(), "name", ctx)?,
+                exec: dyn_req_str(e.view_of(), "exec", ctx)?,
+                icon: dyn_opt_str(e.view_of(), "icon", ctx)?,
+                comment: dyn_opt_str(e.view_of(), "comment", ctx)?,
+                categories: dyn_str_vec_or_empty(e.view_of(), "categories", ctx)?,
+                terminal: dyn_bool_or(e.view_of(), "terminal", false, ctx)?,
+                mime_types: dyn_str_vec_or_empty(e.view_of(), "mime_types", ctx)?,
+            }
+        },
+        "register_file_extension" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "extension", "mime_type", "app_name", "exec", "icon", "description"], ctx)?
+            InstallAction.RegisterFileExtension {
+                extension: dyn_req_str(e.view_of(), "extension", ctx)?,
+                mime_type: dyn_req_str(e.view_of(), "mime_type", ctx)?,
+                app_name: dyn_req_str(e.view_of(), "app_name", ctx)?,
+                exec: dyn_req_str(e.view_of(), "exec", ctx)?,
+                icon: dyn_opt_str(e.view_of(), "icon", ctx)?,
+                description: dyn_opt_str(e.view_of(), "description", ctx)?,
+            }
+        },
+        "extract_archive" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "format", "root", "dest", "strip_components", "members", "sha256", "overwrite", "allow_relative_symlinks"], ctx)?
+            InstallAction.ExtractArchive {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                format: ArchiveFormat.parse(dyn_req_str(e.view_of(), "format", ctx)?)?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                dest: dyn_req_str(e.view_of(), "dest", ctx)?,
+                strip_components: dyn_u32_or(e.view_of(), "strip_components", 0, ctx)?,
+                members: dyn_str_vec_or_empty(e.view_of(), "members", ctx)?,
+                sha256: dyn_opt_str(e.view_of(), "sha256", ctx)?,
+                overwrite: dyn_bool_or(e.view_of(), "overwrite", false, ctx)?,
+                allow_relative_symlinks: dyn_bool_or(e.view_of(), "allow_relative_symlinks", false, ctx)?,
+            }
+        },
+        "set_permissions" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "root", "path", "preset", "unix_mode", "windows_acl", "recursive"], ctx)?
+            let preset: Option<PermissionPreset> = match dyn_opt_str(e.view_of(), "preset", ctx)? {
+                .Some(s) => .Some(PermissionPreset.parse(s)?),
+                .None => .None,
+            }
+            let unix_mode: Option<u32> = match dyn_get(e.view_of(), "unix_mode") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(dyn_as_u32(v, "$ctx.unix_mode")?),
+            }
+            let windows_acl: Option<WindowsAclSpec> = match dyn_get(e.view_of(), "windows_acl") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(windows_acl_from_dyn(v, "$ctx.windows_acl")?),
+            }
+            InstallAction.SetPermissions {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                path: dyn_req_str(e.view_of(), "path", ctx)?,
+                preset: preset,
+                unix_mode: unix_mode,
+                windows_acl: windows_acl,
+                recursive: dyn_bool_or(e.view_of(), "recursive", false, ctx)?,
+            }
+        },
+        "install_service" => {
+            let stripped: Vec<DynEntry> = []
+            for entry in e {
+                if entry.key != "action" {
+                    stripped.push(entry.clone())
+                }
+            }
+            InstallAction.InstallService { spec: service_spec_from_dyn(DynVal.Object { entries: stripped }, ctx)? }
+        },
+        "install_scheduled_task" => {
+            let stripped: Vec<DynEntry> = []
+            for entry in e {
+                if entry.key != "action" {
+                    stripped.push(entry.clone())
+                }
+            }
+            InstallAction.InstallScheduledTask { spec: service_spec_from_dyn(DynVal.Object { entries: stripped }, ctx)? }
+        },
+        "kill_process" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "name", "graceful_timeout_ms", "force"], ctx)?
+            InstallAction.KillProcess {
+                name: dyn_req_str(e.view_of(), "name", ctx)?,
+                graceful_timeout_ms: dyn_u64_or(e.view_of(), "graceful_timeout_ms", DEFAULT_KILL_TIMEOUT_MS, ctx)?,
+                force: dyn_bool_or(e.view_of(), "force", false, ctx)?,
+            }
+        },
+        "set_registry_value" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "hive", "subkey", "name", "value", "overwrite"], ctx)?
+            let val_dv = match dyn_get(e.view_of(), "value") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"value\" in $ctx"),
+            }
+            InstallAction.SetRegistryValue {
+                hive: RegistryHive.parse(dyn_req_str(e.view_of(), "hive", ctx)?)?,
+                subkey: dyn_req_str(e.view_of(), "subkey", ctx)?,
+                name: dyn_req_str(e.view_of(), "name", ctx)?,
+                value: reg_value_from_dyn(val_dv, "$ctx.value")?,
+                overwrite: dyn_bool_or(e.view_of(), "overwrite", false, ctx)?,
+            }
+        },
+        "install_completion" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "shell", "name"], ctx)?
+            InstallAction.InstallCompletion {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                shell: CompletionShell.parse(dyn_req_str(e.view_of(), "shell", ctx)?)?,
+                name: dyn_opt_str(e.view_of(), "name", ctx)?,
+            }
+        },
+        "install_man_page" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "src", "section", "name"], ctx)?
+            let sec_dv = match dyn_get(e.view_of(), "section") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"section\" in $ctx"),
+            }
+            InstallAction.InstallManPage {
+                src: dyn_req_str(e.view_of(), "src", ctx)?,
+                section: dyn_as_u8(sec_dv, "$ctx.section")?,
+                name: dyn_opt_str(e.view_of(), "name", ctx)?,
+            }
+        },
+        "set_env" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "key", "value", "root", "rel_path", "op"], ctx)?
+            let root: Option<vaelget.core.EnvPathRoot> = match dyn_opt_str(e.view_of(), "root", ctx)? {
+                .Some(s) => .Some(vaelget.core.EnvPathRoot.parse(s)?),
+                .None => .None,
+            }
+            let op: vaelget.core.EnvVarOp = match dyn_opt_str(e.view_of(), "op", ctx)? {
+                .Some(s) => vaelget.core.EnvVarOp.parse(s)?,
+                .None => .Set,
+            }
+            InstallAction.SetEnv {
+                key: dyn_req_str(e.view_of(), "key", ctx)?,
+                value: dyn_opt_str(e.view_of(), "value", ctx)?,
+                root: root,
+                rel_path: dyn_opt_str(e.view_of(), "rel_path", ctx)?,
+                op: op,
+            }
+        },
+        "add_to_path" => {
+            dyn_check_allowed_keys(e.view_of(), ["action", "root", "rel_path"], ctx)?
+            InstallAction.AddToPath {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(e.view_of(), "root", ctx)?)?,
+                rel_path: dyn_opt_str(e.view_of(), "rel_path", ctx)?,
+            }
+        },
+        _ => fail manifest_err("unknown install action \"$kind\""),
+    }
+}
