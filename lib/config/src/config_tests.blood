@@ -38,8 +38,8 @@ test "diagnostic redacts secrets and reports positions" {
     }
 
     let yaml_input = "version: 1\nbad: [unclosed\n"
-    let yaml_opts = yaml.Options.default()
-    let yerr = (try yaml.Doc.parse_with(yaml_input, yaml_opts)).err()
+    let yaml_opts = yaml.Options {}
+    let yerr = (try yaml.Doc.parse(yaml_input, yaml_opts)).err()
     if yerr is .Some(ye) {
         let ydiag = parse_diagnostic(.Yaml { err: ye }, yaml_input)
         assert(ydiag.line >= 1)
@@ -444,6 +444,13 @@ test "vaelenv filenames, discovery, symlink rejection, and project root" {
             let nested = std.path.join(project, "a/b/c")
             std.sys.Fs.make_dir_all(nested)?
             assert(discover_vaelenv_file(nested) == .None)
+
+            assert(is_vaelenv_filename("vaelenv.vsh"))
+            assert(is_vaelenv_filename(".vaelenv.vsh"))
+            assert(is_vaelenv_filename("vaelenv.vash"))
+            assert(is_vaelenv_filename(".vaelenv.vash"))
+            write_empty_file(std.path.join(project, "vaelenv.vsh"))?
+            assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, "vaelenv.vsh")))
 
             write_empty_file(std.path.join(project, "vaelenv.yml"))?
             assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, "vaelenv.yml")))

@@ -777,9 +777,11 @@ priv fn validate_script_path(path: str, field: str) fails { vaelget.core.CoreErr
         || lower.ends_with(".mjs")
         || lower.ends_with(".ts")
         || lower.ends_with(".vts")
-        || lower.ends_with(".mts"))
+        || lower.ends_with(".mts")
+        || lower.ends_with(".vsh")
+        || lower.ends_with(".vash"))
     {
-        fail manifest_err("$field must point to a .vts, .ts, .mts, .vjs, .js, or .mjs file")
+        fail manifest_err("$field must point to a .vsh, .vash, .vts, .ts, .mts, .vjs, .js, or .mjs file")
     }
 }
 

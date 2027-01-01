@@ -10,6 +10,6 @@ Package {
         Dep { name: "vaelget.config", caps: [.Env, .Fs] }
         Dep { name: "vaelget.ospm", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "vaelget.state", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
-        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/args" } }
+        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/args" } }
     ]
 }

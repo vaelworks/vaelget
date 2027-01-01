@@ -1,13 +1,15 @@
 namespace vaelget.script;
 
 /// Precedence-ordered manifest configuration script filenames auto-discovered in a directory.
-pub const CONFIG_FILENAMES: [str; 6] = [
+pub const CONFIG_FILENAMES: [str; 8] = [
     "vpkg.vts",
     "vpkg.ts",
     "vpkg.mts",
     "vpkg.vjs",
     "vpkg.js",
     "vpkg.mjs",
+    "vpkg.vsh",
+    "vpkg.vash",
 ];
 
 /// Maximum bytes accepted for a config script or sibling helper file (1 MiB).
@@ -149,14 +151,14 @@ pub struct EvaluatedConfig {
 
 // ----- Discovery & classification helpers -----
 
-/// Returns `true` if `path` uses a Vaelget TypeScript/JavaScript config extension
-/// (`.vts`, `.ts`, `.mts`, `.vjs`, `.js`, or `.mjs`).
+/// Returns `true` if `path` uses a Vaelget TypeScript, JavaScript, or VaelShell
+/// config extension (`.vts`, `.ts`, `.mts`, `.vjs`, `.js`, `.mjs`, `.vsh`, or `.vash`).
 pub fn is_config_script_path(path: str) -> bool {
     let flavor = std.path.host_flavor()
     match try std.path.extension_in(flavor, path) {
         .Ok(ext) => {
             match ascii_lower(ext) {
-                "vts" | "ts" | "mts" | "vjs" | "js" | "mjs" => true,
+                "vts" | "ts" | "mts" | "vjs" | "js" | "mjs" | "vsh" | "vash" => true,
                 _ => false,
             }
         },
@@ -177,18 +179,36 @@ pub fn find_config_script_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-/// Returns `true` if `path`'s basename matches `vaelenv.EntryNames.portable_v1()`.
+/// Returns `true` if `path`'s basename matches `vaelenv.EntryNames.portable_v1()`
+/// or a VaelShell `vaelenv.{vsh,vash}` / `.vaelenv.{vsh,vash}` entrypoint.
 pub fn is_vaelenv_config_path(path: str) -> bool {
-    vaelenv.EntryNames.portable_v1().classify(path).is_some()
+    if vaelenv.EntryNames.portable_v1().classify(path).is_some() {
+        return true
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.path.file_name_in(flavor, path) catch {
+        NotFound {} => path.clone(),
+    }
+    base == "vaelenv.vsh"
+        || base == ".vaelenv.vsh"
+        || base == "vaelenv.vash"
+        || base == ".vaelenv.vash"
 }
 
-/// Searches `dir` in `vaelenv.EntryNames.portable_v1()` order using a local
+/// Searches `dir` in `vaelenv` precedence order (including `.vsh`/`.vash`) using a local
 /// `std.sys.Fs.lstat` regular-file probe (never following symlinks).
 pub fn find_vaelenv_script_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let names = vaelenv.EntryNames.portable_v1()
     for spec in names.entries() {
         let candidate = std.path.join_in(flavor, dir, spec.basename())
+        if probe_regular_file_local(candidate) {
+            return .Some(candidate)
+        }
+    }
+    let vsh_names: [str; 4] = ["vaelenv.vsh", ".vaelenv.vsh", "vaelenv.vash", ".vaelenv.vash"]
+    for i in 0..vsh_names.len() {
+        let candidate = std.path.join_in(flavor, dir, vsh_names[i])
         if probe_regular_file_local(candidate) {
             return .Some(candidate)
         }
@@ -204,7 +224,7 @@ pub fn eval_config_file(
     config_path: str,
     vars: std.OrderedMap<str, str>,
     options: ScriptOptions,
-) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let out = eval_config_output_file(config_path, vars, options)?
     into_single_evaluated_config(out)?
 }
@@ -216,7 +236,7 @@ pub fn eval_config_source(
     helper_files: Map<str, Vec<u8>>,
     context: ConfigEvalContext,
     options: ScriptOptions,
-) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let out = eval_config_output_source(filename, source, helper_files, context, options)?
     into_single_evaluated_config(out)?
 }
@@ -238,7 +258,7 @@ pub fn eval_machine_config_file(
     config_path: str,
     vars: std.OrderedMap<str, str>,
     options: ScriptOptions,
-) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     into_machine_profile(eval_config_output_file(config_path, vars, options)?)?
 }
 
@@ -249,7 +269,7 @@ pub fn eval_machine_config_source(
     helper_files: Map<str, Vec<u8>>,
     context: ConfigEvalContext,
     options: ScriptOptions,
-) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     into_machine_profile(eval_config_output_source(filename, source, helper_files, context, options)?)?
 }
 
@@ -266,7 +286,7 @@ pub fn eval_machine_section_file(
     vars: std.OrderedMap<str, str>,
     parse_options: vaelget.manifest.MachineParseOptions,
     options: ScriptOptions,
-) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let loaded = load_config_script_file(config_path, vars)?
     eval_machine_section_source(
         loaded.filename,
@@ -286,7 +306,7 @@ pub fn eval_machine_section_source(
     context: ConfigEvalContext,
     parse_options: vaelget.manifest.MachineParseOptions,
     options: ScriptOptions,
-) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let (raw_json, _stdout, _stderr) = eval_config_raw_json(
         filename,
         source,
@@ -336,7 +356,7 @@ pub fn eval_config_output_file(
     config_path: str,
     vars: std.OrderedMap<str, str>,
     options: ScriptOptions,
-) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let loaded = load_config_script_file(config_path, vars)?
     eval_config_output_source(
         loaded.filename,
@@ -354,7 +374,7 @@ pub fn eval_config_output_source(
     helper_files: Map<str, Vec<u8>>,
     context: ConfigEvalContext,
     options: ScriptOptions,
-) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let (raw_json, stdout, stderr) = eval_config_raw_json(
         filename,
         source,
@@ -646,7 +666,11 @@ priv fn eval_config_raw_json(
     options: ScriptOptions,
     section_mode: bool,
     section: Option<str>,
-) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_vsh_script_path(filename) {
+        let _ = section_mode
+        return eval_vsh_config_raw_json(filename, source, helper_files, context, options, section)?
+    }
     if source.len() > MAX_CONFIG_SCRIPT_BYTES {
         fail manifest_err("config script exceeds 1 MiB size limit")
     }

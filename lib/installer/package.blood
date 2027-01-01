@@ -19,6 +19,6 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
     ]
 }

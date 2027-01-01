@@ -906,7 +906,7 @@ pub fn prepare_package(
     source: PackageSource,
     staging_dir: str,
     options: PrepareOptions,
-) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let created: Vec<str> = []
     ensure_root_dir(staging_dir, mut created)?
     match source {
@@ -984,7 +984,7 @@ pub fn prepare_binary(
     bin: BinaryInstall,
     staging_dir: str,
     options: PrepareOptions,
-) -> CompiledPackage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let st = std.sys.Fs.lstat(bin.path) catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -1045,7 +1045,7 @@ pub fn prepare_binary(
 pub fn plan_package(
     source: PackageSource,
     options: PrepareOptions,
-) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-plan-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -1062,7 +1062,7 @@ pub fn compile_actions(
     staging_files: [str],
     scope: vaelget.core.InstallScope,
     target: vaelget.core.TargetTriple,
-) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let empty: Set<str> = Set.new()
     compile_actions_with_capabilities(manifest, install_script, script_modules, staging_files, scope, target, empty)?
 }
@@ -1077,7 +1077,7 @@ pub fn compile_actions_with_capabilities(
     scope: vaelget.core.InstallScope,
     target: vaelget.core.TargetTriple,
     accepted_script_modules: Set<str>,
-) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let vars: Map<str, str> = Map.new()
     vars.insert("package_id", manifest.package.id.as_str())
     vars.insert("version", manifest.package.version.clone())
@@ -1183,7 +1183,7 @@ priv fn compile_unpacked_vpkg(
     staging_dir: str,
     options: PrepareOptions,
     source_label: str,
-) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     enforce_prepare_policy(unpacked.manifest, options)?
     match unpacked.manifest.package.kind {
         .Meta => fail vaelget.core.CoreError.Manifest {
@@ -1236,7 +1236,7 @@ priv fn compile_from_manifest(
     source_label: str,
     staging_dir: str,
     options: PrepareOptions,
-) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     enforce_prepare_policy(manifest, options)?
     let staging_files: Vec<str> = []
     match manifest.package.kind {
@@ -1425,7 +1425,7 @@ pub fn install_vpkg(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     install_package(PackageSource.VpkgFile { path: vpkg_path.clone() }, roots, mut journal, options, force_overwrite, sandboxed)?
 }
 
@@ -1437,7 +1437,7 @@ pub fn install_vpkg_with_store(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     install_package_with_store(PackageSource.VpkgFile { path: vpkg_path.clone() }, roots, mut store, options, force_overwrite, sandboxed)?
 }
 
@@ -1449,7 +1449,7 @@ pub fn install_manifest(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     install_package(PackageSource.ManifestFile { path: manifest_path.clone() }, roots, mut journal, options, force_overwrite, sandboxed)?
 }
 
@@ -1461,7 +1461,7 @@ pub fn install_manifest_with_store(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     install_package_with_store(PackageSource.ManifestFile { path: manifest_path.clone() }, roots, mut store, options, force_overwrite, sandboxed)?
 }
 
@@ -1474,7 +1474,7 @@ pub fn install_external(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let source = PackageSource.Manifest {
         manifest: manifest.clone(),
         bin_dir: .None,
@@ -1493,7 +1493,7 @@ pub fn install_external_with_store(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let source = PackageSource.Manifest {
         manifest: manifest.clone(),
         bin_dir: .None,
@@ -1513,7 +1513,7 @@ pub fn install_package(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-stage-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -1534,7 +1534,7 @@ pub fn install_package_with_store(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-stage-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -1555,7 +1555,7 @@ pub fn install_binary(
     options: PrepareOptions,
     force_overwrite: bool,
     sandboxed: bool,
-) -> (CompiledPackage, InstallOutcome) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> (CompiledPackage, InstallOutcome) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-bin-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -2707,7 +2707,7 @@ pub fn uninstall_package(
     id: vaelget.core.PackageId,
     scope: vaelget.core.InstallScope,
     mut journal: vaelget.core.MemoryJournal,
-) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     uninstall_package_with_options(id, scope, mut journal, UninstallOptions.default())?
 }
 
@@ -2717,7 +2717,7 @@ pub fn uninstall_package_with_options(
     scope: vaelget.core.InstallScope,
     mut journal: vaelget.core.MemoryJournal,
     opts: UninstallOptions,
-) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if journal.get_installed(id, scope).is_none() {
         fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
     }
@@ -2740,7 +2740,7 @@ pub fn uninstall_package_with_store(
     id: vaelget.core.PackageId,
     scope: vaelget.core.InstallScope,
     mut store: vaelget.state.StateStore,
-) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     uninstall_package_with_options_and_store(id, scope, mut store, UninstallOptions.default())?
 }
 
@@ -2750,7 +2750,7 @@ pub fn uninstall_package_with_options_and_store(
     scope: vaelget.core.InstallScope,
     mut store: vaelget.state.StateStore,
     opts: UninstallOptions,
-) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if store.get_installed(id, scope)?.is_none() {
         fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
     }
@@ -2783,7 +2783,7 @@ priv fn run_uninstall_script_if_present(
     uninstall_rec: Option<vaelget.core.StoredUninstallScript>,
     installed_manifest: Option<vaelget.core.StoredManifest>,
     opts: UninstallOptions,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let .Some(rec) = uninstall_rec else { return }
     let actual = vaelget.core.uninstall_bundle_sha256(
         rec.script_rel_path,

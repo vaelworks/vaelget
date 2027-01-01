@@ -7,6 +7,5 @@ Package {
     deps: [
         Dep { name: "vaelget.core", caps: [.Env, .Fs] }
         Dep { name: "vaelget.config", caps: [.Env, .Fs] }
-        Dep { name: "neotales.os.env", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/os/env" }, caps: [.Env] }
     ]
 }

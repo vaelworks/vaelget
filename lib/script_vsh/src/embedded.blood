@@ -1,0 +1,103 @@
+namespace vaelget.script_vsh;
+
+priv fn vsh_err_to_core(err: vaelshell.engine.VshError) -> vaelget.core.CoreError {
+    let msg = match err {
+        .LexError { line, col, message } => "VaelShell lex error at $line:$col: $message",
+        .ParseError { line, col, message } => "VaelShell parse error at $line:$col: $message",
+        .CheckError { line, col, message } => "VaelShell check error at $line:$col: $message",
+        .RuntimeError { message, .. } => "VaelShell runtime error: $message",
+        .ExitSignal { code } => "VaelShell script exited with code $code",
+    }
+    vaelget.core.CoreError.Script { message: msg }
+}
+
+priv fn build_run_options(req: vaelget.script.VshEvalRequest) -> Result<vaelshell.engine.RunOptions, vaelget.core.CoreError> {
+    let init_vars: Map<str, vaelshell.engine.Value> = Map.new()
+    let parse_err: Option<vaelget.core.CoreError> = .None
+    req.initial_vars_json.for_each { k, json_str =>
+        if parse_err.is_none() {
+            match try vaelshell.engine.parse_json_value(json_str) {
+                .Ok(val) => { init_vars.insert(k.clone(), val) },
+                .Err(e) => { parse_err = .Some(vsh_err_to_core(e)) },
+            }
+        }
+    }
+    if parse_err is .Some(e) {
+        return .Err(e)
+    }
+
+    let opts = vaelshell.engine.RunOptions {
+        runtime_types: true,
+        posix_fallbacks: false,
+        cwd: req.cwd.clone(),
+        script_file: req.script_path.clone(),
+        script_args: [],
+        stream_stdout: false,
+        is_login: false,
+        is_interactive: false,
+        non_interactive: true,
+        allow_dir_rc: false,
+        no_rc: true,
+        no_profile: true,
+        custom_rc: "",
+        readonly_fs: req.readonly_fs,
+        allow_dirs: req.allow_dirs.clone(),
+        no_exec: req.no_exec,
+        dry_run: false,
+        timeout_ms: req.timeout_ms,
+        max_steps: req.max_steps,
+        deny_env: req.deny_env,
+        env_override: req.env_override.clone(),
+        initial_vars: init_vars,
+        virtual_modules: req.virtual_modules.clone(),
+        allowed_modules: .Some(req.allowed_modules.clone()),
+        denied_modules: [],
+        allow_unprotect: false,
+        secret_env_allow: Map.new(),
+    }
+    .Ok(opts)
+}
+
+/// In-process [[vaelget.script.VshEvaluator]] layer backed by `vaelshell.engine`.
+///
+/// Runs scripts inside a capability-gated VaelShell sandbox (`no_rc`, `no_profile`,
+/// `non_interactive`, `allow_dir_rc: false`, `allow_unprotect: false`, strict
+/// `allowed_modules`, deterministic `max_steps`, and in-memory/stub OS service layers
+/// unless explicitly demanded).
+pub layer Embedded : vaelget.script.VshEvaluator
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net, std.sys.Dns, neotales.os.Sys, vaelshell.engine.WinEnvBroadcast }
+{
+    fn eval(req: vaelget.script.VshEvalRequest) -> Result<vaelget.script.VshEvalResult, vaelget.core.CoreError> {
+        let opts = match build_run_options(req) {
+            .Ok(o) => o,
+            .Err(e) => return .Err(e),
+        }
+        provide {
+            neotales.linux.libsecret.SecretStore.Memory,
+            neotales.os.keyring.Keyring.Memory,
+            neotales.win.reg.RegStore.Memory,
+            neotales.win.acl.Acl.Memory("S-1-5-18"),
+            neotales.win.scheduler.TaskScheduler.Memory,
+            neotales.win.accounts.AccountStore.Memory,
+            neotales.win.service.ServiceManager.Memory,
+            neotales.win.cred.WinCredStore.Memory,
+            neotales.darwin.keychain.KeychainStore.Memory,
+            neotales.linux.mounts.Mounts.Memory([]),
+            neotales.darwin.launchd.Launchd.Memory,
+            crypto.Unaudited,
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            match try vaelshell.engine.eval_source(req.source, opts) {
+                .Ok(out) => {
+                    let value_json = vaelshell.engine.stringify_json_value(out.value)
+                    .Ok(vaelget.script.VshEvalResult {
+                        value_json: value_json,
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                    })
+                },
+                .Err(e) => .Err(vsh_err_to_core(e)),
+            }
+        }
+    }
+}

@@ -49,10 +49,18 @@ test "embedded SDK and vaelenv assets are exact and inert" {
 }
 
 test "config filename classification and symlink-safe discovery" {
-    provide { std.sys.Host } {
-        assert(CONFIG_FILENAMES.len() == 6)
+    provide { std.sys.Host, Denied } {
+        assert(CONFIG_FILENAMES.len() == 8)
         assert(CONFIG_FILENAMES[0] == "vpkg.vts")
         assert(is_config_script_path("vpkg.vts"))
+        assert(is_config_script_path("vpkg.vsh"))
+        assert(is_config_script_path("vpkg.VASH"))
+        assert(is_vsh_script_path("scripts/install.vsh"))
+        assert(is_vsh_script_path("scripts/uninstall.vash"))
+        assert(!is_vsh_script_path("scripts/install.vts"))
+        assert(is_vaelenv_config_path("/repo/vaelenv.vsh"))
+        assert(is_vaelenv_config_path("/repo/.vaelenv.vash"))
+        assert((try run_install_script("scripts/install.vsh", str_bytes("install-bin(\"bin/a\")\n").view_of(), empty_files(), sample_ctx("linux"), static_only_opts())).is_err())
         assert(is_config_script_path("/tmp/dir/vpkg.TS"))
         assert(is_config_script_path("foo.mjs"))
         assert(!is_config_script_path("vpkg.toml"))
@@ -98,7 +106,7 @@ test "config filename classification and symlink-safe discovery" {
 }
 
 test "pure-blood static lifecycle evaluator enforces demands and scope" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Denied } {
         let src = r##"
 export function install(vg) {
   console.log("installing", vg.context.packageId, vg.context.os);
@@ -196,7 +204,7 @@ export function install(vg: Sdk): void {
 }
 
 test "security gates reject deprecated vael:env, unaccepted privileged modules, and oversized scripts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Denied } {
         let empty_src = str_bytes("export function install() {}").view_of()
 
         // Deprecated vael:env in demands.script_modules fails closed.
@@ -234,7 +242,7 @@ test "security gates reject deprecated vael:env, unaccepted privileged modules, 
 }
 
 test "pure-blood static config evaluator handles defineConfig, definePackages, defineBundle, and vael:env" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Denied } {
         // defineConfig with camelCase normalization
         let cfg_src = r##"
 import { defineConfig } from "vaelget:config";
@@ -372,7 +380,7 @@ export default defineBundle({
 }
 
 test "external runner evaluates dynamic JS/TS lifecycle scripts, config matrices, and .vts/.vjs helpers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Denied } {
         // Dynamic lifecycle script using pure vael:* modules (vael:template, vael:strings, vael:path)
         let js_script = r##"
 import { render } from "vael:template";

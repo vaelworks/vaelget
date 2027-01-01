@@ -7,6 +7,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "vaelget.vget_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "vaelget.script", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

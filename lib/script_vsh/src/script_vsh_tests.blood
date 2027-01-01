@@ -1,0 +1,220 @@
+namespace vaelget.script_vsh;
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn empty_files() -> Map<str, Vec<u8>> {
+    Map.new()
+}
+
+priv fn sample_ctx(os: str) -> vaelget.script.ScriptContext {
+    let vars: std.OrderedMap<str, str> = std.OrderedMap.new()
+    vars.insert("greeting", "hello from vsh")
+    vaelget.script.ScriptContext {
+        package_id: "acme/hello-vsh",
+        version: "1.2.3",
+        name: "Hello VSH",
+        os: os.clone(),
+        arch: "x86_64",
+        scope: "user",
+        staging_files: ["bin/hello", "etc/default.conf"],
+        vars: vars,
+    }
+}
+
+test "embedded vaelshell runs .vsh and .vash lifecycle scripts with demands and helpers" {
+    provide { std.sys.Host, neotales.os.Sys, vaelshell.engine.WinEnvBroadcast, Embedded } {
+        // 1. Top-level imperative SDK calls in scripts/install.vsh
+        let vsh_src = r##"
+println "installing $ctx.package_id on $ctx.os"
+create-dir("data", "presets")
+install-bin("bin/hello", "hello")
+write-config("hello.conf", "msg=" + $ctx.vars.greeting + " os=" + $ctx.os, true)
+set-env({ key: "HELLO_HOME", value: "managed" })
+add-to-path("bin")
+"##
+        let demands = vaelget.manifest.ManifestDemands {
+            env: true,
+        }
+        let out = vaelget.script.run_install_script_with_demands(
+            "scripts/install.vsh",
+            str_bytes(vsh_src).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+            .User,
+            demands,
+        )?
+        assert(out.stdout.contains("acme/hello-vsh"))
+        assert(out.actions.len() == 5)
+        match out.actions[2] {
+            .WriteFile { content, .. } => {
+                assert(content == "msg=hello from vsh os=linux")
+            },
+            _ => assert(false),
+        }
+
+        // 2. Function-style `fn uninstall(ctx)` in scripts/uninstall.vash + sibling helper import
+        let helpers: Map<str, Vec<u8>> = Map.new()
+        helpers.insert("scripts/helper.vsh", str_bytes("export fn bin-name() {\n  return \"hello-helper\"\n}\n"))
+        let vash_src = r##"
+import "./helper.vsh"
+fn uninstall(ctx) {
+  kill-process({ name: bin-name(), force: false })
+}
+"##
+        let un_demands = vaelget.manifest.ManifestDemands {
+            kill_processes: ["hello-helper"],
+        }
+        let un_out = vaelget.script.run_uninstall_script_with_demands(
+            "scripts/uninstall.vash",
+            str_bytes(vash_src).view_of(),
+            helpers,
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+            .User,
+            un_demands,
+        )?
+        assert(un_out.actions.len() == 1)
+
+        // 3. Demands fail closed when an action is not demanded (set-env requires env = true)
+        let undemanded = try vaelget.script.run_install_script_with_demands(
+            "scripts/install.vsh",
+            str_bytes("set-env({ key: \"SECRET\", value: \"x\" })\n").view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+            .User,
+            vaelget.manifest.ManifestDemands.empty(),
+        )
+        assert(undemanded.is_err())
+    }
+}
+
+test "embedded vaelshell enforces sandbox: module allowlist, deny_env, and max_steps" {
+    provide { std.sys.Host, neotales.os.Sys, vaelshell.engine.WinEnvBroadcast, Embedded } {
+        // 1. Undemanded privileged module import (`std/fs`, `std/http`) fails closed
+        let fs_attempt = try vaelget.script.run_install_script(
+            "scripts/install.vsh",
+            str_bytes("import \"std/fs\"\n").view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+        )
+        assert(fs_attempt.is_err())
+
+        let http_attempt = try vaelget.script.run_install_script(
+            "scripts/install.vsh",
+            str_bytes("import \"std/http\"\n").view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+        )
+        assert(http_attempt.is_err())
+
+        // 2. Host environment is isolated by default (deny_env = true)
+        let env_probe = r##"
+println "PATH=[$env.PATH]"
+install-bin("bin/hello", "hello")
+"##
+        let bin_demands = vaelget.manifest.ManifestDemands.empty()
+        let env_out = vaelget.script.run_install_script_with_demands(
+            "scripts/install.vsh",
+            str_bytes(env_probe).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            vaelget.script.ScriptOptions.default(),
+            .User,
+            bin_demands,
+        )?
+        assert(env_out.stdout.contains("PATH=[]"))
+
+        // 3. Deterministic step budget aborts infinite loops
+        let tight_opts = vaelget.script.ScriptOptions {
+            interrupt_budget: 30,
+        }
+        let loop_res = try vaelget.script.run_install_script(
+            "scripts/install.vsh",
+            str_bytes("while (true) { let x = 1 }\n").view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            tight_opts,
+        )
+        assert(loop_res.is_err())
+    }
+}
+
+test "embedded vaelshell evaluates vpkg.vsh, target matrix bundles, and vaelenv.vsh sections" {
+    provide { std.sys.Host, neotales.os.Sys, vaelshell.engine.WinEnvBroadcast, Embedded } {
+        // 1. Single package manifest via vpkg.vsh
+        let vpkg_src = r##"
+var ver = "0.4.0"
+if ($ctx.vars.version != null && $ctx.vars.version != undefined) { ver = $ctx.vars.version }
+define-config({
+  schema_version: 1,
+  package: {
+    id: "acme/vsh-tool",
+    name: "VSH Tool",
+    version: $ver,
+    kind: $KIND.package
+  }
+})
+"##
+        let vars: std.OrderedMap<str, str> = std.OrderedMap.new()
+        vars.insert("version", "0.9.1")
+        let eval_ctx = vaelget.script.ConfigEvalContext {
+            vars: vars,
+            dir_files: [],
+        }
+        let single = vaelget.script.eval_config_source(
+            "vpkg.vsh",
+            str_bytes(vpkg_src).view_of(),
+            empty_files(),
+            eval_ctx,
+            vaelget.script.ScriptOptions.default(),
+        )?
+        assert(single.manifest.package.id.as_str() == "acme/vsh-tool")
+        assert(single.manifest.package.version == "0.9.1")
+
+        // 2. Host config section extraction via vaelenv.vsh (ignoring sibling `tasks` / `env`)
+        let vaelenv_src = r##"
+define-config({
+  "env": { RUST_LOG: "info" },
+  tasks: { build: "echo ok" },
+  packages: [
+    "acme/ripgrep@14.1.0",
+    { id: "acme/jq", provider: "brew", os: "macos" }
+  ]
+})
+"##
+        let parse_opts = vaelget.manifest.MachineParseOptions.default()
+            .with_default_scope(.Project)
+            .with_section("packages")
+            .with_fallback_id("acme/vaelenv-vsh-project")
+        let profile = vaelget.script.eval_machine_section_source(
+            "vaelenv.vsh",
+            str_bytes(vaelenv_src).view_of(),
+            empty_files(),
+            vaelget.script.ConfigEvalContext.empty(),
+            parse_opts,
+            vaelget.script.ScriptOptions.default(),
+        )?
+        assert(profile.defaults.scope == .Project)
+        assert(profile.packages.len() == 2)
+
+        // 3. Pure-config sandbox rejects privileged imports in vpkg.vash
+        let bad_cfg = try vaelget.script.eval_config_source(
+            "vpkg.vash",
+            str_bytes("import \"std/fs\"\ndefine-config({})\n").view_of(),
+            empty_files(),
+            vaelget.script.ConfigEvalContext.empty(),
+            vaelget.script.ScriptOptions.default(),
+        )
+        assert(bad_cfg.is_err())
+    }
+}

@@ -118,7 +118,7 @@ priv fn test_make_vpkg_bytes(id_str: str, version: str, bin_name: str, bin_data:
 // ----- 1. Safety tests -----
 
 test "safety: confined dir creation, write, copy, verify, and remove" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-safe-")?
     let root = td.path()
     let created: Vec<str> = []
@@ -197,7 +197,7 @@ test "safety: confined dir creation, write, copy, verify, and remove" {
 }
 
 test "safety: refuses symlink root, ancestor, leaf, and source" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-sym-")?
     let root = td.path()
     let real_dir = std.path.join(root, "real")
@@ -224,7 +224,7 @@ test "safety: refuses symlink root, ancestor, leaf, and source" {
 // ----- 2. Archive tests -----
 
 test "archive: extracts tar, tar.gz, tar.zst, tar.xz, and zip with strip and members" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-arch-")?
     let root = td.path()
 
@@ -265,7 +265,7 @@ test "archive: extracts tar, tar.gz, tar.zst, tar.xz, and zip with strip and mem
 }
 
 test "archive: rejects traversal, symlink, hardlink, collision, and bomb ratio" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-badarch-")?
     let dest = std.path.join(td.path(), "out")
 
@@ -325,7 +325,7 @@ test "archive: rejects traversal, symlink, hardlink, collision, and bomb ratio" 
 // ----- 3. Download tests -----
 
 test "download: enforces https, credentials, host allowlist, and file:// checksum" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let empty_hosts: Vec<str> = []
     assert (try validate_https_host("http://example.com/a.tar.gz", empty_hosts.view_of())).is_err()
     assert (try validate_https_host("https://user:pass@example.com/a.tar.gz", empty_hosts.view_of())).is_err()
@@ -405,7 +405,7 @@ test "download: enforces https, credentials, host allowlist, and file:// checksu
 // ----- 4. Permissions tests -----
 
 test "permissions: preset mapping, apply/restore, unowned and shared root rejection" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     assert preset_to_unix_mode(.Private, true) == 0o700u32
     assert preset_to_unix_mode(.Private, false) == 0o600u32
     assert preset_to_unix_mode(.ReadOnly, true) == 0o555u32
@@ -475,7 +475,7 @@ test "permissions: preset mapping, apply/restore, unowned and shared root reject
 // ----- 5. Desktop, XDG, Service, Registry, ProcessKill, UserPath, DSC tests -----
 
 test "desktop, service, registry, process_kill, user_path, xdg, and dsc under sandbox" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-int-")?
     let sandbox = td.path()
     let roots = test_sandbox_roots(sandbox, "acme/demo") catch { _ => { assert false; return } }
@@ -649,7 +649,7 @@ test "desktop, service, registry, process_kill, user_path, xdg, and dsc under sa
 // ----- 6. Transactional pipeline, rollback, verify, uninstall (MemoryJournal & StateStore) -----
 
 test "pipeline: install_vpkg, verify detects tampering/missing, uninstall cleans up (MemoryJournal + StateStore)" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-pipe-")?
     let sandbox = td.path()
     let roots = test_sandbox_roots(sandbox, "acme/hello") catch { _ => { assert false; return } }
@@ -725,7 +725,7 @@ test "pipeline: install_vpkg, verify detects tampering/missing, uninstall cleans
 }
 
 test "pipeline: rollback restores overwritten backup and deletes newly created files on failure" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-rb-")?
     let sandbox = td.path()
     let roots = test_sandbox_roots(sandbox, "acme/rb") catch { _ => { assert false; return } }
@@ -769,7 +769,7 @@ test "pipeline: rollback restores overwritten backup and deletes newly created f
 }
 
 test "pipeline: install_manifest and install_external with desktop, env, and service in sandbox" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-ext-")?
     let sandbox = td.path()
     let roots = test_sandbox_roots(sandbox, "acme/suite") catch { _ => { assert false; return } }
@@ -838,7 +838,7 @@ test "pipeline: install_manifest and install_external with desktop, env, and ser
 // ----- 7. Side-by-side multi-version tests -----
 
 test "side_by_side: multi-version install, active shim switching, deactivate, and auto-fallback uninstall" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vael-sbs-")?
     let sandbox = td.path()
     let bases = vaelget.config.PlatformEnvBases.default()

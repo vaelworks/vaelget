@@ -833,7 +833,7 @@ priv fn index_config_script(
     mut state: CrawlState,
     dir: str,
     cfg_path: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let eval = vaelget.script.eval_config_output_file(
         cfg_path,
         opts.vars.clone(),
@@ -919,7 +919,7 @@ priv fn recurse_subdirs(
     dir: str,
     depth: u64,
     has_package_entrypoint: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let entries = std.sys.Fs.list(dir) catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -940,7 +940,7 @@ priv fn walk_dir(
     mut state: CrawlState,
     dir: str,
     depth: u64,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if depth > MAX_CRAWL_DEPTH {
         state.skipped.push(SkippedCrawlEntry {
             path: dir.clone(),
@@ -1100,7 +1100,7 @@ priv fn load_approved_aliases(
 /// Crawls `opts.source` deterministically and indexes discovered packages into the v2 flat feed at `opts.out`.
 pub fn index_directory_into_feed(
     opts: RegistryIndexOptions,
-) -> RegistryIndexReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { vaelget.core.CoreError } {
+) -> RegistryIndexReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if !is_real_dir(opts.source) {
         fail vaelget.core.CoreError.Registry {
             message: "index source '${opts.source}' must be a real non-symlink directory",

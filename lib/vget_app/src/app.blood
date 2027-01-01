@@ -3,7 +3,7 @@ namespace vaelget.vget_app;
 /// Runs `vget` with injected OS/provider/output services and returns the exit status code.
 pub fn run_cli_with_services(
     args: Vec<str>,
-) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } {
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput, vaelget.script.VshEvaluator } {
     match parse_cli(args.view_of()) {
         .Version => {
             CliOutput.write_stdout("vget $VERSION\n")
@@ -33,7 +33,7 @@ pub fn run_cli_with_services(
 /// Testable CLI entry point backed by host environment, filesystem, network, process, and stdio layers.
 pub fn run_cli(
     args: Vec<str>,
-) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } {
     provide {
         vaelget.ospm.ExecutableProbe.Path,
         vaelget.ospm.ProcessRunner.Live,
@@ -112,7 +112,7 @@ priv fn resolve_project_for_cmd(
 
 priv fn dispatch_cli(
     cli: ParsedCli,
-) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput } fails { vaelget.core.CoreError } {
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let opts = cli.options
     let scope = effective_scope(opts)
     let target = resolve_target(opts)?
@@ -399,7 +399,7 @@ priv fn cmd_verify_sig(
     artifact: str,
     sig: Option<str>,
     pubkeys: [str],
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let keys = parse_public_keys(pubkeys)?
     if pubkeys.is_empty() {
         let cfg = active_config(opts, scope, project)?
@@ -448,6 +448,7 @@ priv fn render_init_template(
     match format {
         .Toml => "[package]\nid = \"$id\"\nname = \"$pkg_name\"\nversion = \"$version\"\nkind = \"$kind_str\"\n",
         .Yaml => "schema_version: 1\npackage:\n  id: $id\n  name: $pkg_name\n  version: $version\n  kind: $kind_str\n",
+        .Vsh | .Vash => "import \"vaelget/config\"\n\nvar ver = \"$version\"\nif ($$ctx.vars.version != null && $$ctx.vars.version != undefined) { ver = $$ctx.vars.version }\ndefine-config({\n  schema_version: 1,\n  package: {\n    id: \"$id\",\n    name: \"$pkg_name\",\n    version: $$ver,\n    kind: \"$kind_str\"\n  }\n})\n",
         .Ts | .Vts | .Js | .Vjs => "import { defineConfig } from \"vaelget:config\";\n\nexport default defineConfig((ctx) => ({\n  schemaVersion: 1,\n  package: {\n    id: \"$id\",\n    name: \"$pkg_name\",\n    version: ctx.vars.version ?? \"$version\",\n    kind: \"$kind_str\",\n  },\n}));\n",
     }
 }
@@ -480,6 +481,8 @@ priv fn cmd_init(
         .Vts => "vpkg.vts",
         .Js => "vpkg.js",
         .Vjs => "vpkg.vjs",
+        .Vsh => "vpkg.vsh",
+        .Vash => "vpkg.vash",
         .Toml => "vpkg.toml",
         .Yaml => "vpkg.yaml",
     }
@@ -615,7 +618,7 @@ priv fn cmd_pack(
     out_dir: Option<str>,
     raw_vars: [str],
     sign_key: Option<str>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let key: Option<vaelget.core.SigningKeyPair> = match sign_key {
         .Some(k) => .Some(vaelget.core.SigningKeyPair.read_private_key_file(k)?),
         .None => .None,
@@ -629,7 +632,7 @@ priv fn cmd_pack(
     if is_file(source) {
         if !vaelget.script.is_config_script_path(source) {
             fail vaelget.core.CoreError.Archive {
-                message: "pack expects a package directory or vpkg.ts/vpkg.vts config file (got $source)",
+                message: "pack expects a package directory or vpkg.vsh/vpkg.ts/vpkg.vts config file (got $source)",
             }
         }
         pack_from_config_script(source, dirname_or_dot(source), output, out_dir, vars, key, opts.json)?
@@ -654,7 +657,7 @@ priv fn cmd_pack(
         return
     }
     fail vaelget.core.CoreError.Archive {
-        message: "missing vpkg.vts/vpkg.ts/vpkg.json/vpkg.toml/vpkg.yaml in $source",
+        message: "missing vpkg.vts/vpkg.ts/vpkg.vsh/vpkg.json/vpkg.toml/vpkg.yaml in $source",
     }
 }
 
@@ -666,7 +669,7 @@ priv fn pack_from_config_script(
     vars: std.OrderedMap<str, str>,
     key: Option<vaelget.core.SigningKeyPair>,
     json_mode: bool,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let eval = vaelget.script.eval_config_output_file(
         config_path,
         vars,
@@ -807,7 +810,7 @@ priv fn cmd_install_bin(
     name: Option<str>,
     side_by_side: bool,
     no_activate: bool,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, scope, project)?
     if cfg.trust.require_signatures {
         fail vaelget.core.CoreError.Installer {
@@ -906,7 +909,7 @@ priv fn cmd_install_bin(
 priv fn inspect_local_manifest(
     target_path: str,
     target: vaelget.core.TargetTriple,
-) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let _ = target
     if is_dir(target_path) {
         if vaelget.script.find_config_script_in_dir(target_path) is .Some(cfg_path) {
@@ -943,7 +946,7 @@ priv fn resolve_target_manifest(
     cfg: vaelget.config.VaelgetConfig,
     target: vaelget.core.TargetTriple,
     tgt: str,
-) -> vaelget.manifest.VaelManifest needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.VaelManifest needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if is_file(tgt) || is_dir(tgt) {
         return inspect_local_manifest(tgt, target)?
     }
@@ -968,7 +971,7 @@ priv fn cmd_demands(
     project: Option<str>,
     target: vaelget.core.TargetTriple,
     tgt: str,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, scope, project)?
     let manifest = resolve_target_manifest(opts, cfg, target, tgt)?
     let report = manifest.demands_report(scope, target)
@@ -1119,7 +1122,7 @@ priv fn cmd_plan(
     pubkeys: [str],
     section: Option<str>,
     raw_vars: [str],
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let vars = parse_var_pairs(raw_vars)?
     if try_load_machine_profile(tgt, vars, scope, section)? is .Some(profile) {
         let store = open_command_store(opts, scope, project)?
@@ -1185,7 +1188,7 @@ priv fn cmd_plan(
 priv fn source_from_local_path(
     path: str,
     label: str,
-) -> vaelget.installer.PackageSource needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.installer.PackageSource needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if is_dir(path) {
         if vaelget.script.find_config_script_in_dir(path) is .Some(cfg_path) {
             let eval = vaelget.script.eval_config_output_file(cfg_path, std.OrderedMap.new(), vaelget.script.ScriptOptions.default())?
@@ -1234,7 +1237,7 @@ priv fn resolve_install_source_path(
     verify_sig: bool,
     sig_path: Option<str>,
     cli_pubkeys: [str],
-) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if is_file(tgt) || is_dir(tgt) {
         if verify_sig && is_file(tgt) {
             let trusted: Vec<vaelget.core.VerifyingKey> = parse_public_keys(cli_pubkeys)?
@@ -1318,7 +1321,7 @@ priv fn cmd_install(
     no_xdg: bool,
     _interactive: bool,
     pin: bool,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if opts.root.is_none() && target.os != vaelget.core.TargetOs.current() && !opts.dry_run {
         fail vaelget.core.CoreError.Installer {
             message: "refusing cross-OS install for ${target.os.as_str()} without `--root <sandbox>`",
@@ -1495,7 +1498,7 @@ priv fn cmd_uninstall(
     cascade: bool,
     deny_scripts: bool,
     accept_modules: [str],
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, scope, project)?
     let bases = vaelget.config.PlatformEnvBases.from_env()
     let ids = dedup_preserve_order(raw_ids)
@@ -1597,7 +1600,7 @@ priv fn cmd_autoremove(
     target: vaelget.core.TargetTriple,
     deny_scripts: bool,
     accept_modules: [str],
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, scope, project)?
     let accepted: Set<str> = Set.new()
     for m in accept_modules { let _ = accepted.insert(m.clone()) }
@@ -1703,7 +1706,7 @@ priv fn cmd_upgrade(
     pub_key: Option<str>,
     no_deps: bool,
     ignore_pin: bool,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, scope, project)?
     let client = open_configured_feed(opts, cfg, .None)?
     let store = open_command_store(opts, scope, project)?
@@ -2460,7 +2463,7 @@ priv fn cmd_sources(
     project: Option<str>,
     target: vaelget.core.TargetTriple,
     action: SourcesCmd,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     match action {
         .Init { dir, name, base_url } => {
             vaelget.registry.init_registry(dir, name, base_url)?

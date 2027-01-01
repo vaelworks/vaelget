@@ -2476,7 +2476,7 @@ pub fn run_install_script(
     extra_pkg_files: Map<str, Vec<u8>>,
     context: ScriptContext,
     options: ScriptOptions,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let scope: vaelget.core.InstallScope = match context.scope {
         "global" => .Global,
         "project" => .Project,
@@ -2503,7 +2503,7 @@ pub fn run_install_script_with_demands(
     options: ScriptOptions,
     scope: vaelget.core.InstallScope,
     demands: vaelget.manifest.ManifestDemands,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     run_install_script_with_capabilities(
         script_rel_path,
         script_source,
@@ -2526,7 +2526,7 @@ pub fn run_install_script_with_capabilities(
     scope: vaelget.core.InstallScope,
     demands: vaelget.manifest.ManifestDemands,
     capabilities: ScriptCapabilities,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     run_lifecycle_script(
         script_rel_path,
         script_source,
@@ -2547,7 +2547,7 @@ pub fn run_uninstall_script(
     extra_pkg_files: Map<str, Vec<u8>>,
     context: ScriptContext,
     options: ScriptOptions,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     let scope: vaelget.core.InstallScope = match context.scope {
         "global" => .Global,
         "project" => .Project,
@@ -2573,7 +2573,7 @@ pub fn run_uninstall_script_with_demands(
     options: ScriptOptions,
     scope: vaelget.core.InstallScope,
     demands: vaelget.manifest.ManifestDemands,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     run_uninstall_script_with_capabilities(
         script_rel_path,
         script_source,
@@ -2596,7 +2596,7 @@ pub fn run_uninstall_script_with_capabilities(
     scope: vaelget.core.InstallScope,
     demands: vaelget.manifest.ManifestDemands,
     capabilities: ScriptCapabilities,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
     run_lifecycle_script(
         script_rel_path,
         script_source,
@@ -2620,7 +2620,20 @@ priv fn run_lifecycle_script(
     demands: vaelget.manifest.ManifestDemands,
     capabilities: ScriptCapabilities,
     lifecycle: str,
-) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_vsh_script_path(script_rel_path) {
+        return run_vsh_lifecycle_script(
+            script_rel_path,
+            script_source,
+            extra_pkg_files,
+            context,
+            options,
+            scope,
+            demands,
+            capabilities,
+            lifecycle,
+        )?
+    }
     if script_source.len() > MAX_SCRIPT_BYTES {
         fail script_err("script $script_rel_path exceeds 1 MiB size limit")
     }

@@ -8,6 +8,6 @@ Package {
         Dep { name: "vaelget.core", caps: [.Env, .Fs] }
         Dep { name: "vaelget.manifest", caps: [.Env, .Fs] }
         Dep { name: "vaelenv", source: .Git { url: "https://github.com/vaelworks/vaelenv.git", rev: "625596b142b68982f9c4a4c71651de3173e6d776", path: "lib/vaelenv" }, caps: [.Fs] }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
     ]
 }

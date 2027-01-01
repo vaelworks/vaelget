@@ -174,7 +174,7 @@ priv fn resolve_config_entry(source: Option<str>) -> str needs { std.sys.Fs } fa
     if is_dir(target) {
         let .Some(found) = vaelget.script.find_config_script_in_dir(target) else {
             fail vaelget.core.CoreError.Manifest {
-                message: "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.vjs, vpkg.js, or vpkg.mjs found in $target",
+                message: "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.vjs, vpkg.js, vpkg.mjs, vpkg.vsh, or vpkg.vash found in $target",
             }
         }
         return found
@@ -184,7 +184,7 @@ priv fn resolve_config_entry(source: Option<str>) -> str needs { std.sys.Fs } fa
             return target.clone()
         }
         fail vaelget.core.CoreError.Manifest {
-            message: "$target is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.vjs/.js/.mjs)",
+            message: "$target is not a supported config script (.vsh/.vash/.vts/.ts/.mts/.vjs/.js/.mjs)",
         }
     }
     fail vaelget.core.CoreError.Manifest {
@@ -194,7 +194,7 @@ priv fn resolve_config_entry(source: Option<str>) -> str needs { std.sys.Fs } fa
 
 priv fn load_manifest_from_path(
     path: str,
-) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if vaelget.script.is_config_script_path(path) {
         let eval = vaelget.script.eval_config_output_file(
             path,
@@ -243,7 +243,7 @@ pub fn load_machine_profile(
     vars: std.OrderedMap<str, str>,
     scope: vaelget.core.InstallScope,
     section: Option<str>,
-) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let parse_opts = make_parse_options(path, scope, section)
     if vaelget.script.is_config_script_path(path) {
         return vaelget.script.eval_machine_section_file(
@@ -264,7 +264,7 @@ pub fn try_load_machine_profile(
     vars: std.OrderedMap<str, str>,
     scope: vaelget.core.InstallScope,
     section: Option<str>,
-) -> Option<vaelget.manifest.MachineProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> Option<vaelget.manifest.MachineProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if section.is_some() {
         return .Some(load_machine_profile(path, vars, scope, section)?)
     }
@@ -386,7 +386,7 @@ pub fn handle_render(
     json_mode: bool,
     section: Option<str>,
     scope: vaelget.core.InstallScope,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     if output.is_some() && (write || out_dir.is_some()) {
         fail vaelget.core.CoreError.Manifest {
             message: "`--output` cannot be combined with `--write` or `--out-dir`",
@@ -425,7 +425,7 @@ pub fn handle_render(
                     let fmt = vaelget.manifest.ManifestFormat.from_path(src)?
                     vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts) catch {
                         _ => fail vaelget.core.CoreError.Manifest {
-                            message: "$src is not a TypeScript/JavaScript config file (.vts/.ts/.mts/.vjs/.js/.mjs)",
+                            message: "$src is not a supported config script (.vsh/.vash/.vts/.ts/.mts/.vjs/.js/.mjs)",
                         },
                     }
                 }
@@ -698,7 +698,7 @@ pub fn handle_validate(
     json_mode: bool,
     scope: vaelget.core.InstallScope,
     section: Option<str>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let eff_section: Option<str> = match section {
         .Some(s) => .Some(s.clone()),
         .None => if vaelget.config.is_vaelenv_filename(target_path) { .Some("packages") } else { .None },
@@ -993,7 +993,7 @@ priv fn resolve_dsc_profile_path(
     }
     let .Some(found) = vaelget.config.discover_vaelenv_file(start) else {
         fail vaelget.core.CoreError.Installer {
-            message: "provide a machine profile path (no vaelenv.vts/.ts/.toml/.yaml/.yml found)",
+            message: "provide a machine profile path (no vaelenv.vts/.ts/.vsh/.vash/.toml/.yaml/.yml found)",
         }
     }
     found
@@ -1173,7 +1173,7 @@ priv fn execute_dsc_vpkg_step(
     accept_modules: [str],
     verify_sig: bool,
     pub_key: Option<str>,
-) -> (str, bool, Option<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> (str, bool, Option<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let cfg = active_config(opts, step.scope, project)?
     let bases = vaelget.config.PlatformEnvBases.from_env()
     let pkg_id = spec_vpkg_id(spec)
@@ -1351,7 +1351,7 @@ pub fn handle_dsc_apply(
     verify_sig: bool,
     pub_key: Option<str>,
     section_arg: Option<str>,
-) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let eff_scope = scope
     let eff_project = project.clone()
     let resolved_path: Option<str> = match profile_arg {
@@ -1405,7 +1405,7 @@ priv fn handle_dsc_apply_body(
     verify_sig: bool,
     pub_key: Option<str>,
     section_arg: Option<str>,
-) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     {
         let saved: Option<vaelget.state.DscRunRecord> = match resume_arg {
             .Some(id_opt) => {
@@ -1691,7 +1691,7 @@ pub fn handle_dsc_drift(
     profile_arg: Option<str>,
     raw_vars: [str],
     section: Option<str>,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput } fails { vaelget.core.CoreError } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let path = resolve_dsc_profile_path(opts, profile_arg)?
     let eff_section: Option<str> = match section {
         .Some(s) => .Some(s.clone()),

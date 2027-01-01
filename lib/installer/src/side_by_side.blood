@@ -18,7 +18,7 @@ pub fn install_side_by_side(
     options: PrepareOptions,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-sbs-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -49,7 +49,7 @@ pub fn install_binary_side_by_side(
     options: PrepareOptions,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     install_binary_side_by_side_with_project(
         bin,
         bases,
@@ -72,7 +72,7 @@ pub fn install_binary_side_by_side_with_project(
     options: PrepareOptions,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-sbs-bin-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -103,7 +103,7 @@ pub fn install_binary_side_by_side_with_store(
     options: PrepareOptions,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let td = std.r#test.TempDir.with_prefix("vaelget-sbs-bin-") catch {
         err => fail vaelget.core.io_error(err),
     }
@@ -134,7 +134,7 @@ pub fn commit_compiled_side_by_side(
     mut journal: vaelget.core.MemoryJournal,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     commit_compiled_side_by_side_with_project(
         compiled,
         staging_dir,
@@ -157,7 +157,7 @@ pub fn commit_compiled_side_by_side_with_project(
     mut journal: vaelget.core.MemoryJournal,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let id = compiled.manifest.package.id
     let version = compiled.manifest.package.version
     let scope = compiled.plan.scope
@@ -223,7 +223,7 @@ pub fn commit_compiled_side_by_side_with_store(
     mut store: vaelget.state.StateStore,
     activate: bool,
     force_overwrite: bool,
-) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+) -> SideBySideInstallReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
     let id = compiled.manifest.package.id
     let version = compiled.manifest.package.version
     let scope = compiled.plan.scope

@@ -48,6 +48,7 @@ PKGS=(
   lib/manifest
   lib/vpkg
   lib/script
+  lib/script_vsh
   lib/registry
   lib/ospm
   lib/installer
@@ -92,6 +93,7 @@ TEST_PKGS=(
   lib/manifest
   lib/vpkg
   lib/script
+  lib/script_vsh
   lib/registry
   lib/ospm
   lib/installer

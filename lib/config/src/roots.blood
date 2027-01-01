@@ -135,9 +135,9 @@ pub fn resolve_bin_root(
     ResolvedBinRoot { path_val: final_path }
 }
 
-/// Precedence-ordered `vaelenv.*` host environment filenames, mirroring
-/// `vaelenv.EntryNames.portable_v1()`.
-pub const VAELENV_FILENAMES: [str; 10] = [
+/// Precedence-ordered `vaelenv.*` host environment filenames, extending
+/// `vaelenv.EntryNames.portable_v1()` with native VaelShell `.vsh` / `.vash` entries.
+pub const VAELENV_FILENAMES: [str; 14] = [
     "vaelenv.vts",
     ".vaelenv.vts",
     "vaelenv.ts",
@@ -148,12 +148,25 @@ pub const VAELENV_FILENAMES: [str; 10] = [
     ".vaelenv.yaml",
     "vaelenv.yml",
     ".vaelenv.yml",
+    "vaelenv.vsh",
+    ".vaelenv.vsh",
+    "vaelenv.vash",
+    ".vaelenv.vash",
 ]
 
 /// Returns `true` when `path`'s basename is one of [[VAELENV_FILENAMES]].
-/// Classification delegates to `vaelenv.EntryNames.portable_v1()`.
 pub fn is_vaelenv_filename(path: str) -> bool {
-    vaelenv.EntryNames.portable_v1().classify(path).is_some()
+    if vaelenv.EntryNames.portable_v1().classify(path).is_some() {
+        return true
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.path.file_name_in(flavor, path) catch {
+        NotFound {} => path.clone(),
+    }
+    base == "vaelenv.vsh"
+        || base == ".vaelenv.vsh"
+        || base == "vaelenv.vash"
+        || base == ".vaelenv.vash"
 }
 
 /// Local non-symlink regular-file probe using `std.sys.Fs.lstat`.
@@ -167,19 +180,18 @@ priv fn probe_regular_file_local(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Walks `start` and its lexical ancestors, returning the first existing non-symlink
-/// regular file matching `vaelenv.EntryNames.portable_v1()` in precedence order.
+/// regular file matching [[VAELENV_FILENAMES]] in precedence order.
 pub fn discover_vaelenv_file(start: str) -> Option<str> needs { std.sys.Fs } {
-    let names = vaelenv.EntryNames.portable_v1()
     let flavor = std.path.host_flavor()
     let is_abs = std.path.is_abs_in(flavor, start)
     let dir = start.clone()
     let checked_empty = false
     loop {
-        for spec in names.entries() {
+        for name in VAELENV_FILENAMES {
             let candidate = if dir.is_empty() {
-                spec.basename()
+                name.clone()
             } else {
-                std.path.join_in(flavor, dir, spec.basename())
+                std.path.join_in(flavor, dir, name)
             }
             if probe_regular_file_local(candidate) {
                 return .Some(candidate)

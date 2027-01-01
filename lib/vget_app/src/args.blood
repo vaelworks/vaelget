@@ -80,6 +80,8 @@ pub enum InitFormatArg {
     Vts,
     Js,
     Vjs,
+    Vsh,
+    Vash,
     Toml,
     Yaml,
 }
@@ -634,9 +636,11 @@ priv fn parse_init_format(raw: str) -> InitFormatArg fails { UsageError } {
         "vts" => .Vts,
         "js" => .Js,
         "vjs" => .Vjs,
+        "vsh" => .Vsh,
+        "vash" => .Vash,
         "toml" => .Toml,
         "yaml" | "yml" => .Yaml,
-        _ => fail usage_err("invalid --format '$raw' (expected ts, vts, js, vjs, toml, or yaml)"),
+        _ => fail usage_err("invalid --format '$raw' (expected vsh, vash, ts, vts, js, vjs, toml, or yaml)"),
     }
 }
 

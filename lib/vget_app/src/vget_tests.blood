@@ -37,7 +37,7 @@ priv layer DenyProcessRunner: vaelget.ospm.ProcessRunner {
 
 priv fn run_vget(
     args: Vec<str>,
-) -> (u8, str, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+) -> (u8, str, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } {
     let io_state = std.sync.Shared.new_mutex(CapturedIo { stdout: "", stderr: "" })
     let code = provide {
         vaelget.ospm.ExecutableProbe.AllowList([]),
@@ -64,7 +64,7 @@ priv fn write_sample_pkg(dir: str, id: str, name: str, version: str, bin_name: s
 }
 
 test "vget version help and invalid flags" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let (code_v, out_v, err_v) = run_vget(["--version"])
     assert(code_v == 0)
     assert(out_v == "vget 0.0.0-alpha.0\n")
@@ -95,7 +95,7 @@ test "vget version help and invalid flags" {
 }
 
 test "vget validate and render machine dsc" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let (val_code, val_out, val_err) = run_vget([
         "validate",
         "examples/machine-dsc/vaelenv.yaml",
@@ -121,7 +121,7 @@ test "vget validate and render machine dsc" {
 }
 
 test "vget pack inspect install list verify uninstall" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-e2e-")?
     let res = try {
     let pkg_dir = std.path.join(td.path(), "hello-pkg")
@@ -181,7 +181,7 @@ test "vget pack inspect install list verify uninstall" {
 }
 
 test "vget keygen sign verify-sig" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-sig-")?
     let res = try {
     let key_path = std.path.join(td.path(), "release.key")
@@ -219,7 +219,7 @@ test "vget keygen sign verify-sig" {
 }
 
 test "vget registry lifecycle and install" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-reg-")?
     let res = try {
     let pkg_dir = std.path.join(td.path(), "pkg")
@@ -283,7 +283,7 @@ test "vget registry lifecycle and install" {
 }
 
 test "vget side-by-side versions and use" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-sbs-")?
     let res = try {
     let pkg1 = std.path.join(td.path(), "p1")
@@ -329,7 +329,7 @@ test "vget side-by-side versions and use" {
 }
 
 test "vget shell init and activate" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let (c_init, out_init, err_init) = run_vget(["shell", "init", "bash"])
     assert(c_init == 0)
     assert(err_init.is_empty())
@@ -346,7 +346,7 @@ test "vget shell init and activate" {
 }
 
 test "vget config init and validate" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-cfg-")?
     let sandbox = std.path.join(td.path(), "sandbox")
 
@@ -373,7 +373,7 @@ test "vget config init and validate" {
 }
 
 test "vget dsc plan and apply dry-run and sandbox" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-dsc-")?
     let res = try {
     let sandbox = std.path.join(td.path(), "sandbox")
@@ -432,7 +432,7 @@ test "vget dsc plan and apply dry-run and sandbox" {
 }
 
 test "vget doctor" {
-    provide { std.sys.Host, tls.Disabled } {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let td = std.r#test.TempDir.with_prefix("vget-doc-")?
     let sandbox = std.path.join(td.path(), "sandbox")
     let (c_doc, out_doc, err_doc) = run_vget(["doctor", "--root", sandbox, "--json"])
@@ -450,4 +450,31 @@ test "vget ui sanitize and color" {
     assert(paint(.None, .Brand, "pkg", true) == "pkg")
     assert(paint(.Ansi256, .Brand, "pkg", true).contains("38;5;135m"))
     assert(paint(.TrueColor, .Danger, "err", false).contains("38;2;244;63;94m"))
+}
+
+test "vget init supports vsh and vash formats" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+        let td = std.r#test.TempDir.with_prefix("vget-init-vsh-")?
+        let root = td.path()
+        let res: Option<bool> = try {
+            let d1 = std.path.join(root, "pkg-vsh")
+            let (c1, out1, err1) = run_vget(["init", d1.clone(), "--id", "acme/demo-vsh", "--format", "vsh", "--json"])
+            assert(c1 == 0)
+            assert(err1.is_empty())
+            assert(out1.contains("vpkg.vsh"))
+            assert(!std.sys.Fs.exists(std.path.join(d1, "vaelget.d.ts"))?)
+            let body1 = std.sys.Fs.read_text(std.path.join(d1, "vpkg.vsh"))?
+            assert(body1.contains("import \"vaelget/config\""))
+            assert(body1.contains("define-config("))
+
+            let d2 = std.path.join(root, "pkg-vash")
+            let (c2, out2, err2) = run_vget(["init", d2.clone(), "--id", "acme/demo-vash", "--format", "vash", "--json"])
+            assert(c2 == 0)
+            assert(err2.is_empty())
+            assert(out2.contains("vpkg.vash"))
+            true
+        }
+        let _ = try td.close()
+        assert(res == .Some(true))
+    }
 }

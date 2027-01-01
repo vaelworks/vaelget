@@ -1,0 +1,749 @@
+namespace vaelget.script;
+
+/// Request passed to [[VshEvaluator]] to execute a VaelShell (`.vsh` / `.vash`)
+/// lifecycle script or dynamic configuration inside a capability-gated sandbox.
+@derive(Eq, Show)
+pub struct VshEvalRequest {
+    /// VaelShell source code to evaluate.
+    pub source: str,
+    /// Virtual or relative script path for diagnostics.
+    pub script_path: str,
+    /// Working directory inside the sandbox.
+    pub cwd: str,
+    /// Deterministic statement/loop execution-step budget (`0` = unlimited).
+    pub max_steps: u64,
+    /// Wall-clock timeout in milliseconds (`0` = unlimited).
+    pub timeout_ms: i64,
+    /// When `true`, filesystem writes are refused.
+    pub readonly_fs: bool,
+    /// When `true`, external process execution is refused.
+    pub no_exec: bool,
+    /// When `true` and `env_override` is `.None`, host environment variables are not inherited.
+    pub deny_env: bool,
+    /// Explicitly permitted directories when filesystem access is granted.
+    pub allow_dirs: Vec<str>,
+    /// Strict module allowlist (fail-closed; only listed modules may be imported).
+    pub allowed_modules: Vec<str>,
+    /// Optional explicit environment map overriding host environment.
+    pub env_override: Option<Map<str, str>>,
+    /// Host-injected read-only variables encoded as JSON strings (decoded to VaelShell `Value`).
+    pub initial_vars_json: Map<str, str>,
+    /// Host-registered virtual VaelShell modules (`module_name -> vsh_source`).
+    pub virtual_modules: Map<str, str>,
+}
+
+/// Output produced by [[VshEvaluator.eval]].
+@derive(Eq, Show)
+pub struct VshEvalResult {
+    /// Final evaluated VaelShell value encoded as JSON.
+    pub value_json: str,
+    /// Captured standard output.
+    pub stdout: str,
+    /// Captured standard error.
+    pub stderr: str,
+}
+
+/// Capability-gated VaelShell evaluation service.
+///
+/// The default `vget` binary (`vaelget.vget`) provides `vaelget.script_vsh.Embedded`,
+/// running `vaelshell.engine` in-process with zero external runtime dependency.
+/// Pure-Blood builds (`vaelget.vget_pure`) provide [[VshEvaluator.External]] or
+/// [[VshEvaluator.Denied]] so they remain 100% FFI-free.
+pub service VshEvaluator {
+    fn eval(req: VshEvalRequest) -> Result<VshEvalResult, vaelget.core.CoreError>
+}
+
+/// Fail-closed [[VshEvaluator]] layer for builds or tests without a VaelShell engine.
+pub layer Denied : VshEvaluator {
+    fn eval(req: VshEvalRequest) -> Result<VshEvalResult, vaelget.core.CoreError> {
+        let _ = req
+        .Err(script_err("VaelShell (.vsh/.vash) evaluation is not enabled in this build; use the default `vget` binary with embedded VaelShell"))
+    }
+}
+
+/// Pure-Blood fallback [[VshEvaluator]] layer (zero FFI) used by `vget_pure`.
+///
+/// Note: full in-process virtual SDK modules and step-budget sandboxing require
+/// `vaelget.script_vsh.Embedded` (linked into the default `vget` binary).
+pub layer External : VshEvaluator {
+    fn eval(req: VshEvalRequest) -> Result<VshEvalResult, vaelget.core.CoreError> {
+        let _ = req
+        .Err(script_err("in-process VaelShell (.vsh/.vash) sandboxing requires the default `vget` binary (not `vget-pure`)"))
+    }
+}
+
+/// Returns `true` if `path` uses a VaelShell script/config extension (`.vsh` or `.vash`).
+pub fn is_vsh_script_path(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    match try std.path.extension_in(flavor, path) {
+        .Ok(ext) => {
+            match ascii_lower(ext) {
+                "vsh" | "vash" => true,
+                _ => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Pure-VaelShell `std/*` modules with no host filesystem, network, process, or OS-secret authority.
+priv const VSH_PURE_STD_MODULES: [str; 12] = [
+    "std/assert",
+    "std/csv",
+    "std/datetime",
+    "std/fmt",
+    "std/json",
+    "std/math",
+    "std/path",
+    "std/regex",
+    "std/semver",
+    "std/strings",
+    "std/toml",
+    "std/yaml",
+]
+
+/// Virtual VaelShell module `"vaelget/sdk"` exposing declarative lifecycle action builders.
+pub const VSH_SDK_MODULE_SRC: str = r##"
+export var __vaelget_actions = []
+
+fn __or(a, b) {
+  if ($a != null && $a != undefined) {
+    return $a
+  }
+  return $b
+}
+
+fn __record(entry) {
+  __vaelget_actions = append($__vaelget_actions, $entry)
+}
+
+export fn get-actions() {
+  return $__vaelget_actions
+}
+
+export fn create-dir(root: string, path: string) {
+  __record({ action: "create_dir", root: $root, path: $path })
+}
+
+export fn copy-file(src: string, root: string, dest: string, executable: bool = false, overwrite: bool = false) {
+  __record({ action: "copy_file", src: $src, root: $root, dest: $dest, executable: $executable, overwrite: $overwrite })
+}
+
+export fn copy-dir(src: string, root: string, dest: string, overwrite: bool = false, allow_relative_symlinks: bool = false) {
+  __record({ action: "copy_dir", src: $src, root: $root, dest: $dest, overwrite: $overwrite, allow_relative_symlinks: $allow_relative_symlinks })
+}
+
+export fn emit-write-file(root: string, dest: string, content: string, overwrite: bool = false, executable: bool = false) {
+  __record({ action: "write_file", root: $root, dest: $dest, content: $content, executable: $executable, overwrite: $overwrite })
+}
+
+export fn write-config(dest: string, content: string, overwrite: bool = false) {
+  emit-write-file("config", $dest, $content, $overwrite, false)
+}
+
+export fn install-bin(src: string, name: string = "") {
+  if ($name == "") {
+    __record({ action: "install_bin", src: $src })
+  } else {
+    __record({ action: "install_bin", src: $src, name: $name })
+  }
+}
+
+export fn install-font(src: string, name: string = "") {
+  if ($name == "") {
+    __record({ action: "install_font", src: $src })
+  } else {
+    __record({ action: "install_font", src: $src, name: $name })
+  }
+}
+
+export fn install-icon(src: string, name: string, size: string = "") {
+  if ($size == "") {
+    __record({ action: "install_icon", src: $src, name: $name })
+  } else {
+    __record({ action: "install_icon", src: $src, name: $name, size: $size })
+  }
+}
+
+export fn install-desktop-icon(opts) {
+  var entry = {
+    action: "install_desktop_icon",
+    name: $opts.name,
+    exec: $opts.exec,
+    categories: __or($opts.categories, []),
+    terminal: __or($opts.terminal, false)
+  }
+  if ($opts.icon != null && $opts.icon != undefined) { entry = { ...$entry, icon: $opts.icon } }
+  if ($opts.comment != null && $opts.comment != undefined) { entry = { ...$entry, comment: $opts.comment } }
+  __record($entry)
+}
+
+export fn install-menu-entry(opts) {
+  var entry = {
+    action: "install_menu_entry",
+    name: $opts.name,
+    exec: $opts.exec,
+    categories: __or($opts.categories, []),
+    terminal: __or($opts.terminal, false),
+    mime_types: __or($opts.mimeTypes, __or($opts.mime_types, []))
+  }
+  if ($opts.icon != null && $opts.icon != undefined) { entry = { ...$entry, icon: $opts.icon } }
+  if ($opts.comment != null && $opts.comment != undefined) { entry = { ...$entry, comment: $opts.comment } }
+  __record($entry)
+}
+
+export fn register-file-extension(opts) {
+  var entry = {
+    action: "register_file_extension",
+    extension: $opts.extension,
+    mime_type: __or($opts.mimeType, $opts.mime_type),
+    app_name: __or($opts.appName, $opts.app_name),
+    exec: $opts.exec
+  }
+  if ($opts.icon != null && $opts.icon != undefined) { entry = { ...$entry, icon: $opts.icon } }
+  if ($opts.description != null && $opts.description != undefined) { entry = { ...$entry, description: $opts.description } }
+  __record($entry)
+}
+
+export fn extract-archive(opts) {
+  var entry = {
+    action: "extract_archive",
+    src: $opts.src,
+    format: $opts.format,
+    root: $opts.root,
+    dest: $opts.dest,
+    strip_components: __or($opts.stripComponents, __or($opts.strip_components, 0)),
+    members: __or($opts.members, []),
+    overwrite: __or($opts.overwrite, false),
+    allow_relative_symlinks: __or($opts.allowRelativeSymlinks, __or($opts.allow_relative_symlinks, false))
+  }
+  if ($opts.sha256 != null && $opts.sha256 != undefined) { entry = { ...$entry, sha256: $opts.sha256 } }
+  __record($entry)
+}
+
+export fn set-permissions(opts) {
+  var entry = {
+    action: "set_permissions",
+    root: $opts.root,
+    path: $opts.path,
+    recursive: __or($opts.recursive, false)
+  }
+  if ($opts.preset != null && $opts.preset != undefined) { entry = { ...$entry, preset: $opts.preset } }
+  if ($opts.unixMode != null && $opts.unixMode != undefined) { entry = { ...$entry, unix_mode: $opts.unixMode } }
+  if ($opts.unix_mode != null && $opts.unix_mode != undefined) { entry = { ...$entry, unix_mode: $opts.unix_mode } }
+  if ($opts.windowsAcl != null && $opts.windowsAcl != undefined) { entry = { ...$entry, windows_acl: $opts.windowsAcl } }
+  if ($opts.windows_acl != null && $opts.windows_acl != undefined) { entry = { ...$entry, windows_acl: $opts.windows_acl } }
+  __record($entry)
+}
+
+export fn install-service(opts) {
+  var entry = {
+    action: "install_service",
+    name: $opts.name,
+    description: $opts.description,
+    exec: $opts.exec,
+    args: __or($opts.args, []),
+    env: __or($opts.env, {}),
+    trigger: $opts.trigger,
+    enable: __or($opts.enable, true),
+    start_now: __or($opts.startNow, __or($opts.start_now, false))
+  }
+  if ($opts.workingDir != null && $opts.workingDir != undefined) { entry = { ...$entry, working_dir: $opts.workingDir } }
+  if ($opts.working_dir != null && $opts.working_dir != undefined) { entry = { ...$entry, working_dir: $opts.working_dir } }
+  __record($entry)
+}
+
+export fn install-scheduled-task(opts) {
+  var entry = {
+    action: "install_scheduled_task",
+    name: $opts.name,
+    description: $opts.description,
+    exec: $opts.exec,
+    args: __or($opts.args, []),
+    env: __or($opts.env, {}),
+    trigger: $opts.trigger,
+    enable: __or($opts.enable, true),
+    start_now: __or($opts.startNow, __or($opts.start_now, false))
+  }
+  if ($opts.workingDir != null && $opts.workingDir != undefined) { entry = { ...$entry, working_dir: $opts.workingDir } }
+  if ($opts.working_dir != null && $opts.working_dir != undefined) { entry = { ...$entry, working_dir: $opts.working_dir } }
+  __record($entry)
+}
+
+export fn kill-process(opts) {
+  __record({
+    action: "kill_process",
+    name: $opts.name,
+    graceful_timeout_ms: __or($opts.gracefulTimeoutMs, __or($opts.graceful_timeout_ms, 5000)),
+    force: __or($opts.force, false)
+  })
+}
+
+export fn set-registry-value(opts) {
+  __record({
+    action: "set_registry_value",
+    hive: $opts.hive,
+    subkey: $opts.subkey,
+    name: __or($opts.name, ""),
+    value: $opts.value,
+    overwrite: __or($opts.overwrite, false)
+  })
+}
+
+export fn set-env(opts) {
+  var entry = {
+    action: "set_env",
+    key: $opts.key
+  }
+  let has_val = ($opts.value != null && $opts.value != undefined)
+  let has_root = ($opts.root != null && $opts.root != undefined)
+  let has_path = ($opts.path != null && $opts.path != undefined)
+  let has_rel = ($opts.rel_path != null && $opts.rel_path != undefined)
+  if ($has_val) { entry = { ...$entry, value: $opts.value } }
+  if ($has_root) { entry = { ...$entry, root: $opts.root } }
+  if ($has_path) { entry = { ...$entry, rel_path: $opts.path } }
+  if ($has_rel) { entry = { ...$entry, rel_path: $opts.rel_path } }
+  if (!$has_val && !$has_root && ($has_path || $has_rel)) {
+    entry = { ...$entry, root: "system" }
+  }
+  if ($opts.op != null && $opts.op != undefined) { entry = { ...$entry, op: $opts.op } }
+  __record($entry)
+}
+
+export fn add-to-path(root: string = "bin", rel_path: string = "") {
+  if ($rel_path == "") {
+    __record({ action: "add_to_path", root: $root })
+  } else {
+    __record({ action: "add_to_path", root: $root, rel_path: $rel_path })
+  }
+}
+"##
+
+/// Virtual VaelShell module `"vaelget/config"` exposing constants and declarative config helpers.
+pub const VSH_CONFIG_MODULE_SRC: str = r##"
+fn __or(a, b) {
+  if ($a != null && $a != undefined) {
+    return $a
+  }
+  return $b
+}
+
+export const OS = {
+  linux: "linux",
+  macos: "macos",
+  windows: "windows",
+  any: "any"
+}
+
+export const ARCH = {
+  x86_64: "x86_64",
+  aarch64: "aarch64",
+  x86: "x86",
+  arm: "arm",
+  any: "any"
+}
+
+export const KIND = {
+  package: "package",
+  meta: "meta",
+  external: "external"
+}
+
+export const ENSURE = {
+  present: "present",
+  absent: "absent",
+  latest: "latest"
+}
+
+export const REBOOT_POLICY = {
+  "defer": "defer",
+  prompt: "prompt",
+  auto: "auto",
+  never: "never"
+}
+
+export const REBOOT = {
+  none: "none",
+  if_required: "if_required",
+  required: "required"
+}
+
+export fn define-config(spec) {
+  return $spec
+}
+
+export fn define-machine-config(spec) {
+  return { ...$spec, __vaelgetKind: "machine_profile" }
+}
+
+export fn define-packages(spec) {
+  return { ...$spec, __vaelgetKind: "machine_profile" }
+}
+
+export fn define-bundle(spec) {
+  return { ...$spec, __vaelgetKind: "bundle" }
+}
+
+export fn source-matrix(targets, builder) {
+  var out = []
+  for t in $targets {
+    let item = $builder($t)
+    if ($item != null && $item != undefined) {
+      out = append($out, $item)
+    }
+  }
+  return $out
+}
+
+export fn matrix(rows, cols, builder) {
+  var out = []
+  for r in $rows {
+    for c in $cols {
+      let item = $builder($r, $c)
+      if ($item != null && $item != undefined) {
+        out = append($out, $item)
+      }
+    }
+  }
+  return $out
+}
+
+export fn define-target-matrix(spec) {
+  var pkgs = []
+  let targets = __or($spec.targets, [])
+  for t in $targets {
+    let entry = $spec.build($t)
+    if ($entry != null && $entry != undefined) {
+      pkgs = append($pkgs, $entry)
+    }
+  }
+  var out = {
+    __vaelgetKind: "bundle",
+    packages: $pkgs
+  }
+  if ($spec.meta != null && $spec.meta != undefined) {
+    out = { ...$out, meta: $spec.meta }
+  }
+  if ($spec.latest != null && $spec.latest != undefined) {
+    out = { ...$out, latest: $spec.latest }
+  }
+  return $out
+}
+
+export fn define-external-releases(spec) {
+  var pkgs = []
+  let releases = __or($spec.releases, [])
+  for rel in $releases {
+    let entry = $spec.build($rel)
+    if ($entry != null && $entry != undefined) {
+      pkgs = append($pkgs, { manifest: $entry })
+    }
+  }
+  var out = {
+    __vaelgetKind: "bundle",
+    packages: $pkgs
+  }
+  if ($spec.latest != null && $spec.latest != undefined) {
+    out = { ...$out, latest: $spec.latest }
+  }
+  return $out
+}
+"##
+
+/// Maps demanded & accepted `vael:*` script modules to VaelShell module allowlist
+/// entries and sandbox flags (`deny_env`, `no_exec`, `readonly_fs`).
+priv struct VshSandboxPolicy {
+    allowed_modules: Vec<str>,
+    deny_env: bool,
+    no_exec: bool,
+    readonly_fs: bool,
+}
+
+priv fn build_vsh_policy(
+    demanded_privileged: Set<str>,
+    include_sdk: bool,
+    include_config: bool,
+    extra_virtual_names: [str],
+) -> VshSandboxPolicy {
+    let allowed: Vec<str> = []
+    for i in 0..VSH_PURE_STD_MODULES.len() {
+        allowed.push(VSH_PURE_STD_MODULES[i].clone())
+    }
+    if include_sdk {
+        allowed.push("vaelget/sdk")
+    }
+    if include_config {
+        allowed.push("vaelget/config")
+    }
+    for name in extra_virtual_names {
+        allowed.push(name.clone())
+    }
+    let deny_env = true
+    let no_exec = true
+    let readonly_fs = true
+    if demanded_privileged.contains("vael:fs") {
+        allowed.push("std/fs")
+        readonly_fs = false
+    }
+    if demanded_privileged.contains("vael:exec") {
+        allowed.push("std/process")
+        no_exec = false
+    }
+    if demanded_privileged.contains("vael:fetch") {
+        allowed.push("std/http")
+        allowed.push("std/net")
+    }
+    if demanded_privileged.contains("vael:os/env") {
+        allowed.push("std/env")
+        deny_env = false
+    }
+    if demanded_privileged.contains("vael:archive") {
+        allowed.push("std/archive")
+        allowed.push("std/checksum")
+    }
+    if demanded_privileged.contains("vael:win32/registry") {
+        allowed.push("win/registry")
+        allowed.push("std/winreg")
+    }
+    if demanded_privileged.contains("vael:win32/service") {
+        allowed.push("win/svc")
+    }
+    if demanded_privileged.contains("vael:win32/scheduler") {
+        allowed.push("std/schedule")
+    }
+    if demanded_privileged.contains("vael:darwin/launchd") {
+        allowed.push("darwin/launchd")
+    }
+    if demanded_privileged.contains("vael:linux/mounts") {
+        allowed.push("linux/mounts")
+    }
+    if demanded_privileged.contains("vael:os/keyring")
+        || demanded_privileged.contains("vael:linux/libsecret")
+        || demanded_privileged.contains("vael:darwin/keychain")
+        || demanded_privileged.contains("vael:win32/cred")
+    {
+        allowed.push("std/keychain")
+    }
+    VshSandboxPolicy {
+        allowed_modules: allowed,
+        deny_env: deny_env,
+        no_exec: no_exec,
+        readonly_fs: readonly_fs,
+    }
+}
+
+priv fn strip_vsh_ext(path: str) -> str {
+    let lower = ascii_lower(path)
+    if lower.ends_with(".vsh") && path.len() > 4 {
+        return path[0..path.len() - 4].clone()
+    }
+    if lower.ends_with(".vash") && path.len() > 5 {
+        return path[0..path.len() - 5].clone()
+    }
+    path.clone()
+}
+
+priv fn register_vsh_helpers(
+    extra_files: Map<str, Vec<u8>>,
+    mut vmods: Map<str, str>,
+    mut vnames: Vec<str>,
+) fails { vaelget.core.CoreError } {
+    let err_opt: Option<vaelget.core.CoreError> = .None
+    extra_files.for_each { rel, bytes =>
+        if err_opt.is_none() && is_vsh_script_path(rel) {
+            let check = try {
+                let _ = vaelget.core.validate_relative_path(rel)?
+                if bytes.len() > MAX_SCRIPT_BYTES {
+                    fail script_err("helper script $rel exceeds 1 MiB size limit")
+                }
+                let src = bytes_to_utf8_lossy(bytes.view_of())
+                let norm = rel.replace("\\", "/")
+                vmods.insert(norm.clone(), src.clone())
+                vnames.push(norm.clone())
+                vmods.insert("./$norm", src.clone())
+                vnames.push("./$norm")
+                let stem = strip_vsh_ext(norm.clone())
+                if stem != norm {
+                    vmods.insert(stem.clone(), src.clone())
+                    vnames.push(stem.clone())
+                    vmods.insert("./$stem", src.clone())
+                    vnames.push("./$stem")
+                }
+                if (try norm.rfind("/")) is .Ok(slash) {
+                    let base = norm[slash + 1..norm.len()].clone()
+                    vmods.insert("./$base", src.clone())
+                    vnames.push("./$base")
+                    let base_stem = strip_vsh_ext(base.clone())
+                    if base_stem != base {
+                        vmods.insert("./$base_stem", src.clone())
+                        vnames.push("./$base_stem")
+                    }
+                }
+            }
+            if check is .Err(e) {
+                err_opt = .Some(e)
+            }
+        }
+    }
+    if err_opt is .Some(e) {
+        fail e
+    }
+}
+
+/// Evaluates a VaelShell (`.vsh` / `.vash`) installer/uninstall lifecycle script via [[VshEvaluator]].
+priv fn run_vsh_lifecycle_script(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+    capabilities: ScriptCapabilities,
+    lifecycle: str,
+) -> ScriptOutput needs { VshEvaluator } fails { vaelget.core.CoreError } {
+    if script_source.len() > MAX_SCRIPT_BYTES {
+        fail script_err("script $script_rel_path exceeds 1 MiB size limit")
+    }
+    let _ = vaelget.core.validate_relative_path(script_rel_path)?
+    let demanded_privileged = validate_demands_script_modules(demands, capabilities)?
+
+    let vmods: Map<str, str> = Map.new()
+    vmods.insert("vaelget/sdk", VSH_SDK_MODULE_SRC.clone())
+    let vnames: Vec<str> = []
+    register_vsh_helpers(extra_pkg_files, mut vmods, mut vnames)?
+
+    let policy = build_vsh_policy(demanded_privileged, true, false, vnames.view_of())
+
+    let initial_vars: Map<str, str> = Map.new()
+    initial_vars.insert("ctx", context.to_json())
+
+    // Wrap user script so `vaelget/sdk` is imported and both top-level action calls
+    // and `fn install(ctx)` / `fn uninstall(ctx)` entrypoints work seamlessly.
+    let user_src = bytes_to_utf8_lossy(script_source)
+    let wrapped = "import \"vaelget/sdk\"\n$user_src\nget-actions()\n"
+    // If the user explicitly defines `fn install(...)` or `fn uninstall(...)`, invoke it before `get-actions()`.
+    let has_entry = user_src.contains("fn $lifecycle(") || user_src.contains("fn $lifecycle ")
+    let final_src = if has_entry {
+        "import \"vaelget/sdk\"\n$user_src\n$lifecycle($$ctx)\nget-actions()\n"
+    } else {
+        wrapped
+    }
+
+    let req = VshEvalRequest {
+        source: final_src,
+        script_path: script_rel_path.clone(),
+        cwd: ".",
+        max_steps: options.interrupt_budget,
+        timeout_ms: options.timeout_ms.to_i64(),
+        readonly_fs: policy.readonly_fs,
+        no_exec: policy.no_exec,
+        deny_env: policy.deny_env,
+        allow_dirs: [],
+        allowed_modules: policy.allowed_modules,
+        env_override: .None,
+        initial_vars_json: initial_vars,
+        virtual_modules: vmods,
+    }
+
+    let res = match VshEvaluator.eval(req) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    if res.value_json.len() > options.max_output_bytes {
+        fail script_err("VaelShell script output exceeds maximum size limit")
+    }
+    let actions = parse_and_validate_actions(res.value_json, scope, demands)?
+    ScriptOutput {
+        actions: actions,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    }
+}
+
+/// Evaluates a VaelShell (`.vsh` / `.vash`) dynamic config script via [[VshEvaluator]]
+/// and returns `(value_json, stdout, stderr)`.
+priv fn eval_vsh_config_raw_json(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    options: ScriptOptions,
+    section: Option<str>,
+) -> (str, str, str) needs { VshEvaluator } fails { vaelget.core.CoreError } {
+    if source.len() > MAX_CONFIG_SCRIPT_BYTES {
+        fail manifest_err("config script $filename exceeds 1 MiB size limit")
+    }
+    let vmods: Map<str, str> = Map.new()
+    vmods.insert("vaelget/config", VSH_CONFIG_MODULE_SRC.clone())
+    let vnames: Vec<str> = []
+    register_vsh_helpers(helper_files, mut vmods, mut vnames)?
+
+    let policy = build_vsh_policy(Set.new<str>(), false, true, vnames.view_of())
+
+    let initial_vars: Map<str, str> = Map.new()
+    initial_vars.insert("ctx", context.to_json())
+
+    let user_src = bytes_to_utf8_lossy(source)
+    let wrapped = "import \"vaelget/config\"\n$user_src\n"
+
+    let req = VshEvalRequest {
+        source: wrapped,
+        script_path: filename.clone(),
+        cwd: ".",
+        max_steps: options.interrupt_budget,
+        timeout_ms: options.timeout_ms.to_i64(),
+        readonly_fs: true,
+        no_exec: true,
+        deny_env: true,
+        allow_dirs: [],
+        allowed_modules: policy.allowed_modules,
+        env_override: .None,
+        initial_vars_json: initial_vars,
+        virtual_modules: vmods,
+    }
+
+    let res = match VshEvaluator.eval(req) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    if res.value_json.len() > MAX_CONFIG_OUTPUT_BYTES {
+        fail manifest_err("generated config output exceeds 4 MiB size limit")
+    }
+    let final_json = match section {
+        .Some(sec_path) => extract_json_section_path(res.value_json, sec_path)?,
+        .None => res.value_json,
+    }
+    (final_json, res.stdout, res.stderr)
+}
+
+priv fn extract_json_section_path(raw_json: str, section_path: str) -> str fails { vaelget.core.CoreError } {
+    let parsed = std.json.Value.parse(raw_json) catch {
+        err => fail manifest_err("generated config is invalid JSON: ${std.text.show(err)}"),
+    }
+    let cur = js_val_from_std_json(parsed)
+    let parts = section_path.split(".")
+    for seg in parts {
+        let key = seg.trim()
+        if key.is_empty() {
+            continue
+        }
+        match cur {
+            .Object { entries } => {
+                match js_obj_get(entries.view_of(), key) {
+                    .Some(next_v) => { cur = next_v },
+                    .None => fail manifest_err("config script does not contain section \"$section_path\" (missing \"$key\")"),
+                }
+            },
+            _ => fail manifest_err("config script section \"$section_path\" traversed non-object at \"$key\" (got: $raw_json)"),
+        }
+    }
+    let wrapped = match cur {
+        .Array { .. } => {
+            let entries: Vec<JsEntry> = [JsEntry { key: "packages", value: cur }]
+            JsVal.Object { entries: entries }
+        },
+        _ => cur,
+    }
+    js_val_to_std_json_str(wrapped)
+}

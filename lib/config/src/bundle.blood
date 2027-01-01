@@ -51,7 +51,7 @@ priv fn parse_config_val(input: str, format: Format) -> ConfigVal fails { vaelge
                 validate_aliases: true,
                 hash_seed: 0,
             }
-            let doc = yaml.Doc.parse_with(input, opts) catch {
+            let doc = yaml.Doc.parse(input, opts) catch {
                 err => {
                     let d = parse_diagnostic(.Yaml { err: err }, input)
                     fail syntax_err("invalid YAML configuration: line ${d.line}, col ${d.column}: ${d.message}")

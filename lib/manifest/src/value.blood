@@ -173,7 +173,7 @@ priv fn parse_dyn(input: str, format: ManifestFormat, label: str) -> DynVal fail
             dyn_from_toml(tv, 1, mut 0u64)?
         },
         .Yaml => {
-            let doc = yaml.parse(input) catch {
+            let doc = yaml.Doc.parse(input) catch {
                 err => fail manifest_err("invalid YAML $label: ${err.msg}"),
             }
             if doc.doc_count() == 0 {
