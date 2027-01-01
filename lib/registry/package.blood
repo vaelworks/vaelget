@@ -1,7 +1,7 @@
 /// Static-hostable .vpkg and cross-platform manifest registry with metapackage resolution.
 Package {
     name: "vaelget.registry"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [

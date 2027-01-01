@@ -1,7 +1,7 @@
 /// Strict configuration validation, Neoenv tool profile parsing, and cross-platform safe root resolution for Vaelget.
 Package {
     name: "vaelget.config"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Env, .Fs]
     test_caps: [.Env, .Fs]
     deps: [

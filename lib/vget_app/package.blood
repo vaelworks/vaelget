@@ -1,7 +1,7 @@
 /// Shared pure-Blood implementation of the `vget` CLI (`args`, `dsc`, `registry_index`, `ui`, dispatch).
 Package {
     name: "vaelget.vget_app"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [

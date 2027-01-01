@@ -1,7 +1,7 @@
 /// Deterministic .vpkg package format builder, inspector, and checksum-verified extractor.
 Package {
     name: "vaelget.vpkg"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Env, .Fs]
     test_caps: [.Env, .Fs]
     deps: [

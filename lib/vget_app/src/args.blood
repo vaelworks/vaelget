@@ -1,7 +1,7 @@
 namespace vaelget.vget_app;
 
 /// Canonical CLI version string printed by `vget --version` / `vget -V`.
-pub const VERSION: str = "0.0.0-alpha.0"
+pub const VERSION: str = "0.0.0-alpha.1"
 
 /// Global flags parsed from anywhere on the command line before `--`.
 @derive(Eq, Show)

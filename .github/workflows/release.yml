@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.28"
-  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BLOOD_VERSION: "0.0.29"
+  BLOOD_SHA256: "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
   XWIN_VERSION: "0.10.0"
@@ -62,7 +62,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang
           fi
 
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail
@@ -215,7 +215,7 @@ jobs:
           fi
           echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
 
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail

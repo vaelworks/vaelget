@@ -1,7 +1,7 @@
 /// Shared cross-platform contracts, identities, target triples, checksums, signing, and path safety for Vaelget.
 Package {
     name: "vaelget.core"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Env, .Fs]
     test_caps: [.Clock, .Env, .Fs, .Random]
 }

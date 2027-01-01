@@ -67,12 +67,12 @@ test "vget version help and invalid flags" {
     provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
     let (code_v, out_v, err_v) = run_vget(["--version"])
     assert(code_v == 0)
-    assert(out_v == "vget 0.0.0-alpha.0\n")
+    assert(out_v == "vget 0.0.0-alpha.1\n")
     assert(err_v.is_empty())
 
     let (code_vs, out_vs, _) = run_vget(["-V"])
     assert(code_vs == 0)
-    assert(out_vs == "vget 0.0.0-alpha.0\n")
+    assert(out_vs == "vget 0.0.0-alpha.1\n")
 
     let (code_h, out_h, _) = run_vget(["--help"])
     assert(code_h == 0)

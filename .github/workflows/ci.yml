@@ -14,14 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.28"
-  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  BLOOD_VERSION: "0.0.29"
+  BLOOD_SHA256: "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083"
   ZIG_VERSION: "0.17.1"
   ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 
 jobs:
   quality:
-    name: Quality (Blood v0.0.28)
+    name: Quality (Blood v0.0.29)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -45,7 +45,7 @@ jobs:
           fi
           clang --version
 
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail
@@ -63,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version | tee "$RUNNER_TEMP/blood-version.txt"
-          grep -Eq '^blood[[:space:]]+0\.0\.28([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.29([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
 
       - name: Fetch Blood packages
         shell: bash
@@ -154,7 +154,7 @@ jobs:
           fi
           echo "$ZIG_DIR" >> "$GITHUB_PATH"
 
-      - name: Install pinned Blood v0.0.28
+      - name: Install pinned Blood v0.0.29
         shell: bash
         run: |
           set -euo pipefail

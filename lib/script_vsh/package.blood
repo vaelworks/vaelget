@@ -4,7 +4,7 @@
 /// `vaelget.vget_pure` remain 100% pure Blood with zero C FFI.
 Package {
     name: "vaelget.script_vsh"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

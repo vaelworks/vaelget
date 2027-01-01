@@ -1,7 +1,7 @@
 /// Installer scripting and dynamic config evaluation runtime for Vaelget.
 Package {
     name: "vaelget.script"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [

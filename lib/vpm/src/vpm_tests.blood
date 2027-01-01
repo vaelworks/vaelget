@@ -172,12 +172,12 @@ test "version and help flags emit expected text and hide completion and self" {
     provide { std.sys.Host } {
     let (v_code, v_out, v_err) = run_captured(["--version"], [], ["apt-get"])
     assert(v_code == 0)
-    assert(v_out == "vpm 0.0.0-alpha.0\n")
+    assert(v_out == "vpm 0.0.0-alpha.1\n")
     assert(v_err.is_empty())
 
     let (vs_code, vs_out, vs_err) = run_captured(["-V"], [], ["apt-get"])
     assert(vs_code == 0)
-    assert(vs_out == "vpm 0.0.0-alpha.0\n")
+    assert(vs_out == "vpm 0.0.0-alpha.1\n")
     assert(vs_err.is_empty())
 
     let (h_code, h_out, h_err) = run_captured(["--help"], [], ["apt-get"])
@@ -660,7 +660,7 @@ test "doctor reports healthy and unhealthy states and completions omit self" {
     let direct_code = provide { std.sys.Host } {
         provide { std.sys.Stdio.Capture } {
             let c = run_cli(["--version"])
-            assert(std.sys.Stdio.Capture.stdout_text()? == "vpm 0.0.0-alpha.0\n")
+            assert(std.sys.Stdio.Capture.stdout_text()? == "vpm 0.0.0-alpha.1\n")
             c
         }
     }

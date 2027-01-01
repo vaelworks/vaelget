@@ -1,7 +1,7 @@
 /// Default `vget` CLI binary backed by statically linked AWS-LC (`tls.awslc`).
 Package {
     name: "vaelget.vget"
-    version: "0.0.0-alpha.0"
+    version: "0.0.0-alpha.1"
     entry: "vaelget.vget.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
