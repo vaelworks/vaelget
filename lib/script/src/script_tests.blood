@@ -381,8 +381,45 @@ export default defineBundle({
 
 test "external runner evaluates dynamic JS/TS lifecycle scripts, config matrices, and .vts/.vjs helpers" {
     provide { std.sys.Host, Denied } {
-        // Dynamic lifecycle script using pure vael:* modules (vael:template, vael:strings, vael:path)
-        let js_script = r##"
+        let runner = find_js_runner()
+        if runner is .None {
+            return
+        }
+        let is_vjs = match runner {
+            .Some((name, _)) => name == "vjs" || name == "vaeljs",
+            .None => false,
+        }
+
+        // Dynamic lifecycle script using runtime JS expressions (portable across vjs, deno, bun, node)
+        let portable_js_script = r##"
+export function install(vg) {
+  console.log("installing", vg.context.packageId, vg.context.os);
+  vg.mkdir("data", ["presets", vg.context.os].join("/"));
+  vg.installBin("bin/hello", "hello");
+  const cleanGreeting = vg.context.vars.greeting.trim().toUpperCase();
+  const eq = vg.context.os.toLowerCase() === "linux";
+  vg.writeConfig("hello.conf", `msg=${cleanGreeting} os=${vg.context.os} eq=${eq}`, { overwrite: true });
+}
+"##
+        let portable_out = run_install_script(
+            "scripts/install.js",
+            str_bytes(portable_js_script).view_of(),
+            empty_files(),
+            sample_ctx("linux"),
+            ScriptOptions.default(),
+        )?
+        assert(portable_out.stdout.contains("neotales/hello-vpkg linux"))
+        assert(portable_out.actions.len() == 3)
+        match portable_out.actions[2] {
+            .WriteFile { content, .. } => {
+                assert(content == "msg=HELLO FROM VAELGET os=linux eq=true")
+            },
+            _ => assert(false),
+        }
+
+        // Dynamic lifecycle script using pure vael:* built-in modules (vjs/vaeljs only)
+        if is_vjs {
+            let js_script = r##"
 import { render } from "vael:template";
 import { trim, equalFold } from "vael:strings";
 import { join } from "vael:path";
@@ -400,20 +437,21 @@ export function install(vg) {
   vg.writeConfig("hello.conf", rendered, { overwrite: true });
 }
 "##
-        let out = run_install_script(
-            "scripts/install.js",
-            str_bytes(js_script).view_of(),
-            empty_files(),
-            sample_ctx("linux"),
-            ScriptOptions.default(),
-        )?
-        assert(out.stdout.contains("neotales/hello-vpkg linux"))
-        assert(out.actions.len() == 3)
-        match out.actions[2] {
-            .WriteFile { content, .. } => {
-                assert(content == "msg=HELLO FROM VAELGET os=linux eq=true")
-            },
-            _ => assert(false),
+            let out = run_install_script(
+                "scripts/install.js",
+                str_bytes(js_script).view_of(),
+                empty_files(),
+                sample_ctx("linux"),
+                ScriptOptions.default(),
+            )?
+            assert(out.stdout.contains("neotales/hello-vpkg linux"))
+            assert(out.actions.len() == 3)
+            match out.actions[2] {
+                .WriteFile { content, .. } => {
+                    assert(content == "msg=HELLO FROM VAELGET os=linux eq=true")
+                },
+                _ => assert(false),
+            }
         }
 
         // Prototype pollution resistance in SDK + setEnv / addToPath
@@ -569,28 +607,30 @@ export default defineConfig({
         assert(s_prof.packages.len() == 1)
         assert(s_prof.packages[0].id.as_str() == "acme/runtime")
 
-        // vael:os/env allowed ONLY when demanded AND accepted
+        // vael:os/env allowed ONLY when demanded AND accepted (vjs/vaeljs built-in module)
         let env_script = "import { get } from \"vael:os/env\"; export function install(vg) { vg.writeConfig(\"env.txt\", get(\"PATH\") ?? \"missing\"); }"
         let env_mod_demands = vaelget.manifest.ManifestDemands { script: true, script_modules: ["vael:os/env"] }
         assert((try run_install_script_with_capabilities("scripts/install.js", str_bytes(env_script).view_of(), empty_files(), sample_ctx("linux"), ScriptOptions.default(), .User, env_mod_demands, ScriptCapabilities.empty())).is_err())
-        let env_out = run_install_script_with_capabilities(
-            "scripts/install.js",
-            str_bytes(env_script).view_of(),
-            empty_files(),
-            sample_ctx("linux"),
-            ScriptOptions.default(),
-            .User,
-            env_mod_demands,
-            ScriptCapabilities.with_modules(["vael:os/env"]),
-        )?
-        assert(env_out.actions.len() == 1)
-        match env_out.actions[0] {
-            .WriteFile { content, .. } => assert(!content.is_empty() && content != "missing"),
-            _ => assert(false),
+        if is_vjs {
+            let env_out = run_install_script_with_capabilities(
+                "scripts/install.js",
+                str_bytes(env_script).view_of(),
+                empty_files(),
+                sample_ctx("linux"),
+                ScriptOptions.default(),
+                .User,
+                env_mod_demands,
+                ScriptCapabilities.with_modules(["vael:os/env"]),
+            )?
+            assert(env_out.actions.len() == 1)
+            match env_out.actions[0] {
+                .WriteFile { content, .. } => assert(!content.is_empty() && content != "missing"),
+                _ => assert(false),
+            }
         }
 
         // Foreign host-only export failure includes standalone hint.
-        let bad_hearth = "import { something } from \"vael:hearth\"; export default { packages: [\"neotales/ripgrep\"] };"
+        let bad_hearth = "import { something } from \"vael:hearth\"; export default { packages: [\"neotales/ripgrep\", something] };"
         let h_err = (try eval_machine_section_source("workspace.vts", str_bytes(bad_hearth).view_of(), empty_files(), ConfigEvalContext.empty(), vaelget.manifest.MachineParseOptions.default().with_section("packages"), ScriptOptions.default())).err()
         assert(h_err is .Some(e) && e.display().contains("host-specific modules are unavailable in standalone vget"))
     }

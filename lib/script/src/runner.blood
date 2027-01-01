@@ -764,6 +764,7 @@ priv fn foreign_module_hint_text(err_text: str, source: str, helpers: Map<str, V
         || lower.contains("no such module")
         || lower.contains("could not resolve")
         || lower.contains("does not provide an export")
+        || lower.contains("export named")
     let foreign_in_src: bool = has_foreign_specifier(source)
     if !foreign_in_src {
         helpers.for_each { _k, v =>
@@ -2275,6 +2276,10 @@ priv fn execute_in_temp_dir(
     let bucket_dir = std.path.join_in(flavor, root, input.bucket)
     let readable_files: Vec<str> = []
 
+    let pkg_json_path = std.path.join_in(flavor, root, "package.json")
+    write_staged_text(pkg_json_path, "{\"type\":\"module\"}\n")?
+    readable_files.push(pkg_json_path)
+
     let internal_path = std.path.join_in(flavor, internal_dir, input.internal_js_name)
     write_staged_text(internal_path, input.internal_js_body)?
     readable_files.push(internal_path)
@@ -2419,6 +2424,9 @@ priv fn render_lifecycle_internal_js(context_json: str, marker: str) -> str {
     let max_bytes = std.text.show(MAX_SCRIPT_OUTPUT_BYTES)
     """
     const __origLog = console.log;
+    const __origStdoutWrite = (typeof process !== "undefined" && process && process.stdout && typeof process.stdout.write === "function")
+      ? process.stdout.write.bind(process.stdout)
+      : null;
     const __contextJson = $ctx_lit;
     const __marker = $marker_lit;
     let __submitted = false;
@@ -2433,7 +2441,11 @@ priv fn render_lifecycle_internal_js(context_json: str, marker: str) -> str {
         throw new RangeError("emitted actions payload exceeds 4 MiB");
       }
       __submitted = true;
-      __origLog(__marker + payload);
+      if (__origStdoutWrite) {
+        __origStdoutWrite(__marker + payload + String.fromCharCode(10));
+      } else {
+        __origLog(__marker + payload);
+      }
     }
     export function __wasSubmitted() {
       return __submitted;

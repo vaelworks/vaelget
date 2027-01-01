@@ -1082,6 +1082,9 @@ priv fn render_config_internal_js(context_json: str, marker: str) -> str {
     let max_bytes = std.text.show(MAX_CONFIG_OUTPUT_BYTES)
     """
     const __origLog = console.log;
+    const __origStdoutWrite = (typeof process !== "undefined" && process && process.stdout && typeof process.stdout.write === "function")
+      ? process.stdout.write.bind(process.stdout)
+      : null;
     const __configContextJson = $ctx_lit;
     const __marker = $marker_lit;
     export function getConfigContextJson() {
@@ -1094,7 +1097,11 @@ priv fn render_config_internal_js(context_json: str, marker: str) -> str {
       if (payload.length > $max_bytes) {
         throw new RangeError("generated manifest payload exceeds 4 MiB");
       }
-      __origLog(__marker + payload);
+      if (__origStdoutWrite) {
+        __origStdoutWrite(__marker + payload + String.fromCharCode(10));
+      } else {
+        __origLog(__marker + payload);
+      }
     }
     """
 }
