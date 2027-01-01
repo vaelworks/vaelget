@@ -1,0 +1,322 @@
+namespace vaelget.vpm;
+
+/// Scoped CLI output sink enabling deterministic stdout/stderr capture in tests.
+pub service CliOutput {
+    fn write_stdout(text: str)
+    fn write_stderr(text: str)
+}
+
+/// Live terminal output layer backed by `std.sys.Stdio`.
+pub layer CliOutput.Live: CliOutput needs { std.sys.Stdio } {
+    fn write_stdout(text: str) {
+        let bytes = std.bytes.of_str(text)
+        let _ = try std.sys.Stdio.write_out(bytes.view_of())
+    }
+
+    fn write_stderr(text: str) {
+        let out = if text.ends_with("\n") {
+            text[0..text.len() - 1].clone()
+        } else {
+            text.clone()
+        }
+        std.sys.Stdio.eprintln(out)
+    }
+}
+
+/// Escapes terminal control and bidi-override characters while preserving line breaks.
+pub fn sanitize_multiline(input: str) -> str {
+    let lines = input.split("\n")
+    let out: Vec<str> = []
+    for line in lines {
+        out.push(sanitize_line(line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Escapes terminal control and bidi-override characters in untrusted single-line text.
+pub fn sanitize_line(input: str) -> str {
+    vaelget.ospm.sanitize_display_text(input)
+}
+
+/// Formats a compact JSON string into indented pretty JSON (falls back to compact on error).
+pub fn pretty_json(raw: str) -> str {
+    std.json.format_pretty(raw) catch {
+        _ => raw.clone(),
+    }
+}
+
+/// Right-pads `text` with spaces to at least `width` bytes.
+pub fn pad_right(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = text.clone()
+    let i = text.len()
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+/// JSON DTO for a provider descriptor in `vpm providers --json`.
+@derive(std.Json)
+pub struct ProviderJson {
+    pub id: str,
+    pub executable: str,
+    pub applies_to_host: bool,
+    pub available: bool,
+    pub origin: str,
+    pub supported_scopes: Vec<str>,
+    pub supports_search: bool,
+    pub supports_list: bool,
+    pub supports_remove: bool,
+    pub supports_refresh: bool,
+    pub supports_info: bool,
+    pub is_system: bool,
+}
+
+/// Converts a `ProviderDescriptor` into its JSON DTO.
+pub fn provider_to_json(desc: vaelget.ospm.ProviderDescriptor) -> ProviderJson {
+    let scopes: Vec<str> = []
+    for sc in desc.supported_scopes {
+        scopes.push(sc.as_str())
+    }
+    ProviderJson {
+        id: desc.id.clone(),
+        executable: desc.executable.clone(),
+        applies_to_host: desc.applies_to_host,
+        available: desc.available,
+        origin: desc.origin.clone(),
+        supported_scopes: scopes,
+        supports_search: desc.supports_search,
+        supports_list: desc.supports_list,
+        supports_remove: desc.supports_remove,
+        supports_refresh: desc.supports_refresh,
+        supports_info: desc.supports_info,
+        is_system: desc.is_system,
+    }
+}
+
+/// JSON DTO for an explicit argv invocation.
+@derive(std.Json)
+pub struct InvocationJson {
+    pub program: str,
+    pub args: Vec<str>,
+}
+
+/// Converts an `Invocation` into its JSON DTO.
+pub fn invocation_to_json(inv: vaelget.ospm.Invocation) -> InvocationJson {
+    InvocationJson {
+        program: inv.program.clone(),
+        args: inv.args.clone(),
+    }
+}
+
+/// JSON DTO for a package execution result.
+@derive(std.Json)
+pub struct ExecResultJson {
+    pub provider: str,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// JSON DTO for `vpm info --dry-run --json` when no argv command exists.
+@derive(std.Json)
+pub struct InfoTargetJson {
+    pub provider: str,
+    pub package: str,
+    pub exact_version: Option<str>,
+    pub operation: str,
+}
+
+/// JSON DTO for `vpm info --json` live metadata output.
+@derive(std.Json)
+pub struct PackageInfoJson {
+    pub provider: str,
+    pub name: str,
+    pub version: str,
+    pub description: str,
+    pub source: str,
+    pub installed: bool,
+}
+
+/// JSON DTO for `vpm plan --json` output.
+@derive(std.Json)
+pub struct PlanSavedJson {
+    pub digest: str,
+    pub invocation: InvocationJson,
+}
+
+/// JSON DTO for `vpm bundle validate --json`.
+@derive(std.Json)
+pub struct BundleValidationJson {
+    pub valid: bool,
+    pub version: u32,
+    pub tools: u64,
+    pub aliases: u64,
+    pub sources: u64,
+    pub pins: u64,
+}
+
+/// JSON DTO for `vpm bundle plan --json`.
+@derive(std.Json)
+pub struct BundlePlanJson {
+    pub digest: str,
+    pub count: u64,
+    pub invocations: Vec<InvocationJson>,
+}
+
+/// JSON DTO for `vpm doctor --json`.
+@derive(std.Json)
+pub struct DoctorReportJson {
+    pub os: str,
+    pub arch: str,
+    pub healthy: bool,
+    pub issues: Vec<str>,
+    pub config: DoctorConfigJson,
+    pub state_db: DoctorStateDbJson,
+    pub driver: DoctorDriverJson,
+    @std.Json(omit_empty)
+    pub winget: Option<DoctorWingetJson>,
+    pub vget: DoctorVgetJson,
+    pub providers: DoctorProvidersJson,
+}
+
+@derive(std.Json)
+pub struct DoctorConfigJson {
+    pub path: str,
+    pub exists: bool,
+    pub valid: bool,
+    pub error: Option<str>,
+    pub default_driver: Option<str>,
+    pub winget_store: Option<str>,
+}
+
+@derive(std.Json)
+pub struct DoctorStateDbJson {
+    pub path: str,
+    pub exists: bool,
+    pub readable: bool,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct DoctorDriverJson {
+    pub resolved: Option<str>,
+    pub source: str,
+    pub executable: Option<str>,
+    pub available: bool,
+    pub hint: Option<str>,
+    pub error: Option<str>,
+}
+
+@derive(std.Json)
+pub struct DoctorWingetJson {
+    pub store: str,
+    pub source: str,
+}
+
+@derive(std.Json)
+pub struct DoctorVgetJson {
+    pub resolved: str,
+    pub source: str,
+    pub available: bool,
+}
+
+@derive(std.Json)
+pub struct DoctorProvidersJson {
+    pub os: DoctorProviderSplitJson,
+    pub language_tools: DoctorProviderSplitJson,
+}
+
+@derive(std.Json)
+pub struct DoctorProviderSplitJson {
+    pub available: Vec<DoctorProviderEntryJson>,
+    pub missing: Vec<DoctorProviderEntryJson>,
+}
+
+@derive(std.Json)
+pub struct DoctorProviderEntryJson {
+    pub id: str,
+    pub executable: str,
+}
+
+/// Formats a doctor report for human readers.
+pub fn format_doctor_human(report: DoctorReportJson) -> str {
+    let lines: Vec<str> = []
+    lines.push("host: ${sanitize_line(report.os)} ${sanitize_line(report.arch)}")
+
+    let cfg_state = if report.config.exists {
+        if report.config.valid { "exists, valid" } else { "exists, invalid" }
+    } else {
+        "absent"
+    }
+    let cfg_err = match report.config.error {
+        .Some(e) => ": $e",
+        .None => "",
+    }
+    lines.push("config: ${sanitize_line(report.config.path)} ($cfg_state)$cfg_err")
+
+    let db_state = if report.state_db.exists {
+        if report.state_db.readable { "exists, readable" } else { "exists, unreadable" }
+    } else {
+        "absent"
+    }
+    let db_err = match report.state_db.error {
+        .Some(e) => ": $e",
+        .None => "",
+    }
+    lines.push("state db: ${sanitize_line(report.state_db.path)} ($db_state)$db_err")
+
+    let drv_name = match report.driver.resolved {
+        .Some(d) => sanitize_line(d),
+        .None => "none",
+    }
+    let drv_exe = match report.driver.executable {
+        .Some(e) => sanitize_line(e),
+        .None => "none",
+    }
+    let hint_suffix = match report.driver.hint {
+        .Some(h) => "; hint: ${sanitize_line(h)}",
+        .None => "",
+    }
+    lines.push("driver: $drv_name (source: ${sanitize_line(report.driver.source)}), executable: $drv_exe, available: ${report.driver.available}$hint_suffix")
+
+    if report.winget is .Some(w) {
+        lines.push("winget store: ${sanitize_line(w.store)} (source: ${sanitize_line(w.source)})")
+    }
+    lines.push("vget: ${sanitize_line(report.vget.resolved)} (source: ${sanitize_line(report.vget.source)}), available: ${report.vget.available}")
+
+    append_provider_split(mut lines, "OS providers", report.providers.os)
+    append_provider_split(mut lines, "language-tool providers", report.providers.language_tools)
+
+    if report.healthy {
+        lines.push("status: healthy")
+    } else {
+        lines.push("status: unhealthy")
+        for issue in report.issues {
+            lines.push("issue: ${sanitize_line(issue)}")
+        }
+    }
+    let text = std.text.join(lines, "\n")
+    text.push("\n")
+    text
+}
+
+priv fn append_provider_split(mut lines: Vec<str>, label: str, split: DoctorProviderSplitJson) {
+    lines.push("$label available: ${format_provider_entries(split.available.view_of())}")
+    lines.push("$label missing: ${format_provider_entries(split.missing.view_of())}")
+}
+
+priv fn format_provider_entries(entries: [DoctorProviderEntryJson]) -> str {
+    if entries.is_empty() {
+        return "none"
+    }
+    let parts: Vec<str> = []
+    for entry in entries {
+        parts.push("${sanitize_line(entry.id)}(${sanitize_line(entry.executable)})")
+    }
+    std.text.join(parts, ", ")
+}

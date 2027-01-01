@@ -1,0 +1,10 @@
+.blood/
+dist/
+build/
+.DS_Store
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+.vaelget-feed.lock
+.vaelget-feed.txn
+tmp/

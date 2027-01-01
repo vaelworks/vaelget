@@ -1,0 +1,1430 @@
+namespace vaelget.state;
+
+/// SQLite-backed store for sources, exact pins, bundle plans, and installed
+/// package journals.
+pub linear struct StateStore {
+    priv db: bsqlite.Database,
+}
+
+/// A normalized source key and its metadata.
+@derive(Eq, Show, std.Json)
+pub struct Source {
+    pub driver: str,
+    pub scope: str,
+    pub name: str,
+    pub location: str,
+}
+
+/// A desired package intent captured in a persisted bundle plan.
+@derive(Eq, Show)
+pub struct BundlePlan {
+    pub digest: str,
+    pub intents: Vec<vaelget.core.PackageIdentity>,
+}
+
+/// A stored exact version pin.
+@derive(Eq, Show, std.Json)
+pub struct Pin {
+    pub driver: str,
+    pub name: str,
+    pub version: str,
+}
+
+@derive(std.Json)
+priv struct PlanEncoding {
+    format: u32,
+    intents: Vec<PlanIntent>,
+}
+
+@derive(std.Json)
+priv struct PlanIntent {
+    driver: str,
+    name: str,
+    version: Option<str>,
+}
+
+priv fn validate_source(source: Source) fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.ProviderId.new(source.driver)?
+    let scope_ok = (try vaelget.core.InstallScope.parse(source.scope)).is_ok()
+    if !scope_ok
+        || source.name.trim().is_empty()
+        || source.location.trim().is_empty()
+        || has_control_char(source.location)
+    {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid source entry" }
+    }
+}
+
+priv fn validate_pin(pin: Pin) fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.ProviderId.new(pin.driver)?
+    if pin.name.trim().is_empty() || pin.version.trim().is_empty() {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid pin entry" }
+    }
+}
+
+priv fn read_source(rows: bsqlite.RowSet, i: u64) -> Source fails { vaelget.core.CoreError } {
+    Source {
+        driver: row_str(rows, i, 0)?,
+        scope: row_str(rows, i, 1)?,
+        name: row_str(rows, i, 2)?,
+        location: row_str(rows, i, 3)?,
+    }
+}
+
+priv fn read_pin(rows: bsqlite.RowSet, i: u64) -> Pin fails { vaelget.core.CoreError } {
+    Pin {
+        driver: row_str(rows, i, 0)?,
+        name: row_str(rows, i, 1)?,
+        version: row_str(rows, i, 2)?,
+    }
+}
+
+priv fn read_installed_package(rows: bsqlite.RowSet, i: u64) -> vaelget.core.InstalledPackage fails { vaelget.core.CoreError } {
+    let scope = parse_db_scope(row_str(rows, i, 1)?)?
+    vaelget.core.InstalledPackage {
+        id: row_str(rows, i, 0)?,
+        scope: scope.as_str(),
+        version: row_str(rows, i, 2)?,
+        kind: row_str(rows, i, 3)?,
+        source: row_str(rows, i, 4)?,
+        manifest_sha256: row_str(rows, i, 5)?,
+        installed_at: row_str(rows, i, 6)?,
+    }
+}
+
+priv fn read_installed_version(rows: bsqlite.RowSet, i: u64) -> vaelget.core.InstalledVersion fails { vaelget.core.CoreError } {
+    let scope = parse_db_scope(row_str(rows, i, 2)?)?
+    let bins_json = row_str(rows, i, 7)?
+    let bins = std.json.decode<Vec<str>>(bins_json) catch {
+        e => fail record_error(e.format()),
+    }
+    let active_int = row_i64(rows, i, 8)?
+    vaelget.core.InstalledVersion {
+        id: row_str(rows, i, 0)?,
+        version: row_str(rows, i, 1)?,
+        scope: scope.as_str(),
+        kind: row_str(rows, i, 3)?,
+        source: row_str(rows, i, 4)?,
+        manifest_sha256: row_str(rows, i, 5)?,
+        install_dir: row_str(rows, i, 6)?,
+        bins: bins,
+        active: active_int != 0,
+        installed_at: row_str(rows, i, 9)?,
+    }
+}
+
+priv fn read_artifact(rows: bsqlite.RowSet, i: u64) -> vaelget.core.InstalledArtifact fails { vaelget.core.CoreError } {
+    vaelget.core.InstalledArtifact {
+        seq: row_i64(rows, i, 0)?,
+        kind: row_str(rows, i, 1)?,
+        path: row_str(rows, i, 2)?,
+        sha256: row_opt_str(rows, i, 3)?,
+        metadata_json: row_str(rows, i, 4)?,
+    }
+}
+
+priv fn compare_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => .Equal,
+            .Some(_) => .Less,
+        },
+        .Some(sa) => match b {
+            .None => .Greater,
+            .Some(sb) => sa.cmp(sb),
+        },
+    }
+}
+
+priv fn compare_intents(a: vaelget.core.PackageIdentity, b: vaelget.core.PackageIdentity) -> Ordering {
+    let p_ord = a.provider.as_str().cmp(b.provider.as_str())
+    if p_ord != .Equal {
+        return p_ord
+    }
+    let n_ord = a.name.cmp(b.name)
+    if n_ord != .Equal {
+        return n_ord
+    }
+    compare_opt_str(a.exact_version, b.exact_version)
+}
+
+priv fn decode_plan_intent_strict(mut c: std.json.Cursor) -> PlanIntent fails { vaelget.core.CoreError } {
+    let driver: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let has_version = false
+    loop {
+        let next = c.next_field() catch {
+            e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+        }
+        let .Some(field) = next else { break }
+        let key = std.bytes.to_str(field.key_raw) catch {
+            std.Malformed {} => fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "invalid UTF-8 field name in bundle plan intent"),
+        }
+        match key {
+            "driver" => {
+                if driver.is_some() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "duplicate driver field in bundle plan")
+                }
+                driver = .Some(field.value.as_str() catch {
+                    e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                })
+            },
+            "name" => {
+                if name.is_some() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "duplicate name field in bundle plan")
+                }
+                name = .Some(field.value.as_str() catch {
+                    e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                })
+            },
+            "version" => {
+                if has_version {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "duplicate version field in bundle plan")
+                }
+                has_version = true
+                let k = field.value.kind() catch {
+                    e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                }
+                if k is .Null {
+                    version = .None
+                } else {
+                    version = .Some(field.value.as_str() catch {
+                        e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                    })
+                }
+            },
+            _ => fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "unknown field in bundle plan intent"),
+        }
+    }
+    let .Some(d) = driver else {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "missing driver field in bundle plan")
+    }
+    let .Some(n) = name else {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "missing name field in bundle plan")
+    }
+    if !has_version {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "missing version field in bundle plan")
+    }
+    PlanIntent { driver: d, name: n, version: version }
+}
+
+priv fn decode_plan_strict(bytes: [u8]) -> PlanEncoding fails { vaelget.core.CoreError } {
+    let cursor = std.json.Cursor.new(bytes)
+    let format: Option<u32> = .None
+    let intents: Option<Vec<PlanIntent>> = .None
+    loop {
+        let next = cursor.next_field() catch {
+            e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+        }
+        let .Some(field) = next else { break }
+        let key = std.bytes.to_str(field.key_raw) catch {
+            std.Malformed {} => fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "invalid UTF-8 field name in bundle plan"),
+        }
+        match key {
+            "format" => {
+                if format.is_some() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "duplicate format field in bundle plan")
+                }
+                let raw = field.value.as_u64() catch {
+                    e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                }
+                if raw > std.u32.MAX.to_u64() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "invalid bundle plan format version")
+                }
+                format = .Some(raw.to_u32())
+            },
+            "intents" => {
+                if intents.is_some() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "duplicate intents field in bundle plan")
+                }
+                let list: Vec<PlanIntent> = []
+                let arr = field.value
+                loop {
+                    let elem = arr.next_elem() catch {
+                        e => fail vaelget.core.CoreError.provider_failure_with_detail("PLAN_CORRUPT", "decode plan", e.format()),
+                    }
+                    let .Some(item) = elem else { break }
+                    list.push(decode_plan_intent_strict(mut item)?)
+                }
+                intents = .Some(list)
+            },
+            _ => fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "unknown field in bundle plan"),
+        }
+    }
+    let .Some(fmt) = format else {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "missing format field in bundle plan")
+    }
+    let .Some(items) = intents else {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "missing intents field in bundle plan")
+    }
+    PlanEncoding { format: fmt, intents: items }
+}
+
+priv fn finalize_writable(move db: bsqlite.Database) -> StateStore needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+    let res = try migrate(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    StateStore { db: move db }
+}
+
+/// Opens the database at `path` and atomically applies/validates schema v6.
+pub fn StateStore.open(path: str) -> StateStore needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail store_error(e, "could not open state database"),
+    }
+    finalize_writable(move db)?
+}
+
+/// Opens an isolated writable in-memory database initialized to schema v6.
+pub fn StateStore.open_in_memory() -> StateStore needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        e => fail store_error(e, "could not open in-memory state database"),
+    }
+    finalize_writable(move db)?
+}
+
+/// Opens an existing SQLite state database in read-only mode without creating
+/// files or running write migrations.
+pub fn StateStore.open_read_only(path: str) -> StateStore needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let db = bsqlite.Database.open(path) catch {
+        e => fail store_error(e, "could not open state database read-only"),
+    }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+    let inspected = try inspect_schema(mut db)
+    match move inspected {
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e.clone()
+        },
+        .Ok(.None) => {
+            bsqlite.Database.close(move db)
+            fail schema_invalid("uninitialized state database")
+        },
+        .Ok(.Some(_)) => StateStore { db: move db },
+    }
+}
+
+/// Closes the underlying database connection.
+pub fn StateStore.close(move s: StateStore) needs { std.sys.Fs } {
+    let StateStore { db } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Adds or updates a validated source entry.
+pub fn StateStore.add_source(mut s: StateStore, source: Source) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    validate_source(source)?
+    exec_params_sql(
+        mut s.db,
+        "INSERT INTO sources(driver,scope,name,location) VALUES(?1,?2,?3,?4) ON CONFLICT(driver,scope,name) DO UPDATE SET location=excluded.location",
+        [
+            bsqlite.OwnedVal.text(source.driver),
+            bsqlite.OwnedVal.text(source.scope),
+            bsqlite.OwnedVal.text(source.name),
+            bsqlite.OwnedVal.text(source.location),
+        ],
+        "could not save source",
+    )?
+}
+
+/// Lists all validated sources in stable key order.
+pub fn StateStore.list_sources(mut s: StateStore) -> Vec<Source> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_sql(
+        mut s.db,
+        "SELECT driver,scope,name,location FROM sources ORDER BY driver,scope,name",
+        "could not read sources",
+    )?
+    let out: Vec<Source> = []
+    for i in 0..rows.len() {
+        let src = read_source(rows, i)?
+        validate_source(src) catch {
+            e => fail record_error(e.display()),
+        }
+        out.push(src)
+    }
+    out
+}
+
+/// Removes a source by its composite key; repeating removal is safe.
+pub fn StateStore.remove_source(
+    mut s: StateStore,
+    driver: str,
+    scope: str,
+    name: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    exec_params_sql(
+        mut s.db,
+        "DELETE FROM sources WHERE driver=?1 AND scope=?2 AND name=?3",
+        [
+            bsqlite.OwnedVal.text(driver),
+            bsqlite.OwnedVal.text(scope),
+            bsqlite.OwnedVal.text(name),
+        ],
+        "could not remove source",
+    )?
+}
+
+/// Atomically records an exact package version pin; identical repeats are idempotent.
+pub fn StateStore.set_pin(
+    mut s: StateStore,
+    identity: vaelget.core.PackageIdentity,
+    observed_version: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if observed_version.trim().is_empty() {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "pin version is empty" }
+    }
+    if identity.exact_version is .Some(v) {
+        if v != observed_version {
+            fail vaelget.core.CoreError.provider_failure("PIN_CONFLICT", "requested version differs from observed version")
+        }
+    }
+    let driver = identity.provider.as_str()
+    let name = identity.name
+    run_tx(mut s.db, "could not commit pin") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO pins(driver,name,version) VALUES(?1,?2,?3) ON CONFLICT(driver,name) DO NOTHING",
+                [
+                    bsqlite.OwnedVal.text(driver),
+                    bsqlite.OwnedVal.text(name),
+                    bsqlite.OwnedVal.text(observed_version),
+                ],
+                "could not save pin",
+            )?
+            let rows = query_params_sql(
+                mut tx,
+                "SELECT driver,name,version FROM pins WHERE driver=?1 AND name=?2",
+                [bsqlite.OwnedVal.text(driver), bsqlite.OwnedVal.text(name)],
+                "could not read pin",
+            )?
+            if rows.is_empty() {
+                fail record_error("pin missing after insert")
+            }
+            let existing = read_pin(rows, 0)?
+            validate_pin(existing) catch {
+                e => fail record_error(e.display()),
+            }
+            if existing.version != observed_version {
+                fail vaelget.core.CoreError.provider_failure("PIN_CONFLICT", "a different version is already pinned")
+            }
+        }
+    }?
+}
+
+/// Looks up one pin by driver and package name.
+pub fn StateStore.get_pin(
+    mut s: StateStore,
+    driver: str,
+    name: str,
+) -> Option<Pin> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT driver,name,version FROM pins WHERE driver=?1 AND name=?2",
+        [bsqlite.OwnedVal.text(driver), bsqlite.OwnedVal.text(name)],
+        "could not read pin",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let pin = read_pin(rows, 0)?
+    validate_pin(pin) catch {
+        e => fail record_error(e.display()),
+    }
+    .Some(pin)
+}
+
+/// Lists all validated pins in stable driver/name order.
+pub fn StateStore.list_pins(mut s: StateStore) -> Vec<Pin> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_sql(
+        mut s.db,
+        "SELECT driver,name,version FROM pins ORDER BY driver,name",
+        "could not read pins",
+    )?
+    let out: Vec<Pin> = []
+    for i in 0..rows.len() {
+        let pin = read_pin(rows, i)?
+        validate_pin(pin) catch {
+            e => fail record_error(e.display()),
+        }
+        out.push(pin)
+    }
+    out
+}
+
+/// Removes a package pin; repeating removal is safe.
+pub fn StateStore.remove_pin(
+    mut s: StateStore,
+    driver: str,
+    name: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    exec_params_sql(
+        mut s.db,
+        "DELETE FROM pins WHERE driver=?1 AND name=?2",
+        [bsqlite.OwnedVal.text(driver), bsqlite.OwnedVal.text(name)],
+        "could not remove pin",
+    )?
+}
+
+/// Persists a deterministic SHA-256-indexed desired-state bundle plan.
+pub fn StateStore.save_bundle_plan(
+    mut s: StateStore,
+    intents: Vec<vaelget.core.PackageIdentity>,
+) -> BundlePlan needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let sorted = intents.clone()
+    sorted.sort_by { a, b => compare_intents(a, b) }
+    let normalized: Vec<vaelget.core.PackageIdentity> = []
+    for item in sorted {
+        if normalized.len() > 0 {
+            let prev = normalized[normalized.len() - 1]
+            if prev.provider == item.provider && prev.name == item.name {
+                if prev.exact_version != item.exact_version {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CONFLICT", "conflicting versions in bundle plan")
+                }
+                continue
+            }
+        }
+        normalized.push(item.clone())
+    }
+    let encoded_intents: Vec<PlanIntent> = []
+    for item in normalized {
+        encoded_intents.push(PlanIntent {
+            driver: item.provider.as_str(),
+            name: item.name.clone(),
+            version: item.exact_version.clone(),
+        })
+    }
+    let json = std.json.encode(PlanEncoding { format: 1, intents: encoded_intents })
+    let encoded_bytes = std.bytes.of_str(json)
+    let digest = vaelget.core.sha256_hex(encoded_bytes.view_of())
+
+    run_tx(mut s.db, "could not commit bundle plan") { tx =>
+        try {
+            let rows = query_params_sql(
+                mut tx,
+                "SELECT intents FROM bundle_plans WHERE digest=?1",
+                [bsqlite.OwnedVal.text(digest)],
+                "could not query bundle plan",
+            )?
+            if !rows.is_empty() {
+                let prev = row_blob(rows, 0, 0)?
+                if prev.view_of() != encoded_bytes.view_of() {
+                    fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "bundle plan digest collision")
+                }
+            } else {
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO bundle_plans(digest,intents) VALUES(?1,?2)",
+                    [bsqlite.OwnedVal.text(digest), bsqlite.OwnedVal.blob(encoded_bytes.view_of())],
+                    "could not persist bundle plan",
+                )?
+            }
+        }
+    }?
+    BundlePlan { digest: digest, intents: normalized }
+}
+
+/// Loads and digest-verifies a stored bundle plan.
+pub fn StateStore.get_bundle_plan(
+    mut s: StateStore,
+    digest: str,
+) -> Option<BundlePlan> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT intents FROM bundle_plans WHERE digest=?1",
+        [bsqlite.OwnedVal.text(digest)],
+        "could not read bundle plan",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let bytes = row_blob(rows, 0, 0)?
+    if vaelget.core.sha256_hex(bytes.view_of()) != digest {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "stored bundle plan digest mismatch")
+    }
+    let decoded = decode_plan_strict(bytes.view_of())?
+    if decoded.format != 1 {
+        fail vaelget.core.CoreError.provider_failure("PLAN_CORRUPT", "unsupported bundle plan encoding format")
+    }
+    let intents: Vec<vaelget.core.PackageIdentity> = []
+    for item in decoded.intents {
+        let provider = vaelget.core.ProviderId.new(item.driver)?
+        intents.push(vaelget.core.PackageIdentity.new(provider, item.name, item.version)?)
+    }
+    .Some(BundlePlan { digest: digest.clone(), intents: intents })
+}
+
+/// Atomically records an installed Vaelget package and its ordered artifact journal.
+pub fn StateStore.record_install(
+    mut s: StateStore,
+    package: vaelget.core.InstalledPackage,
+    artifacts: Vec<vaelget.core.InstalledArtifact>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.PackageId.new(package.id)?
+    let scope = vaelget.core.InstallScope.parse(package.scope)?
+    let scope_str = scope.as_str()
+    run_tx(mut s.db, "could not commit install record") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM installed_artifacts WHERE package_id=?1 AND scope=?2",
+                [bsqlite.OwnedVal.text(package.id), bsqlite.OwnedVal.text(scope_str)],
+                "could not clear prior artifact journal",
+            )?
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO installed_packages(id,scope,version,kind,source,manifest_sha256,installed_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id,scope) DO UPDATE SET version=excluded.version,kind=excluded.kind,source=excluded.source,manifest_sha256=excluded.manifest_sha256,installed_at=excluded.installed_at",
+                [
+                    bsqlite.OwnedVal.text(package.id),
+                    bsqlite.OwnedVal.text(scope_str),
+                    bsqlite.OwnedVal.text(package.version),
+                    bsqlite.OwnedVal.text(package.kind),
+                    bsqlite.OwnedVal.text(package.source),
+                    bsqlite.OwnedVal.text(package.manifest_sha256),
+                    bsqlite.OwnedVal.text(package.installed_at),
+                ],
+                "could not record installed package",
+            )?
+            for artifact in artifacts {
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO installed_artifacts(package_id,scope,seq,kind,path,sha256,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    [
+                        bsqlite.OwnedVal.text(package.id),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.Int(artifact.seq),
+                        bsqlite.OwnedVal.text(artifact.kind),
+                        bsqlite.OwnedVal.text(artifact.path),
+                        opt_text_param(artifact.sha256),
+                        bsqlite.OwnedVal.text(artifact.metadata_json),
+                    ],
+                    "could not record installed artifact",
+                )?
+            }
+        }
+    }?
+}
+
+/// Atomically replaces all installation metadata for one package.
+pub fn StateStore.record_install_bundle(
+    mut s: StateStore,
+    bundle: vaelget.core.InstallBundleCommit,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let package = bundle.package
+    let id = vaelget.core.PackageId.new(package.id)?
+    let scope = vaelget.core.InstallScope.parse(package.scope)?
+    let scope_str = scope.as_str()
+    if bundle.uninstall_script is .Some(script) {
+        if script.package_id != package.id || script.scope != scope {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "uninstall script owner mismatch" }
+        }
+    }
+    run_tx(mut s.db, "could not commit install bundle") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO installed_packages(id,scope,version,kind,source,manifest_sha256,installed_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id,scope) DO UPDATE SET version=excluded.version,kind=excluded.kind,source=excluded.source,manifest_sha256=excluded.manifest_sha256,installed_at=excluded.installed_at",
+                [
+                    bsqlite.OwnedVal.text(package.id),
+                    bsqlite.OwnedVal.text(scope_str),
+                    bsqlite.OwnedVal.text(package.version),
+                    bsqlite.OwnedVal.text(package.kind),
+                    bsqlite.OwnedVal.text(package.source),
+                    bsqlite.OwnedVal.text(package.manifest_sha256),
+                    bsqlite.OwnedVal.text(package.installed_at),
+                ],
+                "could not record bundle package",
+            )?
+            let tables: Vec<str> = [
+                "installed_artifacts",
+                "package_manifests",
+                "package_dependencies",
+                "package_install_flags",
+                "package_uninstall_scripts",
+            ]
+            for table in tables {
+                exec_params_sql(
+                    mut tx,
+                    "DELETE FROM $table WHERE package_id=?1 AND scope=?2",
+                    [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope_str)],
+                    "could not clear bundle metadata",
+                )?
+            }
+            for artifact in bundle.artifacts {
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO installed_artifacts(package_id,scope,seq,kind,path,sha256,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    [
+                        bsqlite.OwnedVal.text(package.id),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.Int(artifact.seq),
+                        bsqlite.OwnedVal.text(artifact.kind),
+                        bsqlite.OwnedVal.text(artifact.path),
+                        opt_text_param(artifact.sha256),
+                        bsqlite.OwnedVal.text(artifact.metadata_json),
+                    ],
+                    "could not record bundle artifact",
+                )?
+            }
+            if bundle.manifest_toml is .Some(manifest) {
+                let manifest_hash = vaelget.core.sha256_hex(std.bytes.of_str(manifest).view_of())
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO package_manifests(package_id,scope,manifest_toml,manifest_sha256) VALUES(?1,?2,?3,?4)",
+                    [
+                        bsqlite.OwnedVal.text(package.id),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.text(manifest),
+                        bsqlite.OwnedVal.text(manifest_hash),
+                    ],
+                    "could not record bundle manifest",
+                )?
+            }
+            for dep in bundle.dependencies {
+                if dep.package_id != package.id || dep.scope != scope_str {
+                    fail vaelget.core.CoreError.InvalidIdentity { message: "dependency owner mismatch" }
+                }
+                let _ = vaelget.core.PackageId.new(dep.dep_id)?
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO package_dependencies(package_id,scope,dep_id,version_req,optional) VALUES(?1,?2,?3,?4,?5)",
+                    [
+                        bsqlite.OwnedVal.text(package.id),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.text(dep.dep_id),
+                        opt_text_param(dep.version_req),
+                        bsqlite.OwnedVal.bool(dep.optional),
+                    ],
+                    "could not record bundle dependency",
+                )?
+            }
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO package_install_flags(package_id,scope,explicit) VALUES(?1,?2,?3)",
+                [
+                    bsqlite.OwnedVal.text(package.id),
+                    bsqlite.OwnedVal.text(scope_str),
+                    bsqlite.OwnedVal.bool(bundle.explicit),
+                ],
+                "could not record bundle flag",
+            )?
+            if bundle.uninstall_script is .Some(script) {
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO package_uninstall_scripts(package_id,scope,script_rel_path,script_sha256,script_bytes,helper_files_json,manifest_toml) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    [
+                        bsqlite.OwnedVal.text(package.id),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.text(script.script_rel_path),
+                        bsqlite.OwnedVal.text(script.script_sha256),
+                        bsqlite.OwnedVal.blob(script.script_bytes.view_of()),
+                        bsqlite.OwnedVal.text(script.helper_files_json),
+                        bsqlite.OwnedVal.text(script.manifest_toml),
+                    ],
+                    "could not record bundle uninstall script",
+                )?
+            }
+        }
+    }?
+}
+
+/// Returns an installed package record by `(id, scope)` if present.
+pub fn StateStore.get_installed(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Option<vaelget.core.InstalledPackage> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT id,scope,version,kind,source,manifest_sha256,installed_at FROM installed_packages WHERE id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not query installed package",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(read_installed_package(rows, 0)?)
+}
+
+/// Lists all installed Vaelget packages ordered by `(id, scope)`.
+pub fn StateStore.list_installed_packages(
+    mut s: StateStore,
+    scope: Option<vaelget.core.InstallScope>,
+) -> Vec<vaelget.core.InstalledPackage> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = match scope {
+        .Some(sc) => query_params_sql(
+            mut s.db,
+            "SELECT id,scope,version,kind,source,manifest_sha256,installed_at FROM installed_packages WHERE scope=?1 ORDER BY id,scope",
+            [bsqlite.OwnedVal.text(sc.as_str())],
+            "could not query installed packages",
+        )?,
+        .None => query_sql(
+            mut s.db,
+            "SELECT id,scope,version,kind,source,manifest_sha256,installed_at FROM installed_packages ORDER BY id,scope",
+            "could not query installed packages",
+        )?,
+    }
+    let out: Vec<vaelget.core.InstalledPackage> = []
+    for i in 0..rows.len() {
+        out.push(read_installed_package(rows, i)?)
+    }
+    out
+}
+
+/// Returns recorded artifacts for `(id, scope)` ordered by `seq ASC`.
+pub fn StateStore.get_artifacts(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Vec<vaelget.core.InstalledArtifact> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT seq,kind,path,sha256,metadata_json FROM installed_artifacts WHERE package_id=?1 AND scope=?2 ORDER BY seq ASC,id ASC",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not query artifacts",
+    )?
+    let out: Vec<vaelget.core.InstalledArtifact> = []
+    for i in 0..rows.len() {
+        out.push(read_artifact(rows, i)?)
+    }
+    out
+}
+
+/// Atomically deletes the package, metadata, and artifact records for `(id, scope)`.
+pub fn StateStore.remove_installed(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id_str = id.as_str()
+    let scope_str = scope.as_str()
+    run_tx(mut s.db, "could not commit remove transaction") { tx =>
+        try {
+            let tables: Vec<str> = [
+                "package_dependencies",
+                "package_install_flags",
+                "package_uninstall_scripts",
+                "package_manifests",
+                "package_pins",
+            ]
+            for table in tables {
+                exec_params_sql(
+                    mut tx,
+                    "DELETE FROM $table WHERE package_id=?1 AND scope=?2",
+                    [bsqlite.OwnedVal.text(id_str), bsqlite.OwnedVal.text(scope_str)],
+                    "could not delete package metadata",
+                )?
+            }
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM installed_artifacts WHERE package_id=?1 AND scope=?2",
+                [bsqlite.OwnedVal.text(id_str), bsqlite.OwnedVal.text(scope_str)],
+                "could not delete artifact records",
+            )?
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM installed_packages WHERE id=?1 AND scope=?2",
+                [bsqlite.OwnedVal.text(id_str), bsqlite.OwnedVal.text(scope_str)],
+                "could not delete package record",
+            )?
+        }
+    }?
+}
+
+/// Returns the stored manifest for `(id, scope)` if present.
+pub fn StateStore.get_installed_manifest(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Option<vaelget.core.StoredManifest> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT manifest_toml,manifest_sha256 FROM package_manifests WHERE package_id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not read installed manifest",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(vaelget.core.StoredManifest {
+        package_id: id.as_str(),
+        scope: scope.as_str(),
+        manifest_toml: row_str(rows, 0, 0)?,
+        manifest_sha256: row_str(rows, 0, 1)?,
+    })
+}
+
+/// Replaces dependency edges for `(id, scope)` atomically.
+pub fn StateStore.record_dependencies(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    deps: Vec<vaelget.core.InstalledDependency>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id_str = id.as_str()
+    let scope_str = scope.as_str()
+    run_tx(mut s.db, "could not commit dependencies") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM package_dependencies WHERE package_id=?1 AND scope=?2",
+                [bsqlite.OwnedVal.text(id_str), bsqlite.OwnedVal.text(scope_str)],
+                "could not clear dependencies",
+            )?
+            for dep in deps {
+                if dep.package_id != id_str || dep.scope != scope_str {
+                    fail vaelget.core.CoreError.InvalidIdentity { message: "dependency owner mismatch" }
+                }
+                let _ = vaelget.core.PackageId.new(dep.dep_id)?
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO package_dependencies(package_id,scope,dep_id,version_req,optional) VALUES(?1,?2,?3,?4,?5)",
+                    [
+                        bsqlite.OwnedVal.text(id_str),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.text(dep.dep_id),
+                        opt_text_param(dep.version_req),
+                        bsqlite.OwnedVal.bool(dep.optional),
+                    ],
+                    "could not record dependency",
+                )?
+            }
+        }
+    }?
+}
+
+/// Lists dependency edges for `(id, scope)` ordered by `dep_id`.
+pub fn StateStore.get_dependencies(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Vec<vaelget.core.InstalledDependency> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id_str = id.as_str()
+    let scope_str = scope.as_str()
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT dep_id,version_req,optional FROM package_dependencies WHERE package_id=?1 AND scope=?2 ORDER BY dep_id",
+        [bsqlite.OwnedVal.text(id_str), bsqlite.OwnedVal.text(scope_str)],
+        "could not query dependencies",
+    )?
+    let out: Vec<vaelget.core.InstalledDependency> = []
+    for i in 0..rows.len() {
+        out.push(vaelget.core.InstalledDependency {
+            package_id: id_str.clone(),
+            scope: scope_str.clone(),
+            dep_id: row_str(rows, i, 0)?,
+            version_req: row_opt_str(rows, i, 1)?,
+            optional: row_bool(rows, i, 2)?,
+        })
+    }
+    out
+}
+
+/// Lists packages directly depending on `id` in `scope`.
+pub fn StateStore.get_dependents(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Vec<vaelget.core.PackageId> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT package_id FROM package_dependencies WHERE dep_id=?1 AND scope=?2 ORDER BY package_id",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not query dependents",
+    )?
+    let out: Vec<vaelget.core.PackageId> = []
+    for i in 0..rows.len() {
+        let pkg_str = row_str(rows, i, 0)?
+        let pkg_id = vaelget.core.PackageId.new(pkg_str) catch {
+            e => fail record_error(e.display()),
+        }
+        out.push(pkg_id)
+    }
+    out
+}
+
+/// Sets whether a package was explicitly installed.
+pub fn StateStore.set_package_explicit(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    explicit: bool,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    exec_params_sql(
+        mut s.db,
+        "INSERT INTO package_install_flags(package_id,scope,explicit) VALUES(?1,?2,?3) ON CONFLICT(package_id,scope) DO UPDATE SET explicit=excluded.explicit",
+        [
+            bsqlite.OwnedVal.text(id.as_str()),
+            bsqlite.OwnedVal.text(scope.as_str()),
+            bsqlite.OwnedVal.bool(explicit),
+        ],
+        "could not save install flag",
+    )?
+}
+
+/// Returns whether a package was explicitly installed (defaults to true).
+pub fn StateStore.is_package_explicit(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT explicit FROM package_install_flags WHERE package_id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not read install flag",
+    )?
+    if rows.is_empty() {
+        return true
+    }
+    row_bool(rows, 0, 0)?
+}
+
+/// Marks a package as update-pinned or unpinned for `(id, scope)`.
+pub fn StateStore.set_package_pinned(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    pinned: bool,
+) needs { std.sys.Clock, std.sys.Fs } fails { vaelget.core.CoreError } {
+    if pinned {
+        let now = vaelget.core.now_epoch_string()
+        exec_params_sql(
+            mut s.db,
+            "INSERT INTO package_pins(package_id,scope,pinned_at) VALUES(?1,?2,?3) ON CONFLICT(package_id,scope) DO UPDATE SET pinned_at=excluded.pinned_at",
+            [
+                bsqlite.OwnedVal.text(id.as_str()),
+                bsqlite.OwnedVal.text(scope.as_str()),
+                bsqlite.OwnedVal.text(now),
+            ],
+            "could not save package pin",
+        )?
+    } else {
+        exec_params_sql(
+            mut s.db,
+            "DELETE FROM package_pins WHERE package_id=?1 AND scope=?2",
+            [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+            "could not remove package pin",
+        )?
+    }
+}
+
+/// Returns whether a package is update-pinned for `(id, scope)`.
+pub fn StateStore.is_package_pinned(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !table_exists(mut s.db, "package_pins")? {
+        return false
+    }
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT 1 FROM package_pins WHERE package_id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not read package pin",
+    )?
+    !rows.is_empty()
+}
+
+/// Lists update-pinned packages, optionally filtered by scope.
+pub fn StateStore.list_pinned_packages(
+    mut s: StateStore,
+    scope: Option<vaelget.core.InstallScope>,
+) -> Vec<(vaelget.core.PackageId, vaelget.core.InstallScope)> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !table_exists(mut s.db, "package_pins")? {
+        return []
+    }
+    let rows = match scope {
+        .Some(sc) => query_params_sql(
+            mut s.db,
+            "SELECT package_id,scope FROM package_pins WHERE scope=?1 ORDER BY package_id,scope",
+            [bsqlite.OwnedVal.text(sc.as_str())],
+            "could not query package pins",
+        )?,
+        .None => query_sql(
+            mut s.db,
+            "SELECT package_id,scope FROM package_pins ORDER BY package_id,scope",
+            "could not query package pins",
+        )?,
+    }
+    let out: Vec<(vaelget.core.PackageId, vaelget.core.InstallScope)> = []
+    for i in 0..rows.len() {
+        let id_str = row_str(rows, i, 0)?
+        let sc = parse_db_scope(row_str(rows, i, 1)?)?
+        let id = vaelget.core.PackageId.new(id_str) catch {
+            e => fail record_error(e.display()),
+        }
+        out.push((id, sc))
+    }
+    out
+}
+
+/// Finds unneeded automatic packages, with dependents before dependencies.
+/// Cyclic orphan dependencies have no safe linear removal order and fail closed.
+pub fn StateStore.find_orphaned_packages(
+    mut s: StateStore,
+    scope: vaelget.core.InstallScope,
+) -> Vec<vaelget.core.PackageId> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let graph = Map.new<str, Set<str>>()
+    let reachable = Set.new<str>()
+    let pending: Vec<str> = []
+    let installed = s.list_installed_packages(.Some(scope))?
+    for pkg in installed {
+        let id = vaelget.core.PackageId.new(pkg.id)?
+        let id_str = id.as_str()
+        if s.is_package_explicit(id, scope)? || s.is_package_pinned(id, scope)? {
+            if reachable.insert(id_str.clone()) {
+                pending.push(id_str.clone())
+            }
+        }
+        let dep_set = Set.new<str>()
+        for d in s.get_dependencies(id, scope)? {
+            let dep_id = vaelget.core.PackageId.new(d.dep_id)?
+            let _ = dep_set.insert(dep_id.as_str())
+        }
+        graph.insert(id_str, dep_set)
+    }
+    while !pending.is_empty() {
+        let current = pending.pop() catch { NotFound {} => break }
+        if graph.get_view(current) is .Some(deps) {
+            for dep in deps.items_view() {
+                if graph.contains(dep) && reachable.insert(dep.clone()) {
+                    pending.push(dep.clone())
+                }
+            }
+        }
+    }
+    let orphan_keys: Vec<str> = []
+    for k in graph.keys_view() {
+        if !reachable.contains(k) {
+            orphan_keys.push(k.clone())
+        }
+    }
+    orphan_keys.sort()
+    let remaining = Set.new<str>()
+    for k in orphan_keys {
+        let _ = remaining.insert(k.clone())
+    }
+    let result: Vec<vaelget.core.PackageId> = []
+    while remaining.len() > 0 {
+        let next: Option<str> = .None
+        for candidate in orphan_keys {
+            if !remaining.contains(candidate) {
+                continue
+            }
+            let has_dependent = for other in orphan_keys {
+                if !remaining.contains(other) {
+                    continue
+                }
+                if graph.get_view(other) is .Some(deps) {
+                    if deps.contains(candidate) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !has_dependent {
+                next = .Some(candidate.clone())
+                break
+            }
+        }
+        let .Some(chosen) = next else {
+            fail vaelget.core.CoreError.Installer {
+                message: "cyclic orphan dependencies have no safe removal order",
+            }
+        }
+        let _ = remaining.remove(chosen)
+        result.push(vaelget.core.PackageId.new(chosen)?)
+    }
+    result
+}
+
+/// Persists an uninstall script and its execution context.
+pub fn StateStore.record_uninstall_script(
+    mut s: StateStore,
+    record: vaelget.core.StoredUninstallScript,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.PackageId.new(record.package_id)?
+    exec_params_sql(
+        mut s.db,
+        "INSERT INTO package_uninstall_scripts(package_id,scope,script_rel_path,script_sha256,script_bytes,helper_files_json,manifest_toml) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(package_id,scope) DO UPDATE SET script_rel_path=excluded.script_rel_path,script_sha256=excluded.script_sha256,script_bytes=excluded.script_bytes,helper_files_json=excluded.helper_files_json,manifest_toml=excluded.manifest_toml",
+        [
+            bsqlite.OwnedVal.text(record.package_id),
+            bsqlite.OwnedVal.text(record.scope.as_str()),
+            bsqlite.OwnedVal.text(record.script_rel_path),
+            bsqlite.OwnedVal.text(record.script_sha256),
+            bsqlite.OwnedVal.blob(record.script_bytes.view_of()),
+            bsqlite.OwnedVal.text(record.helper_files_json),
+            bsqlite.OwnedVal.text(record.manifest_toml),
+        ],
+        "could not save uninstall script",
+    )?
+}
+
+/// Retrieves a stored uninstall script for `(id, scope)` if present.
+pub fn StateStore.get_uninstall_script(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) -> Option<vaelget.core.StoredUninstallScript> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT script_rel_path,script_sha256,script_bytes,helper_files_json,manifest_toml FROM package_uninstall_scripts WHERE package_id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not read uninstall script",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(vaelget.core.StoredUninstallScript {
+        package_id: id.as_str(),
+        scope: scope,
+        script_rel_path: row_str(rows, 0, 0)?,
+        script_sha256: row_str(rows, 0, 1)?,
+        script_bytes: row_blob(rows, 0, 2)?,
+        helper_files_json: row_str(rows, 0, 3)?,
+        manifest_toml: row_str(rows, 0, 4)?,
+    })
+}
+
+/// Removes a stored uninstall script for `(id, scope)`.
+pub fn StateStore.remove_uninstall_script(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    exec_params_sql(
+        mut s.db,
+        "DELETE FROM package_uninstall_scripts WHERE package_id=?1 AND scope=?2",
+        [bsqlite.OwnedVal.text(id.as_str()), bsqlite.OwnedVal.text(scope.as_str())],
+        "could not delete uninstall script",
+    )?
+}
+
+/// Atomically records or replaces a side-by-side `(id, version, scope)` installation.
+pub fn StateStore.record_version(
+    mut s: StateStore,
+    version: vaelget.core.InstalledVersion,
+    artifacts: Vec<vaelget.core.InstalledArtifact>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.PackageId.new(version.id)?
+    let scope = vaelget.core.InstallScope.parse(version.scope)?
+    let scope_str = scope.as_str()
+    let bins_json = std.json.encode(version.bins)
+    run_tx(mut s.db, "could not commit version record") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM versioned_artifacts WHERE package_id=?1 AND version=?2 AND scope=?3",
+                [
+                    bsqlite.OwnedVal.text(version.id),
+                    bsqlite.OwnedVal.text(version.version),
+                    bsqlite.OwnedVal.text(scope_str),
+                ],
+                "could not clear prior version artifact journal",
+            )?
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO installed_versions(id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(id,version,scope) DO UPDATE SET kind=excluded.kind,source=excluded.source,manifest_sha256=excluded.manifest_sha256,install_dir=excluded.install_dir,bins_json=excluded.bins_json,active=excluded.active,installed_at=excluded.installed_at",
+                [
+                    bsqlite.OwnedVal.text(version.id),
+                    bsqlite.OwnedVal.text(version.version),
+                    bsqlite.OwnedVal.text(scope_str),
+                    bsqlite.OwnedVal.text(version.kind),
+                    bsqlite.OwnedVal.text(version.source),
+                    bsqlite.OwnedVal.text(version.manifest_sha256),
+                    bsqlite.OwnedVal.text(version.install_dir),
+                    bsqlite.OwnedVal.text(bins_json),
+                    bsqlite.OwnedVal.bool(version.active),
+                    bsqlite.OwnedVal.text(version.installed_at),
+                ],
+                "could not record installed version",
+            )?
+            for artifact in artifacts {
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO versioned_artifacts(package_id,version,scope,seq,kind,path,sha256,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    [
+                        bsqlite.OwnedVal.text(version.id),
+                        bsqlite.OwnedVal.text(version.version),
+                        bsqlite.OwnedVal.text(scope_str),
+                        bsqlite.OwnedVal.Int(artifact.seq),
+                        bsqlite.OwnedVal.text(artifact.kind),
+                        bsqlite.OwnedVal.text(artifact.path),
+                        opt_text_param(artifact.sha256),
+                        bsqlite.OwnedVal.text(artifact.metadata_json),
+                    ],
+                    "could not record versioned artifact",
+                )?
+            }
+        }
+    }?
+}
+
+/// Returns a specific side-by-side `(id, version, scope)` record if present.
+pub fn StateStore.get_version(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+) -> Option<vaelget.core.InstalledVersion> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !table_exists(mut s.db, "installed_versions")? {
+        return .None
+    }
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+        [
+            bsqlite.OwnedVal.text(id.as_str()),
+            bsqlite.OwnedVal.text(version),
+            bsqlite.OwnedVal.text(scope.as_str()),
+        ],
+        "could not query installed version",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(read_installed_version(rows, 0)?)
+}
+
+/// Lists side-by-side versions filtered optionally by `id` and/or `scope`.
+pub fn StateStore.list_versions(
+    mut s: StateStore,
+    id: Option<vaelget.core.PackageId>,
+    scope: Option<vaelget.core.InstallScope>,
+) -> Vec<vaelget.core.InstalledVersion> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !table_exists(mut s.db, "installed_versions")? {
+        return []
+    }
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if id is .Some(pkg) {
+        let idx = params.len() + 1
+        clauses.push("id=?$idx")
+        params.push(bsqlite.OwnedVal.text(pkg.as_str()))
+    }
+    if scope is .Some(sc) {
+        let idx = params.len() + 1
+        clauses.push("scope=?$idx")
+        params.push(bsqlite.OwnedVal.text(sc.as_str()))
+    }
+    let sql = "SELECT id,version,scope,kind,source,manifest_sha256,install_dir,bins_json,active,installed_at FROM installed_versions"
+    if !clauses.is_empty() {
+        sql.push(" WHERE ")
+        sql.push(std.text.join(clauses, " AND "))
+    }
+    sql.push(" ORDER BY id ASC,scope ASC,version ASC")
+    let rows = query_params_sql(mut s.db, sql, params, "could not query installed versions")?
+    let out: Vec<vaelget.core.InstalledVersion> = []
+    for i in 0..rows.len() {
+        out.push(read_installed_version(rows, i)?)
+    }
+    out
+}
+
+/// Returns recorded artifacts for side-by-side `(id, version, scope)` ordered by `seq ASC`.
+pub fn StateStore.get_version_artifacts(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+) -> Vec<vaelget.core.InstalledArtifact> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !table_exists(mut s.db, "versioned_artifacts")? {
+        return []
+    }
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT seq,kind,path,sha256,metadata_json FROM versioned_artifacts WHERE package_id=?1 AND version=?2 AND scope=?3 ORDER BY seq ASC,id ASC",
+        [
+            bsqlite.OwnedVal.text(id.as_str()),
+            bsqlite.OwnedVal.text(version),
+            bsqlite.OwnedVal.text(scope.as_str()),
+        ],
+        "could not query versioned artifacts",
+    )?
+    let out: Vec<vaelget.core.InstalledArtifact> = []
+    for i in 0..rows.len() {
+        out.push(read_artifact(rows, i)?)
+    }
+    out
+}
+
+/// Marks `(id, version, scope)` active and deactivates sibling versions for `(id, scope)`.
+pub fn StateStore.set_active_version(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id_str = id.as_str()
+    let scope_str = scope.as_str()
+    run_tx(mut s.db, "could not commit active version update") { tx =>
+        try {
+            let rows = query_params_sql(
+                mut tx,
+                "SELECT 1 FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+                [
+                    bsqlite.OwnedVal.text(id_str),
+                    bsqlite.OwnedVal.text(version),
+                    bsqlite.OwnedVal.text(scope_str),
+                ],
+                "could not check target version",
+            )?
+            if rows.is_empty() {
+                fail vaelget.core.CoreError.Installer {
+                    message: "version $id_str $version ($scope_str) is not installed",
+                }
+            }
+            exec_params_sql(
+                mut tx,
+                "UPDATE installed_versions SET active=CASE WHEN version=?2 THEN 1 ELSE 0 END WHERE id=?1 AND scope=?3",
+                [
+                    bsqlite.OwnedVal.text(id_str),
+                    bsqlite.OwnedVal.text(version),
+                    bsqlite.OwnedVal.text(scope_str),
+                ],
+                "could not update active version",
+            )?
+        }
+    }?
+}
+
+/// Atomically removes side-by-side records for `(id, version, scope)`.
+pub fn StateStore.remove_version(
+    mut s: StateStore,
+    id: vaelget.core.PackageId,
+    version: str,
+    scope: vaelget.core.InstallScope,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id_str = id.as_str()
+    let scope_str = scope.as_str()
+    run_tx(mut s.db, "could not commit remove version transaction") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM versioned_artifacts WHERE package_id=?1 AND version=?2 AND scope=?3",
+                [
+                    bsqlite.OwnedVal.text(id_str),
+                    bsqlite.OwnedVal.text(version),
+                    bsqlite.OwnedVal.text(scope_str),
+                ],
+                "could not delete versioned artifacts",
+            )?
+            exec_params_sql(
+                mut tx,
+                "DELETE FROM installed_versions WHERE id=?1 AND version=?2 AND scope=?3",
+                [
+                    bsqlite.OwnedVal.text(id_str),
+                    bsqlite.OwnedVal.text(version),
+                    bsqlite.OwnedVal.text(scope_str),
+                ],
+                "could not delete version record",
+            )?
+        }
+    }?
+}

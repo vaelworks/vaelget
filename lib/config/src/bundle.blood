@@ -1,0 +1,645 @@
+namespace vaelget.config;
+
+/// Explicit input format; no content sniffing or fallback on parse errors.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Format {
+    /// TOML format.
+    Toml,
+    /// YAML format.
+    Yaml,
+}
+
+/// Internal format-independent document node for strict TOML/YAML decoding.
+priv enum ConfigVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float,
+    Other,
+    Str { v: str },
+    Array { items: Vec<ConfigVal> },
+    Table { entries: Vec<ConfigEntry> },
+}
+
+priv struct ConfigEntry {
+    key: str,
+    value: ConfigVal,
+}
+
+priv fn parse_config_val(input: str, format: Format) -> ConfigVal fails { vaelget.core.CoreError } {
+    if input.len() > MAX_CONFIG_BYTES {
+        fail invalid("configuration exceeds 1 MiB")
+    }
+    match format {
+        .Toml => {
+            let val = toml.parse(input) catch {
+                err => {
+                    let d = parse_diagnostic(.Toml { err: err }, input)
+                    fail syntax_err("invalid TOML configuration: line ${d.line}, col ${d.column}: ${d.message}")
+                },
+            }
+            toml_to_config_val(val, 0)?
+        },
+        .Yaml => {
+            let opts = yaml.Options {
+                max_depth: 128,
+                max_nodes: 1_000_000,
+                max_alias_expansions: 10_000,
+                max_decoded_bytes: MAX_CONFIG_BYTES,
+                max_input_bytes: MAX_CONFIG_BYTES,
+                allow_duplicate_keys: false,
+                validate_aliases: true,
+                hash_seed: 0,
+            }
+            let doc = yaml.Doc.parse(input, opts) catch {
+                err => {
+                    let d = parse_diagnostic(.Yaml { err: err }, input)
+                    fail syntax_err("invalid YAML configuration: line ${d.line}, col ${d.column}: ${d.message}")
+                },
+            }
+            let .Some(root) = doc.root_id() else {
+                return .Null
+            }
+            yaml_to_config_val(doc, root, 0)?
+        },
+    }
+}
+
+priv fn toml_to_config_val(val: toml.Value, depth: u64) -> ConfigVal fails { vaelget.core.CoreError } {
+    if depth > 64 {
+        fail syntax_err("invalid configuration syntax")
+    }
+    match val {
+        .Str { v } => .Str { v: v.clone() },
+        .Int { v } => .Int { v: v },
+        .Float { .. } => .Float,
+        .Bool { v } => .Bool { v: v },
+        .DateTime { .. } => .Other,
+        .Array { items } => {
+            let out: Vec<ConfigVal> = []
+            for item in items {
+                out.push(toml_to_config_val(item, depth + 1)?)
+            }
+            .Array { items: out }
+        },
+        .Table { entries } => {
+            if entries.len() > MAX_ENTRIES {
+                fail syntax_err("mapping exceeds 1024 entries")
+            }
+            let seen: Set<str> = Set.new()
+            let out: Vec<ConfigEntry> = []
+            for entry in entries {
+                if !seen.insert(entry.key.clone()) {
+                    fail syntax_err("duplicate configuration key")
+                }
+                let converted = toml_to_config_val(entry.value, depth + 1)?
+                out.push(ConfigEntry { key: entry.key.clone(), value: converted })
+            }
+            .Table { entries: out }
+        },
+    }
+}
+
+priv fn yaml_scalar_to_config_val(doc: yaml.Doc, id: yaml.NodeId) -> ConfigVal fails { vaelget.core.CoreError } {
+    if doc.is_null(id) {
+        return .Null
+    }
+    if doc.as_bool(id) is .Some(b) {
+        return .Bool { v: b }
+    }
+    if doc.as_i64(id) is .Some(i) {
+        return .Int { v: i }
+    }
+    if doc.as_u64(id) is .Some(_) {
+        return .Other
+    }
+    if doc.as_f64(id) is .Some(_) {
+        return .Float
+    }
+    let .Some(s) = doc.as_str(id) else {
+        fail syntax_err("invalid configuration syntax")
+    }
+    .Str { v: s }
+}
+
+priv fn yaml_to_config_val(doc: yaml.Doc, raw_id: yaml.NodeId, depth: u64) -> ConfigVal fails { vaelget.core.CoreError } {
+    if depth > 64 {
+        fail syntax_err("invalid configuration syntax")
+    }
+    let .Some(id) = doc.resolve(raw_id) else {
+        fail syntax_err("invalid configuration syntax")
+    }
+    match doc.kind(id) {
+        .Doc => {
+            let .Some(child) = doc.first_child(id) else {
+                return .Null
+            }
+            yaml_to_config_val(doc, child, depth + 1)?
+        },
+        .Scalar => yaml_scalar_to_config_val(doc, id)?,
+        .Seq => {
+            let out: Vec<ConfigVal> = []
+            let cur = doc.first_child(id)
+            loop {
+                let .Some(child) = cur else { break }
+                out.push(yaml_to_config_val(doc, child, depth + 1)?)
+                cur = doc.next_child(id, child)
+            }
+            .Array { items: out }
+        },
+        .Map => {
+            if doc.pair_count(id) > MAX_ENTRIES {
+                fail syntax_err("mapping exceeds 1024 entries")
+            }
+            let seen: Set<str> = Set.new()
+            let out: Vec<ConfigEntry> = []
+            let cur = doc.first_child(id)
+            loop {
+                let .Some(key_node) = cur else { break }
+                let .Some(val_node) = doc.next_child(id, key_node) else {
+                    fail syntax_err("invalid configuration syntax")
+                }
+                let key_val = yaml_to_config_val(doc, key_node, depth + 1)?
+                let key = expect_strict_str(key_val)?
+                if !seen.insert(key.clone()) {
+                    fail syntax_err("duplicate configuration key")
+                }
+                let val = yaml_to_config_val(doc, val_node, depth + 1)?
+                out.push(ConfigEntry { key: key, value: val })
+                cur = doc.next_child(id, val_node)
+            }
+            .Table { entries: out }
+        },
+        .Alias => fail syntax_err("invalid configuration syntax"),
+    }
+}
+
+priv fn expect_table(val: ConfigVal) -> Vec<ConfigEntry> fails { vaelget.core.CoreError } {
+    match val {
+        .Table { entries } => entries.clone(),
+        _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+    }
+}
+
+priv fn expect_strict_str(val: ConfigVal) -> str fails { vaelget.core.CoreError } {
+    match val {
+        .Str { v } => v.clone(),
+        _ => fail syntax_err("invalid value type (strings must not be null, numeric, or boolean)"),
+    }
+}
+
+priv fn expect_bool(val: ConfigVal) -> bool fails { vaelget.core.CoreError } {
+    match val {
+        .Bool { v } => v,
+        _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+    }
+}
+
+priv fn expect_u32(val: ConfigVal) -> u32 fails { vaelget.core.CoreError } {
+    match val {
+        .Int { v } => {
+            if v < 0 || v > 4_294_967_295 {
+                fail syntax_err("unexpected syntax or value; expected the declared configuration shape")
+            }
+            v.to_u32()
+        },
+        _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+    }
+}
+
+priv fn expect_str_list(val: ConfigVal) -> Vec<str> fails { vaelget.core.CoreError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                out.push(expect_strict_str(item)?)
+            }
+            out
+        },
+        _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+    }
+}
+
+priv fn unknown_field_err(key: str) -> vaelget.core.CoreError {
+    syntax_err(safe_reason("unknown field `$key`"))
+}
+
+priv fn missing_field_err(key: str) -> vaelget.core.CoreError {
+    syntax_err(safe_reason("missing field `$key`"))
+}
+
+priv fn duplicate_field_err(key: str) -> vaelget.core.CoreError {
+    syntax_err(safe_reason("duplicate field `$key`"))
+}
+
+priv fn decode_str_map(val: ConfigVal) -> Map<str, str> fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    if entries.len() > MAX_ENTRIES {
+        fail syntax_err("mapping exceeds 1024 entries")
+    }
+    let out: Map<str, str> = Map.new()
+    for entry in entries {
+        if out.contains(entry.key) {
+            fail syntax_err("duplicate key or mapping exceeds 1024 entries")
+        }
+        out.insert(entry.key.clone(), expect_strict_str(entry.value)?)
+    }
+    out
+}
+
+priv fn decode_bin_directories(val: ConfigVal) -> BinDirectories fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = BinDirectories.default()
+    for entry in entries {
+        match entry.key {
+            "user" => out.user = .Some(expect_strict_str(entry.value)?),
+            "global" => out.global = .Some(expect_strict_str(entry.value)?),
+            "project" => out.project = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+/// Bundle v1 configuration (ported from Neoget). Unknown fields are rejected.
+@derive(Show)
+pub struct Bundle {
+    /// Schema version (must equal `1`).
+    pub version: u32,
+    /// Optional binary root directory overrides.
+    pub bin: BinDirectories = BinDirectories.default(),
+    /// Configured tools keyed by canonical tool name.
+    pub tools: Map<str, Tool> = Map.new(),
+    /// One-hop tool aliases.
+    pub aliases: Map<str, str> = Map.new(),
+    /// Named catalog sources.
+    pub sources: Map<str, Source> = Map.new(),
+    /// Exact version pins keyed by canonical tool name.
+    pub pins: Map<str, str> = Map.new(),
+}
+
+/// Provider-native tool identity. GitHub tools require an asset declaration.
+@derive(Eq, Show)
+pub struct Tool {
+    /// Provider identifier.
+    pub provider: str,
+    /// Provider-native package name.
+    pub package: str,
+    /// Optional exact version.
+    pub version: Option<str> = .None,
+    /// Release asset selector (required for `github` tools).
+    pub asset: Option<Asset> = .None,
+    /// Published executable basename, not a path.
+    pub rename: Option<str> = .None,
+    /// Tool-level aliases.
+    pub aliases: Vec<str> = [],
+}
+
+/// Catalog source declaration.
+@derive(Eq, Show)
+pub struct Source {
+    /// Provider identifier.
+    pub provider: str,
+    /// HTTPS catalog URL.
+    pub url: str,
+}
+
+/// Exactly one of `exact` or `template` selects a release asset.
+@derive(Eq, Show)
+pub struct Asset {
+    /// Exact release asset filename.
+    pub exact: Option<str> = .None,
+    /// Asset filename template accepting only `{version}`, `{os}`, `{arch}`.
+    pub template: Option<str> = .None,
+    /// Optional archive member filter.
+    pub member: Option<Member> = .None,
+}
+
+/// Safe grep-like archive filter: exact relative path or literal basename.
+@derive(Eq, Show)
+pub struct Member {
+    /// Exact relative archive member path.
+    pub exact: Option<str> = .None,
+    /// Literal executable basename anywhere in the archive.
+    pub basename: Option<str> = .None,
+}
+
+priv fn decode_member(val: ConfigVal) -> Member fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let exact: Option<str> = .None
+    let basename: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "exact" => exact = .Some(expect_strict_str(entry.value)?),
+            "basename" => basename = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    Member { exact: exact, basename: basename }
+}
+
+priv fn decode_asset(val: ConfigVal) -> Asset fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let exact: Option<str> = .None
+    let template: Option<str> = .None
+    let member: Option<Member> = .None
+    for entry in entries {
+        match entry.key {
+            "exact" => exact = .Some(expect_strict_str(entry.value)?),
+            "template" => template = .Some(expect_strict_str(entry.value)?),
+            "member" => member = .Some(decode_member(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    Asset { exact: exact, template: template, member: member }
+}
+
+priv fn decode_source(val: ConfigVal) -> Source fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let provider: Option<str> = .None
+    let url: Option<str> = .None
+    for entry in entries {
+        match entry.key {
+            "provider" => provider = .Some(expect_strict_str(entry.value)?),
+            "url" => url = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(p) = provider else { fail missing_field_err("provider") }
+    let .Some(u) = url else { fail missing_field_err("url") }
+    Source { provider: p, url: u }
+}
+
+priv fn decode_tool(val: ConfigVal) -> Tool fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let provider: Option<str> = .None
+    let package: Option<str> = .None
+    let version: Option<str> = .None
+    let asset: Option<Asset> = .None
+    let rename: Option<str> = .None
+    let aliases: Vec<str> = []
+    for entry in entries {
+        match entry.key {
+            "provider" => provider = .Some(expect_strict_str(entry.value)?),
+            "package" => package = .Some(expect_strict_str(entry.value)?),
+            "version" => version = .Some(expect_strict_str(entry.value)?),
+            "asset" => asset = .Some(decode_asset(entry.value)?),
+            "rename" => rename = .Some(expect_strict_str(entry.value)?),
+            "aliases" => aliases = expect_str_list(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(p) = provider else { fail missing_field_err("provider") }
+    let .Some(pkg) = package else { fail missing_field_err("package") }
+    Tool {
+        provider: p,
+        package: pkg,
+        version: version,
+        asset: asset,
+        rename: rename,
+        aliases: aliases,
+    }
+}
+
+priv fn decode_bundle(val: ConfigVal) -> Bundle fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let version: Option<u32> = .None
+    let bin = BinDirectories.default()
+    let tools: Map<str, Tool> = Map.new()
+    let aliases: Map<str, str> = Map.new()
+    let sources: Map<str, Source> = Map.new()
+    let pins: Map<str, str> = Map.new()
+    for entry in entries {
+        match entry.key {
+            "version" => version = .Some(expect_u32(entry.value)?),
+            "bin" => bin = decode_bin_directories(entry.value)?,
+            "tools" => {
+                let tool_entries = expect_table(entry.value)?
+                if tool_entries.len() > MAX_ENTRIES {
+                    fail syntax_err("mapping exceeds 1024 entries")
+                }
+                for te in tool_entries {
+                    if tools.contains(te.key) {
+                        fail syntax_err("duplicate key or mapping exceeds 1024 entries")
+                    }
+                    tools.insert(te.key.clone(), decode_tool(te.value)?)
+                }
+            },
+            "aliases" => aliases = decode_str_map(entry.value)?,
+            "sources" => {
+                let src_entries = expect_table(entry.value)?
+                if src_entries.len() > MAX_ENTRIES {
+                    fail syntax_err("mapping exceeds 1024 entries")
+                }
+                for se in src_entries {
+                    if sources.contains(se.key) {
+                        fail syntax_err("duplicate key or mapping exceeds 1024 entries")
+                    }
+                    sources.insert(se.key.clone(), decode_source(se.value)?)
+                }
+            },
+            "pins" => pins = decode_str_map(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(ver) = version else { fail missing_field_err("version") }
+    Bundle {
+        version: ver,
+        bin: bin,
+        tools: tools,
+        aliases: aliases,
+        sources: sources,
+        pins: pins,
+    }
+}
+
+/// Parse and validate a bundle. Rejects unsupported versions without fallback.
+pub fn parse_bundle(input: str, format: Format) -> Bundle fails { vaelget.core.CoreError } {
+    let raw = parse_config_val(input, format)?
+    let bundle = decode_bundle(raw)?
+    bundle.validate()?
+    bundle
+}
+
+priv fn validate_bin_override(path: Option<str>) fails { vaelget.core.CoreError } {
+    let .Some(p) = path else { return }
+    if p.is_empty() || p.len() > 4096 || has_control(p) {
+        fail invalid("bin directory must be a nonempty bounded path without controls")
+    }
+}
+
+/// Validate manually constructed bundles as well as parsed ones.
+pub fn Bundle.validate(b: Bundle) fails { vaelget.core.CoreError } {
+    if b.version != 1 {
+        fail invalid("only bundle version 1 is supported")
+    }
+    validate_bin_override(b.bin.user)?
+    validate_bin_override(b.bin.global)?
+    if b.tools.len() + b.aliases.len() + b.sources.len() + b.pins.len() > MAX_ENTRIES {
+        fail invalid("configuration exceeds 1024 entries")
+    }
+    let merged_aliases: Map<str, str> = Map.new()
+    for alias_key in b.aliases.keys_view() {
+        if b.aliases.lookup(alias_key) is .Some(target) {
+            merged_aliases.insert(alias_key.clone(), target)
+        }
+    }
+    for name in b.tools.keys_view() {
+        let .Some(tool) = b.tools.get_view(name) else { continue }
+        if !atom(name) {
+            fail invalid("invalid tool name")
+        }
+        vaelget.core.ProviderId.new(tool.provider)?
+        if !valid_text(tool.package) {
+            fail invalid("invalid package or version")
+        }
+        if tool.version is .Some(ver) {
+            if !valid_text(ver) {
+                fail invalid("invalid package or version")
+            }
+        }
+        if tool.rename is .Some(rn) {
+            if !executable_name(rn) {
+                fail invalid("rename must be a portable executable basename")
+            }
+        }
+        if tool.provider == "github" {
+            if tool.rename.is_none() && !executable_name(name) {
+                fail invalid("GitHub tool name requires a safe executable name or rename")
+            }
+            let parts = tool.package.split("/")
+            if parts.len() != 2 || !atom(parts[0]) || !atom(parts[1]) {
+                fail invalid("GitHub package must be owner/repository")
+            }
+            let .Some(asset) = tool.asset else {
+                fail invalid("GitHub tools require asset selection")
+            }
+            asset.validate()?
+        } else if tool.asset.is_some() || tool.rename.is_some() {
+            fail invalid("asset and rename are only supported for owned GitHub binaries")
+        }
+        if tool.aliases.len() > 64 {
+            fail invalid("too many tool aliases")
+        }
+        for alias in tool.aliases {
+            if merged_aliases.contains(alias) {
+                fail invalid("duplicate alias")
+            }
+            merged_aliases.insert(alias.clone(), name.clone())
+        }
+    }
+    for alias in merged_aliases.keys_view() {
+        let .Some(target) = merged_aliases.lookup(alias) else { continue }
+        if !atom(alias) || b.tools.contains(alias) || !b.tools.contains(target) {
+            fail invalid("alias must uniquely name an existing tool; alias chains are not allowed")
+        }
+    }
+    for name in b.sources.keys_view() {
+        let .Some(source) = b.sources.get_view(name) else { continue }
+        vaelget.core.ProviderId.new(source.provider)?
+        if !atom(name) || !valid_text(source.url) || !source.url.starts_with("https://") || source.url.len() <= 8 {
+            fail invalid("source requires a name and credential-free HTTPS URL")
+        }
+        if source.url[8..source.url.len()].contains("@") {
+            fail invalid("source requires a name and credential-free HTTPS URL")
+        }
+    }
+    for name in b.pins.keys_view() {
+        let .Some(pin_ver) = b.pins.lookup(name) else { continue }
+        let .Some(tool) = b.tools.get_view(name) else {
+            fail invalid("pin requires an existing canonical tool and exact version")
+        }
+        if !valid_text(pin_ver) {
+            fail invalid("pin requires an existing canonical tool and exact version")
+        }
+        if tool.version is .Some(declared_ver) {
+            if declared_ver != pin_ver {
+                fail invalid("pin conflicts with declared tool version")
+            }
+        }
+    }
+}
+
+/// Resolve a canonical tool name or one-hop alias.
+pub fn Bundle.resolve_tool(b: Bundle, name_or_alias: str) -> (str, Tool) fails { vaelget.core.CoreError } {
+    if b.tools.lookup(name_or_alias) is .Some(tool) {
+        return (name_or_alias.clone(), tool)
+    }
+    if b.aliases.lookup(name_or_alias) is .Some(canonical) {
+        if b.tools.lookup(canonical) is .Some(tool) {
+            return (canonical, tool)
+        }
+    }
+    for canonical in b.tools.keys_view() {
+        if b.tools.lookup(canonical) is .Some(tool) {
+            if str_slice_contains(tool.aliases.view_of(), name_or_alias) {
+                return (canonical.clone(), tool)
+            }
+        }
+    }
+    fail invalid("unknown tool or alias")
+}
+
+/// Validate asset selection rules (`exact` xor `template` + optional `member`).
+pub fn Asset.validate(a: Asset) fails { vaelget.core.CoreError } {
+    match (a.exact, a.template) {
+        (.Some(exact), .None) => {
+            if !executable_name(exact) || exact.len() > 128 {
+                fail invalid("invalid exact asset filename")
+            }
+        },
+        (.None, .Some(tmpl)) => {
+            validate_asset_template(tmpl)?
+        },
+        _ => fail invalid("asset requires exactly one of `exact` or `template`"),
+    }
+    if a.member is .Some(member) {
+        member.validate()?
+    }
+}
+
+/// Validate archive member selector (`exact` xor `basename`).
+pub fn Member.validate(m: Member) fails { vaelget.core.CoreError } {
+    match (m.exact, m.basename) {
+        (.Some(exact), .None) => {
+            let _ = vaelget.core.validate_relative_path(exact) catch {
+                _ => fail invalid("invalid exact archive member path"),
+            }
+        },
+        (.None, .Some(basename)) => {
+            if !executable_name(basename) {
+                fail invalid("invalid archive member basename")
+            }
+        },
+        _ => fail invalid("member requires exactly one of `exact` or `basename`"),
+    }
+}
+
+priv fn validate_asset_template(tmpl: str) fails { vaelget.core.CoreError } {
+    if tmpl.is_empty()
+        || tmpl.len() > 128
+        || tmpl.contains("/")
+        || tmpl.contains("\\")
+        || has_control(tmpl)
+    {
+        fail invalid("invalid asset template")
+    }
+    let rest = tmpl.clone()
+    loop {
+        let start = rest.find("{") catch {
+            NotFound {} => break,
+        }
+        let after_open = rest[start + 1..rest.len()]
+        let end = after_open.find("}") catch {
+            NotFound {} => fail invalid("unclosed placeholder in asset template"),
+        }
+        let key = after_open[0..end]
+        if key != "version" && key != "os" && key != "arch" {
+            fail invalid("asset template supports only {version}, {os}, and {arch}")
+        }
+        rest = after_open[end + 1..after_open.len()].clone()
+    }
+    if rest.contains("}") {
+        fail invalid("unmatched '}' in asset template")
+    }
+}

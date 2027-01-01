@@ -1,0 +1,191 @@
+namespace vaelget.installer;
+
+/// JSON-serializable representation of [[vaelget.manifest.RegistryValueData]] for
+/// sandbox registry storage and rollback records.
+@derive(Eq, Show, std.Json)
+pub struct RegistryValueSnapshot {
+    pub kind: str,
+    pub str_val: Option<str> = .None,
+    pub u32_val: Option<u32> = .None,
+    pub u64_val: Option<u64> = .None,
+    pub list_val: Option<Vec<str>> = .None,
+    pub bytes_val: Option<Vec<u8>> = .None,
+}
+
+/// Converts manifest `RegistryValueData` into a JSON-serializable snapshot.
+pub fn registry_value_to_snapshot(value: vaelget.manifest.RegistryValueData) -> RegistryValueSnapshot {
+    match value {
+        .String { value: s } => RegistryValueSnapshot { kind: "string", str_val: .Some(s.clone()) },
+        .ExpandString { value: s } => RegistryValueSnapshot { kind: "expand_string", str_val: .Some(s.clone()) },
+        .Dword { value: d } => RegistryValueSnapshot { kind: "dword", u32_val: .Some(d) },
+        .Qword { value: q } => RegistryValueSnapshot { kind: "qword", u64_val: .Some(q) },
+        .MultiString { items } => RegistryValueSnapshot { kind: "multi_string", list_val: .Some(items.clone()) },
+        .Binary { bytes } => RegistryValueSnapshot { kind: "binary", bytes_val: .Some(bytes.clone()) },
+    }
+}
+
+/// Recorded state for a newly created registry subkey (`kind = "reg_key"`).
+@derive(Eq, Show, std.Json)
+pub struct RegKeyRecord {
+    pub hive: str,
+    pub subkey: str,
+    pub sandbox_file: Option<str>,
+}
+
+/// Recorded state for a registry value write (`kind = "reg_value"`).
+@derive(Eq, Show, std.Json)
+pub struct RegValueRecord {
+    pub hive: str,
+    pub subkey: str,
+    pub name: str,
+    pub existed: bool,
+    pub prev_value: Option<RegistryValueSnapshot>,
+    pub sandbox_file: Option<str>,
+}
+
+/// Result of applying a single `SetRegistryValue`.
+@derive(Eq, Show)
+pub struct AppliedRegistryWrite {
+    pub created_keys: Vec<RegKeyRecord>,
+    pub value_record: RegValueRecord,
+}
+
+@derive(std.Json)
+priv struct VirtualRegistryStore {
+    keys: Map<str, Map<str, RegistryValueSnapshot>>,
+}
+
+/// Applies a registry value write (using sandbox `<registry_dir>/registry.json` when
+/// `use_live_windows` is `false`; live Windows registry is only supported on Windows).
+/// Validates the subkey path against traversal and blocked persistence namespaces.
+pub fn apply_registry_value(
+    hive: vaelget.manifest.RegistryHive,
+    subkey: str,
+    name: str,
+    value: vaelget.manifest.RegistryValueData,
+    overwrite: bool,
+    registry_dir: str,
+    use_live_windows: bool,
+) -> AppliedRegistryWrite needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let valid_subkey = vaelget.core.validate_registry_subkey(subkey)?
+    if use_live_windows {
+        fail unsupported_err("live Windows registry is only available on Windows")
+    }
+
+    let created_dirs: Vec<str> = []
+    ensure_root_dir(registry_dir, mut created_dirs)?
+    let store_path = std.path.join(registry_dir, "registry.json")
+    let store = load_virtual_registry(store_path)?
+    let hive_str = hive.as_str()
+
+    let created_keys: Vec<RegKeyRecord> = []
+    let segs = valid_subkey.split("\\")
+    let prefix = ""
+    for i in 0..segs.len() {
+        prefix = if i == 0 { segs[i].clone() } else { "$prefix\\${segs[i]}" }
+        let full_key = "$hive_str\\$prefix"
+        if !store.keys.contains(full_key) {
+            store.keys.insert(full_key, Map.new())
+            created_keys.push(RegKeyRecord {
+                hive: hive_str.clone(),
+                subkey: prefix.clone(),
+                sandbox_file: .Some(store_path.clone()),
+            })
+        }
+    }
+
+    let full_key = "$hive_str\\$valid_subkey"
+    let key_map = store.keys.lookup(full_key) ?? Map.new()
+    let prev_value = key_map.lookup(name)
+    if prev_value.is_some() && !overwrite {
+        fail installer_err("registry value $hive_str\\$valid_subkey\\$name already exists and overwrite=false")
+    }
+    let existed = prev_value.is_some()
+    key_map.insert(name.clone(), registry_value_to_snapshot(value))
+    store.keys.insert(full_key, key_map)
+    save_virtual_registry(store_path, store)?
+
+    AppliedRegistryWrite {
+        created_keys: created_keys,
+        value_record: RegValueRecord {
+            hive: hive_str,
+            subkey: valid_subkey,
+            name: name.clone(),
+            existed: existed,
+            prev_value: prev_value,
+            sandbox_file: .Some(store_path),
+        },
+    }
+}
+
+/// Restores or deletes a registry value from its [[RegValueRecord]].
+pub fn revert_registry_value(rec: RegValueRecord) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let .Some(file_str) = rec.sandbox_file else { return }
+    let exists = path_exists_quiet(file_str)
+    if !exists {
+        return
+    }
+    let store = load_virtual_registry(file_str)?
+    let full_key = "${rec.hive}\\${rec.subkey}"
+    if store.keys.lookup(full_key) is .Some(key_map) {
+        if rec.existed {
+            if rec.prev_value is .Some(prev) {
+                key_map.insert(rec.name.clone(), prev.clone())
+            }
+        } else {
+            let _ = key_map.remove(rec.name)
+        }
+        store.keys.insert(full_key, key_map)
+        save_virtual_registry(file_str, store)?
+    }
+}
+
+/// Deletes a newly created subkey ONLY if empty and childless.
+pub fn revert_registry_key(rec: RegKeyRecord) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let .Some(file_str) = rec.sandbox_file else { return }
+    let exists = path_exists_quiet(file_str)
+    if !exists {
+        return
+    }
+    let store = load_virtual_registry(file_str)?
+    let full_key = "${rec.hive}\\${rec.subkey}"
+    let child_prefix = "$full_key\\"
+    let has_children = false
+    for k in store.keys.keys_view() {
+        if k.starts_with(child_prefix) {
+            has_children = true
+            break
+        }
+    }
+    let has_values = match store.keys.lookup(full_key) {
+        .Some(m) => !m.is_empty(),
+        .None => false,
+    }
+    if !has_children && !has_values {
+        let _ = store.keys.remove(full_key)
+        save_virtual_registry(file_str, store)?
+    }
+}
+
+priv fn load_virtual_registry(path: str) -> VirtualRegistryStore needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let Ok(st) = (try std.sys.Fs.lstat(path)) else {
+        return VirtualRegistryStore { keys: Map.new() }
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail installer_err("refusing non-regular sandbox registry file: $path")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16_777_216) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let text = raw.to_str() catch {
+        std.Malformed {} => fail installer_err("corrupt sandbox registry.json: invalid UTF-8"),
+    }
+    std.json.decode<VirtualRegistryStore>(text) catch {
+        e => fail installer_err("corrupt sandbox registry.json: ${e.format()}"),
+    }
+}
+
+priv fn save_virtual_registry(path: str, store: VirtualRegistryStore) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let encoded = std.json.encode<VirtualRegistryStore>(store)
+    let _ = atomic_write_bytes(path, std.bytes.of_str(encoded).view_of(), false, true)?
+}

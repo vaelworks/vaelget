@@ -1,0 +1,176 @@
+namespace vaelget.env;
+
+// Project environment path resolution for the shared Vaelget store.
+
+/// Resolved binary and managed environment directories for a project scope.
+@derive(Eq, Show)
+pub struct ProjectEnvPaths {
+    /// Ordered `<vael_data_home>/installs/vpkg/<scope>/<name>/<version>/bin` directories to prepend to `PATH`.
+    pub bin_dirs: Vec<str>,
+    /// Managed environment directories (`<version_dir>/env`) for active project packages.
+    pub env_dirs: Vec<str>,
+}
+
+/// Returns empty [[ProjectEnvPaths]].
+pub fn ProjectEnvPaths.default() -> ProjectEnvPaths {
+    ProjectEnvPaths {
+        bin_dirs: [],
+        env_dirs: [],
+    }
+}
+
+/// Lexically normalizes a path (resolving `.`/`..` components) without
+/// touching the filesystem or following symlinks.
+pub fn normalize_lexical(path: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    std.path.normalize_in(std.path.host_flavor(), path)
+}
+
+/// Rejects `path` when it exists and is a symlink or reparse point.
+pub fn reject_symlink_component(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if is_symlink_or_reparse(st) {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing symlinked project environment directory $path",
+                }
+            }
+        },
+        .Err(err) => {
+            if err.kind != .NotFound {
+                fail vaelget.core.io_error(err)
+            }
+        },
+    }
+}
+
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    if !list.contains(item) {
+        list.push(item.clone())
+    }
+}
+
+/// Resolves active versioned `bin` and `env` directories for `InstallScope.Project`
+/// from explicit `versions` and `packages` slices (allowing both `MemoryJournal`
+/// and `StateStore` callers to share the exact same validation logic).
+pub fn resolve_project_env_paths_from_records(
+    versions: [vaelget.core.InstalledVersion],
+    packages: [vaelget.core.InstalledPackage],
+    os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> ProjectEnvPaths needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let scope = vaelget.core.InstallScope.Project
+    let flavor = std.path.host_flavor()
+    let bin_dirs: Vec<str> = []
+    let env_dirs: Vec<str> = []
+
+    // Trusted anchor for the full-ancestor walk: the sandbox root itself, or
+    // (outside a sandbox) the resolved vael data home.
+    let anchor = match sandbox_root {
+        .Some(root) => {
+            reject_symlink_component(root)?
+            root.clone()
+        },
+        .None => {
+            let vael_data_home = vaelget.config.PlatformRoots.vael_data_home(os, bases, .None)?
+            reject_symlink_component(vael_data_home)?
+            vael_data_home
+        },
+    }
+
+    for version in versions {
+        if version.scope != scope.as_str() || !version.active {
+            continue
+        }
+        let id = vaelget.core.PackageId.new(version.id)?
+        let expected = vaelget.config.PlatformRoots.version_dir_with_project(
+            scope,
+            os,
+            bases,
+            id,
+            version.version,
+            sandbox_root,
+            project_root,
+        )?
+        let versioned = vaelget.config.PlatformRoots.resolve_versioned_with_project(
+            scope,
+            os,
+            bases,
+            id,
+            version.version,
+            sandbox_root,
+            project_root,
+        )?
+        let expected_bin = versioned.get(.Bin)
+        let install_bin = std.path.join_in(flavor, version.install_dir, "bin")
+        let install_env = std.path.join_in(flavor, version.install_dir, "env")
+        if normalize_lexical(version.install_dir) != normalize_lexical(expected)
+            || (install_bin != expected_bin
+                && normalize_lexical(install_bin) != normalize_lexical(expected_bin))
+        {
+            let id_str = id.as_str()
+            let ver_str = version.version
+            fail vaelget.core.CoreError.Installer {
+                message: "journal install_dir for $id_str@$ver_str does not match canonical project slot",
+            }
+        }
+        verify_no_symlinks_from_anchor(anchor, version.install_dir)?
+        verify_no_symlinks_from_anchor(anchor, install_bin)?
+        verify_no_symlinks_from_anchor(anchor, install_env)?
+        push_unique_str(mut bin_dirs, install_bin)
+        push_unique_str(mut env_dirs, install_env)
+    }
+
+    for package in packages {
+        if package.scope != scope.as_str() {
+            continue
+        }
+        let id = vaelget.core.PackageId.new(package.id)?
+        let versioned = vaelget.config.PlatformRoots.resolve_versioned_with_project(
+            scope,
+            os,
+            bases,
+            id,
+            package.version,
+            sandbox_root,
+            project_root,
+        )?
+        let bin_dir = versioned.get(.Bin)
+        let env_dir = versioned.get(.Env)
+        verify_no_symlinks_from_anchor(anchor, bin_dir)?
+        verify_no_symlinks_from_anchor(anchor, env_dir)?
+        push_unique_str(mut bin_dirs, bin_dir)
+        push_unique_str(mut env_dirs, env_dir)
+    }
+
+    ProjectEnvPaths {
+        bin_dirs: bin_dirs,
+        env_dirs: env_dirs,
+    }
+}
+
+/// Resolves active versioned `bin` and `env` directories for `InstallScope.Project`
+/// from a [[vaelget.core.MemoryJournal]], matching Vaelget's shared
+/// `$VAEL_DATA_HOME` / `~/.local/share/vael/installs/vpkg/<scope>/<name>/<version>/` store layout.
+pub fn resolve_project_env_paths(
+    journal: vaelget.core.MemoryJournal,
+    os: vaelget.core.TargetOs,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> ProjectEnvPaths needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let versions = journal.list_versions(.None, .Some(.Project))
+    let packages = journal.list_installed(.Some(.Project))
+    resolve_project_env_paths_from_records(
+        versions.view_of(),
+        packages.view_of(),
+        os,
+        bases,
+        sandbox_root,
+        project_root,
+    )?
+}

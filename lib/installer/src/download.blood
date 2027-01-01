@@ -1,0 +1,373 @@
+namespace vaelget.installer;
+
+/// Maximum compressed download size (512 MiB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 536_870_912
+priv const MAX_HTTPS_REDIRECTS: u64 = 5
+
+/// Downloads (HTTPS with zero HTTP-downgrade redirects, or explicit `file://`),
+/// verifies mandatory SHA-256 (and optional BLAKE3) checksum BEFORE any extraction,
+/// and unpacks into `staging_dir`. Returns the verified SHA-256 hex digest.
+pub fn fetch_and_extract_external(
+    source: vaelget.manifest.ExternalSource,
+    staging_dir: str,
+    allow_file_urls: bool,
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    let empty: Vec<str> = []
+    fetch_and_extract_external_with_hosts(source, staging_dir, allow_file_urls, empty.view_of())?
+}
+
+/// Downloads and verifies an external upstream artifact using a [[vaelget.config.NetworkPolicy]].
+pub fn fetch_and_extract_external_with_policy(
+    source: vaelget.manifest.ExternalSource,
+    staging_dir: str,
+    allow_file_urls: bool,
+    policy: vaelget.config.NetworkPolicy,
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    fetch_and_extract_external_with_hosts(
+        source,
+        staging_dir,
+        allow_file_urls,
+        policy.allowed_external_hosts.view_of(),
+    )?
+}
+
+/// Downloads and verifies an external upstream artifact, optionally enforcing a hostname
+/// allowlist (`allowed_hosts`) on the initial URL and all HTTPS redirects.
+pub fn fetch_and_extract_external_with_hosts(
+    source: vaelget.manifest.ExternalSource,
+    staging_dir: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    let url = resolve_source_url(source)?
+    let bytes = download_to_bytes_bounded(url, allow_file_urls, allowed_hosts, MAX_DOWNLOAD_BYTES)?
+    verify_and_extract_external_bytes(source, url, bytes.view_of(), staging_dir)?
+}
+
+/// Fetches an external artifact through an active [[http.Client]] service (for tests
+/// with `http.Client.Stub` or callers supplying custom transport layers).
+pub fn fetch_and_extract_external_with_client(
+    source: vaelget.manifest.ExternalSource,
+    staging_dir: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+) -> str needs { std.sys.Fs, http.Client } fails { vaelget.core.CoreError } {
+    let url = resolve_source_url(source)?
+    let bytes = download_to_bytes_with_client(url, allow_file_urls, allowed_hosts, MAX_DOWNLOAD_BYTES)?
+    verify_and_extract_external_bytes(source, url, bytes.view_of(), staging_dir)?
+}
+
+/// Verifies mandatory SHA-256 (and optional BLAKE3) over exact in-memory bytes BEFORE
+/// unpacking into `staging_dir` (eliminating any TOCTOU gap).
+pub fn verify_and_extract_external_bytes(
+    source: vaelget.manifest.ExternalSource,
+    url: str,
+    bytes: [u8],
+    staging_dir: str,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let sha = vaelget.core.Checksum.sha256(source.sha256)?
+    sha.verify_bytes(bytes)?
+    if source.blake3 is .Some(b3_hex) {
+        let b3 = vaelget.core.Checksum.blake3(b3_hex)?
+        b3.verify_bytes(bytes)?
+    }
+
+    let created: Vec<str> = []
+    ensure_root_dir(staging_dir, mut created)?
+
+    match source.format {
+        .Raw => {
+            let name = derive_raw_filename(url)?
+            let rel = vaelget.core.validate_relative_path(name)?
+            let dummy: Vec<str> = []
+            let dest = resolve_contained_file(staging_dir, rel, mut dummy)?
+            let _ = atomic_write_bytes(dest, bytes, false, true)?
+        },
+        fmt => {
+            let budget = ExtractionBudget.default()
+            let opts = ExtractOptions {
+                strip_components: source.strip_components,
+                members: source.members.clone(),
+                allow_relative_symlinks: source.allow_relative_symlinks,
+                overwrite: true,
+            }
+            extract_archive_bytes_to_dir(bytes, fmt, staging_dir, opts, mut budget)?
+        },
+    }
+
+    if source.verify_bin is .Some(verify_bin) {
+        let rel = vaelget.core.validate_relative_path(verify_bin)?
+        let bin_path = std.path.join(staging_dir, rel)
+        let st = std.sys.Fs.lstat(bin_path) catch {
+            _ => fail archive_err("verify_bin \"$verify_bin\" missing after archive extraction"),
+        }
+        if is_symlink_or_reparse(st) || !(st.kind is .File) {
+            fail archive_err("verify_bin \"$verify_bin\" missing or not a regular file after archive extraction")
+        }
+    }
+
+    sha.hex()
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path` atomically.
+pub fn download_to_path(
+    url: str,
+    dest_path: str,
+    allow_file_urls: bool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    let empty: Vec<str> = []
+    download_to_path_with_hosts(url, dest_path, allow_file_urls, empty.view_of())?
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path` enforcing an optional hostname allowlist.
+pub fn download_to_path_with_hosts(
+    url: str,
+    dest_path: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    download_to_path_bounded(url, dest_path, allow_file_urls, allowed_hosts, MAX_DOWNLOAD_BYTES)?
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path` using a [[vaelget.config.NetworkPolicy]].
+pub fn download_to_path_with_policy(
+    url: str,
+    dest_path: str,
+    allow_file_urls: bool,
+    policy: vaelget.config.NetworkPolicy,
+    max_bytes: u64,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    download_to_path_bounded(url, dest_path, allow_file_urls, policy.allowed_external_hosts.view_of(), max_bytes)?
+}
+
+/// Downloads an `https://` or `file://` URL to `dest_path` atomically with a strict byte ceiling.
+pub fn download_to_path_bounded(
+    url: str,
+    dest_path: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+    max_bytes: u64,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    let bytes = download_to_bytes_bounded(url, allow_file_urls, allowed_hosts, max_bytes)?
+    let parent = std.path.parent(dest_path) catch {
+        NotFound {} => fail installer_err("destination has no parent: $dest_path"),
+    }
+    let created: Vec<str> = []
+    ensure_root_dir(parent, mut created)?
+    let _ = atomic_write_bytes(dest_path, bytes.view_of(), false, true)?
+}
+
+/// Downloads an `https://` or `file://` URL into memory over `http.Client.Host` with strict
+/// HTTPS-only redirect validation, host allowlist enforcement, and a hard byte cap.
+pub fn download_to_bytes_bounded(
+    url: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { vaelget.core.CoreError } {
+    if url.starts_with("file://") {
+        return read_file_url_bounded(url, allow_file_urls, max_bytes)?
+    }
+    validate_https_host(url, allowed_hosts)?
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+            download_https_with_client(url, allowed_hosts, max_bytes)?
+        }
+    }
+}
+
+/// Downloads an `https://` or `file://` URL into memory using the caller's active [[http.Client]].
+pub fn download_to_bytes_with_client(
+    url: str,
+    allow_file_urls: bool,
+    allowed_hosts: [str],
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { vaelget.core.CoreError } {
+    if url.starts_with("file://") {
+        return read_file_url_bounded(url, allow_file_urls, max_bytes)?
+    }
+    validate_https_host(url, allowed_hosts)?
+    download_https_with_client(url, allowed_hosts, max_bytes)?
+}
+
+priv fn read_file_url_bounded(
+    url: str,
+    allow_file_urls: bool,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !allow_file_urls {
+        fail installer_err("file:// source URLs are disabled by policy")
+    }
+    let raw_path = strip_prefix_or_self(url, "file://")
+    let path = if vaelget.core.TargetOs.current() == .Windows
+        && raw_path.len() >= 3
+        && raw_path.starts_with("/")
+        && raw_path.byte(2) == ':'
+    {
+        raw_path[1..raw_path.len()].clone()
+    } else {
+        raw_path
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail installer_err("refusing non-regular file:// artifact: $path")
+    }
+    if st.len > max_bytes {
+        fail archive_err("local artifact exceeds ${download_limit_label(max_bytes)} limit")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if raw.len() > max_bytes {
+        fail archive_err("local artifact exceeds ${download_limit_label(max_bytes)} limit")
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn download_https_with_client(
+    url: str,
+    allowed_hosts: [str],
+    max_bytes: u64,
+) -> Vec<u8> needs { http.Client } fails { vaelget.core.CoreError } {
+    let current = url.clone()
+    let timeout = http.ClientTimeout {
+        connect_ms: 30_000,
+        headers_ms: 60_000,
+        total_ms: 600_000,
+        idle_ms: 60_000,
+    }
+    for hop in 0..=MAX_HTTPS_REDIRECTS {
+        validate_https_host(current, allowed_hosts)?
+        let req = http.ClientRequest.get(current)
+            .with_timeout(timeout)
+            .with_max_response_bytes(max_bytes)
+        let resp = http.Client.execute(req) catch {
+            err => fail installer_err("HTTPS download failed for $current: ${err.describe()}"),
+        }
+        if resp.status >= 300 && resp.status < 400 {
+            if hop == MAX_HTTPS_REDIRECTS {
+                fail installer_err("too many HTTPS redirects while downloading artifact")
+            }
+            let .Some(location) = resp.header("location") else {
+                fail installer_err("redirect response missing Location header")
+            }
+            let next_url = resolve_redirect_url(current, location)?
+            validate_https_host(next_url, allowed_hosts)?
+            current = next_url
+            continue
+        }
+        if !resp.is_ok() {
+            fail installer_err("HTTPS download failed for $current: HTTP status ${resp.status}")
+        }
+        if resp.body.len() > max_bytes {
+            fail archive_err("download exceeds ${download_limit_label(max_bytes)} limit")
+        }
+        return resp.body
+    }
+    fail installer_err("HTTPS redirect loop exceeded limit")
+}
+
+priv fn resolve_redirect_url(base_url: str, location: str) -> str fails { vaelget.core.CoreError } {
+    if location.contains("://") {
+        return location.clone()
+    }
+    let base = http.parse_url(base_url) catch {
+        _ => fail installer_err("invalid base URL during redirect: $base_url"),
+    }
+    let next = http.resolve_location(base, location) catch {
+        _ => fail installer_err("invalid redirect Location header: $location"),
+    }
+    http.url_text(next)
+}
+
+priv fn download_limit_label(max_bytes: u64) -> str {
+    if max_bytes == MAX_DOWNLOAD_BYTES {
+        "512 MiB"
+    } else {
+        "$max_bytes bytes"
+    }
+}
+
+/// Validates that `url` uses `https://` without embedded credentials and matches
+/// `allowed_hosts` when non-empty (exact host or subdomain match).
+pub fn validate_https_host(url: str, allowed_hosts: [str]) fails { vaelget.core.CoreError } {
+    let .Some(rest) = strip_prefix_opt(url, "https://") else {
+        fail installer_err("refusing non-HTTPS download URL: $url")
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end]
+    if authority.is_empty() || authority.contains("@") {
+        fail installer_err("download URL must specify a host without embedded credentials: $url")
+    }
+    let host = if authority.starts_with("[") {
+        let end = authority.find("]") catch {
+            NotFound {} => fail installer_err("invalid IPv6 host in download URL: $url"),
+        }
+        ascii_lower(authority[1..end].clone())
+    } else {
+        let colon = match try authority.find(":") {
+            .Ok(idx) => idx,
+            .Err(_) => authority.len(),
+        }
+        trim_trailing_byte(ascii_lower(authority[0..colon].clone()), '.')
+    }
+    if host.is_empty() {
+        fail installer_err("download URL has empty hostname: $url")
+    }
+    if !allowed_hosts.is_empty() {
+        let permitted = false
+        for allowed in allowed_hosts {
+            let pat = trim_trailing_byte(ascii_lower(allowed.trim()), '.')
+            if !pat.is_empty() && (host == pat || host.ends_with(".$pat")) {
+                permitted = true
+                break
+            }
+        }
+        if !permitted {
+            fail installer_err("external download host `$host` is not permitted by network.allowed_external_hosts")
+        }
+    }
+}
+
+priv fn resolve_source_url(source: vaelget.manifest.ExternalSource) -> str fails { vaelget.core.CoreError } {
+    if source.url is .Some(url) {
+        return url.clone()
+    }
+    if source.github is .Some(gh) {
+        return "https://github.com/${gh.repo}/releases/download/${gh.tag}/${gh.asset}"
+    }
+    fail vaelget.core.CoreError.Manifest {
+        message: "external source missing url and github fields",
+    }
+}
+
+priv fn derive_raw_filename(url: str) -> str fails { vaelget.core.CoreError } {
+    let no_frag = match try url.find("#") {
+        .Ok(i) => url[0..i].clone(),
+        .Err(_) => url.clone(),
+    }
+    let no_query = match try no_frag.find("?") {
+        .Ok(i) => no_frag[0..i].clone(),
+        .Err(_) => no_frag.clone(),
+    }
+    let slash: Option<u64> = .None
+    for i in 0..no_query.len() {
+        if no_query.byte(i) == '/' {
+            slash = .Some(i)
+        }
+    }
+    let candidate = match slash {
+        .Some(idx) if idx + 1 < no_query.len() => no_query[idx + 1..no_query.len()].clone(),
+        _ => "artifact.bin",
+    }
+    vaelget.core.validate_filename(candidate)?
+}

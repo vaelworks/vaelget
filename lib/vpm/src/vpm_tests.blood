@@ -1,0 +1,669 @@
+namespace vaelget.vpm;
+
+priv struct CapturedIo {
+    pub stdout: str,
+    pub stderr: str,
+}
+
+priv layer MockCliOutput(
+    state: view std.sync.Shared<std.sync.Mutex<CapturedIo>>,
+): CliOutput {
+    fn write_stdout(text: str) {
+        std.sync.Shared.with_mutex(state, { mut io =>
+            io.stdout.push(text)
+        })
+    }
+
+    fn write_stderr(text: str) {
+        std.sync.Shared.with_mutex(state, { mut io =>
+            io.stderr.push(text)
+        })
+    }
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv layer MockEnv(vars: Vec<(str, str)>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        for pair in vars {
+            if pair.0 == name {
+                return .Some(pair.1.clone())
+            }
+        }
+        .None
+    }
+
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        for pair in vars {
+            if pair.0 == name {
+                return .Some(str_to_bytes(pair.1))
+            }
+        }
+        .None
+    }
+
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        for pair in vars {
+            out.push(std.sys.EnvEntryBytes {
+                key: str_to_bytes(pair.0),
+                value: str_to_bytes(pair.1),
+            })
+        }
+        out
+    }
+
+    fn arg(_i: u64) -> Option<str> {
+        .None
+    }
+
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> {
+        .None
+    }
+
+    fn hostname() -> str fails { std.sys.IoError } {
+        "test-host"
+    }
+}
+
+priv layer DenyProcessRunner: vaelget.ospm.ProcessRunner {
+    fn capture(_inv: vaelget.ospm.Invocation, _delegation_hop: Option<str>) -> vaelget.ospm.CommandOutput fails { vaelget.ospm.ProcessError } {
+        fail vaelget.ospm.ProcessError.new(.Io, "process execution unexpected in unit test")
+    }
+}
+
+priv struct RecordedInvocation {
+    pub inv: vaelget.ospm.Invocation,
+    pub delegation_hop: Option<str>,
+}
+
+priv layer RecordingProcessRunner(
+    log: view std.sync.Shared<std.sync.Mutex<Vec<RecordedInvocation>>>,
+    stdout: str,
+    exit_code: i32,
+): vaelget.ospm.ProcessRunner {
+    fn capture(inv: vaelget.ospm.Invocation, delegation_hop: Option<str>) -> vaelget.ospm.CommandOutput fails { vaelget.ospm.ProcessError } {
+        std.sync.Shared.with_mutex(log, { mut entries =>
+            entries.push(RecordedInvocation {
+                inv: inv.clone(),
+                delegation_hop: delegation_hop.clone(),
+            })
+        })
+        vaelget.ospm.CommandOutput.new(exit_code, stdout, "")
+    }
+}
+
+priv fn run_captured(
+    args: Vec<str>,
+    env_vars: Vec<(str, str)>,
+    allowed_bins: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Fs } {
+    let io_state = std.sync.Shared.new_mutex(CapturedIo { stdout: "", stderr: "" })
+    let code = provide {
+        MockEnv(env_vars),
+        vaelget.ospm.ExecutableProbe.AllowList(allowed_bins),
+        DenyProcessRunner,
+        vaelget.ospm.HttpTransport.Denied,
+        MockCliOutput(io_state),
+    } {
+        run_cli_with_services(args)
+    }
+    let snap = std.sync.Shared.with_mutex(io_state, { mut io =>
+        CapturedIo { stdout: io.stdout.clone(), stderr: io.stderr.clone() }
+    })
+    std.sync.Shared.release_mutex(move io_state)
+    (code, snap.stdout, snap.stderr)
+}
+
+priv fn run_with_process_mock(
+    args: Vec<str>,
+    env_vars: Vec<(str, str)>,
+    allowed_bins: Vec<str>,
+    mock_stdout: str,
+    mock_code: i32,
+) -> (u8, str, str, Vec<RecordedInvocation>) needs { std.sys.Fs } {
+    let io_state = std.sync.Shared.new_mutex(CapturedIo { stdout: "", stderr: "" })
+    let log_state = std.sync.Shared.new_mutex(Vec.new<RecordedInvocation>())
+    let code = provide {
+        MockEnv(env_vars),
+        vaelget.ospm.ExecutableProbe.AllowList(allowed_bins),
+        RecordingProcessRunner(log_state, mock_stdout, mock_code),
+        vaelget.ospm.HttpTransport.Denied,
+        MockCliOutput(io_state),
+    } {
+        run_cli_with_services(args)
+    }
+    let snap = std.sync.Shared.with_mutex(io_state, { mut io =>
+        CapturedIo { stdout: io.stdout.clone(), stderr: io.stderr.clone() }
+    })
+    let calls = std.sync.Shared.with_mutex(log_state, { mut entries =>
+        entries.clone()
+    })
+    std.sync.Shared.release_mutex(move io_state)
+    std.sync.Shared.release_mutex(move log_state)
+    (code, snap.stdout, snap.stderr, calls)
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) catch {
+        NotFound {} => "",
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn extract_digest(stdout: str) -> str {
+    for line in stdout.lines() {
+        if line.starts_with("plan digest: ") {
+            return line[13..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+test "version and help flags emit expected text and hide completion and self" {
+    provide { std.sys.Host } {
+    let (v_code, v_out, v_err) = run_captured(["--version"], [], ["apt-get"])
+    assert(v_code == 0)
+    assert(v_out == "vpm 0.0.0-alpha.0\n")
+    assert(v_err.is_empty())
+
+    let (vs_code, vs_out, vs_err) = run_captured(["-V"], [], ["apt-get"])
+    assert(vs_code == 0)
+    assert(vs_out == "vpm 0.0.0-alpha.0\n")
+    assert(vs_err.is_empty())
+
+    let (h_code, h_out, h_err) = run_captured(["--help"], [], ["apt-get"])
+    assert(h_code == 0)
+    assert(h_err.is_empty())
+    assert(h_out.contains("Usage: vpm"))
+    assert(h_out.contains("install"))
+    assert(h_out.contains("uninstall"))
+    assert(h_out.contains("upgrade"))
+    assert(h_out.contains("search"))
+    assert(h_out.contains("list"))
+    assert(h_out.contains("info"))
+    assert(h_out.contains("providers"))
+    assert(h_out.contains("refresh"))
+    assert(h_out.contains("pin"))
+    assert(h_out.contains("unpin"))
+    assert(h_out.contains("pins"))
+    assert(h_out.contains("source"))
+    assert(h_out.contains("bundle"))
+    assert(h_out.contains("doctor"))
+    assert(!h_out.contains("completion"))
+    assert(!h_out.contains("shell"))
+    assert(!h_out.contains("  self"))
+    assert(!h_out.contains("\x1b"))
+
+    let (hs_code, hs_out, _) = run_captured(["-h"], [], [])
+    assert(hs_code == 0)
+    assert(hs_out == h_out)
+
+    let (sub_code, sub_out, _) = run_captured(["install", "--help"], [], [])
+    assert(sub_code == 0)
+    assert(sub_out.contains("Usage: vpm install"))
+    }
+}
+
+test "providers and drivers alias emit expected json and table" {
+    provide { std.sys.Host } {
+    let (code, out, err) = run_captured(["providers", "--json"], [], ["apt-get", "cargo"])
+    assert(code == 0)
+    assert(err.is_empty())
+    assert(out.contains("\"id\": \"apt\""))
+    assert(out.contains("\"id\": \"winget\""))
+    assert(out.contains("\"id\": \"chocolatey\""))
+    assert(out.contains("\"available\": true"))
+    assert(out.contains("\"executable\": \"apt-get\""))
+
+    let (acode, aout, _) = run_captured(["drivers"], [], ["apt-get"])
+    assert(acode == 0)
+    assert(aout.contains("apt"))
+    assert(aout.contains("exe=apt-get"))
+    assert(aout.contains("available=true"))
+    }
+}
+
+test "dry-run covers install, uninstall, upgrade, search, list, info, refresh and aliases" {
+    provide { std.sys.Host } {
+    let (i_code, i_out, _) = run_captured(["-D", "apt", "install", "curl", "--dry-run"], [], [])
+    assert(i_code == 0)
+    assert(i_out.contains("[dry-run] apt-get install -y -- curl"))
+
+    let (i_alias_code, i_alias_out, _) = run_captured(["-D", "apt", "i", "jq@1.7", "--dry-run"], [], [])
+    assert(i_alias_code == 0)
+    assert(i_alias_out.contains("apt-get install -y -- jq=1.7"))
+
+    let (add_code, add_out, _) = run_captured(["-D", "apt", "add", "git", "--dry-run"], [], [])
+    assert(add_code == 0)
+    assert(add_out.contains("apt-get install -y -- git"))
+
+    let (rm_code, rm_out, _) = run_captured(["-D", "apt", "uninstall", "curl", "--dry-run"], [], [])
+    assert(rm_code == 0)
+    assert(rm_out.contains("apt-get remove -y -- curl"))
+
+    let (rm_alias_code, rm_alias_out, _) = run_captured(["-D", "apt", "rm", "curl", "--dry-run"], [], [])
+    assert(rm_alias_code == 0)
+    assert(rm_alias_out.contains("apt-get remove -y -- curl"))
+
+    let (up_code, up_out, _) = run_captured(["-D", "choco", "upgrade", "curl", "--dry-run", "--json"], [], [])
+    assert(up_code == 0)
+    assert(up_out.contains("\"program\": \"choco\""))
+    assert(up_out.contains("\"upgrade\""))
+    assert(up_out.contains("\"curl\""))
+
+    let (up_alias_code, up_alias_out, _) = run_captured(["-D", "apt", "update", "jq", "--dry-run"], [], [])
+    assert(up_alias_code == 0)
+    assert(up_alias_out.contains("apt-get install --only-upgrade -y -- jq"))
+
+    let (s_code, s_out, _) = run_captured(["-D", "apt", "search", "ripgrep", "--dry-run"], [], [])
+    assert(s_code == 0)
+    assert(s_out.contains("apt-cache search -- ripgrep"))
+
+    let (f_code, f_out, _) = run_captured(["-D", "apt", "find", "winget:ripgrep", "--dry-run"], [], [])
+    assert(f_code == 0)
+    assert(f_out.contains("apt-cache search -- ripgrep"))
+
+    let (l_code, l_out, _) = run_captured(["-D", "chocolatey", "list", "--dry-run"], [], [])
+    assert(l_code == 0)
+    assert(l_out.contains("choco list"))
+    assert(!l_out.contains("--local-only"))
+
+    let (ls_code, ls_out, _) = run_captured(["-D", "apt", "ls", "--dry-run"], [], [])
+    assert(ls_code == 0)
+    assert(ls_out.contains("dpkg-query"))
+
+    let (info_w_code, info_w_out, _) = run_captured(["-D", "winget", "info", "jqlang.jq", "--dry-run"], [], [])
+    assert(info_w_code == 0)
+    assert(info_w_out.contains("[dry-run] winget show"))
+    assert(info_w_out.contains("jqlang.jq"))
+
+    let (show_a_code, show_a_out, _) = run_captured(["-D", "apt", "show", "jq@1.7", "--dry-run"], [], [])
+    assert(show_a_code == 0)
+    assert(show_a_out.contains("provider: apt"))
+    assert(show_a_out.contains("package: jq"))
+    assert(show_a_out.contains("exact_version: 1.7"))
+
+    let (show_j_code, show_j_out, _) = run_captured(["-D", "apt", "info", "jq@1.7", "--dry-run", "--json"], [], [])
+    assert(show_j_code == 0)
+    assert(show_j_out.contains("\"provider\": \"apt\""))
+    assert(show_j_out.contains("\"exact_version\": \"1.7\""))
+
+    let (ref_code, ref_out, _) = run_captured(["-D", "apt", "refresh", "--dry-run"], [], [])
+    assert(ref_code == 0)
+    assert(ref_out.contains("apt-get update"))
+
+    let (sync_code, sync_out, _) = run_captured(["-D", "apt", "sync", "--dry-run"], [], [])
+    assert(sync_code == 0)
+    assert(sync_out.contains("apt-get update"))
+
+    let (fp_code, fp_out, _) = run_captured(
+        ["--scope", "machine", "-D", "flatpak", "install", "org.mozilla.firefox", "--dry-run"],
+        [],
+        [],
+    )
+    assert(fp_code == 0)
+    assert(fp_out.contains("--system"))
+    assert(fp_out.contains("--noninteractive"))
+
+    let (aur_code, _, aur_err) = run_captured(["-D", "aur", "install", "yay-bin"], [], [])
+    assert(aur_code == 1)
+    assert(!aur_err.is_empty())
+    }
+}
+
+test "driver and winget store precedence follow specification" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("vpm-prec-")?
+    let root = tmp.path()
+    defer {
+        let _ = try tmp.close()
+    }
+    let cfg_path = std.path.join(std.path.join(root, "user"), "config.toml")
+
+    // 1. Host default provider when nothing else is configured.
+    let (def_code, def_out, def_err) = run_captured(
+        ["--root", root.clone(), "--dry-run", "install", "jq"],
+        [],
+        ["apt-get"],
+    )
+    assert(def_code == 0)
+    assert(def_err.is_empty())
+    assert(def_out.contains("apt-get install"))
+
+    // 2. config.toml [vpm].default_driver and winget_store apply when env/flags absent.
+    write_text_file(
+        cfg_path,
+        "version = 1\n[vpm]\ndefault_driver = \"winget\"\nwinget_store = \"msstore\"\n",
+    )?
+    let (cfg_code, cfg_out, _) = run_captured(
+        ["--root", root.clone(), "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(cfg_code == 0)
+    assert(cfg_out.contains("winget install"))
+    assert(cfg_out.contains("--source msstore"))
+
+    // 3. --winget-store overrides config.toml, and "*" / "all" omit --source.
+    let (cli_st_code, cli_st_out, _) = run_captured(
+        ["--root", root.clone(), "--winget-store", "winget", "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(cli_st_code == 0)
+    assert(cli_st_out.contains("--source winget"))
+
+    let (all_code, all_out, _) = run_captured(
+        ["--root", root.clone(), "--winget-store", "all", "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(all_code == 0)
+    assert(!all_out.contains("--source"))
+
+    let (star_code, star_out, _) = run_captured(
+        ["--root", root.clone(), "--winget-store=*", "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(star_code == 0)
+    assert(!star_out.contains("--source"))
+
+    // 4. VPM_DRIVER env overrides config.toml.
+    let (env_code, env_out, _) = run_captured(
+        ["--root", root.clone(), "--dry-run", "install", "curl"],
+        [("VPM_DRIVER", "apt")],
+        [],
+    )
+    assert(env_code == 0)
+    assert(env_out.contains("apt-get install"))
+
+    // 5. <driver>: target prefix overrides VPM_DRIVER.
+    let (pfx_code, pfx_out, _) = run_captured(
+        ["--root", root.clone(), "--dry-run", "install", "apt:curl"],
+        [("VPM_DRIVER", "winget")],
+        [],
+    )
+    assert(pfx_code == 0)
+    assert(pfx_out.contains("apt-get install"))
+
+    // 6. -D/--driver overrides <driver>: target prefix and VPM_DRIVER.
+    let (flag_code, flag_out, _) = run_captured(
+        ["--root", root.clone(), "-D", "apt", "--dry-run", "install", "winget:curl"],
+        [("VPM_DRIVER", "winget")],
+        [],
+    )
+    assert(flag_code == 0)
+    assert(flag_out.contains("apt-get install"))
+
+    // 7. Default winget store is "winget" when neither flag, env, nor config sets one.
+    let empty_root = std.path.join(root, "empty")
+    let (dflt_w_code, dflt_w_out, _) = run_captured(
+        ["--root", empty_root.clone(), "-D", "winget", "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(dflt_w_code == 0)
+    assert(dflt_w_out.contains("--source winget"))
+
+    // 8. Invalid winget store and invalid VPM_DRIVER fail closed.
+    let (bad_s_code, _, bad_s_err) = run_captured(
+        ["--root", empty_root.clone(), "-D", "winget", "--winget-store", "--evil", "--dry-run", "install", "jqlang.jq"],
+        [],
+        [],
+    )
+    assert(bad_s_code == 1)
+    assert(bad_s_err.contains("winget store"))
+
+    let (bad_d_code, _, _) = run_captured(
+        ["--root", empty_root.clone(), "--dry-run", "install", "jq"],
+        [("VPM_DRIVER", "--evil")],
+        [],
+    )
+    assert(bad_d_code == 1)
+    }
+}
+
+test "pin, unpin, pins, source, and bundle state persist in sandbox root" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("vpm-state-")?
+    let root = tmp.path()
+    defer {
+        let _ = try tmp.close()
+    }
+
+    // Sources CRUD (via `source` and `sources` alias).
+    let (sa_code, sa_out, _) = run_captured(
+        ["--root", root.clone(), "source", "add", "apt", "debian", "https://deb.debian.org"],
+        [],
+        [],
+    )
+    assert(sa_code == 0)
+    assert(sa_out.contains("saved source apt:debian"))
+
+    let (sl_code, sl_out, _) = run_captured(["--root", root.clone(), "source", "list"], [], [])
+    assert(sl_code == 0)
+    assert(sl_out.contains("apt:debian [user] -> https://deb.debian.org"))
+
+    let (slj_code, slj_out, _) = run_captured(["--root", root.clone(), "sources", "list", "--json"], [], [])
+    assert(slj_code == 0)
+    assert(slj_out.contains("\"name\": \"debian\""))
+
+    let (sr_code, sr_out, _) = run_captured(["--root", root.clone(), "source", "remove", "apt", "debian"], [], [])
+    assert(sr_code == 0)
+    assert(sr_out.contains("removed source apt:debian"))
+
+    let (sl2_code, sl2_out, _) = run_captured(["--root", root.clone(), "source", "list"], [], [])
+    assert(sl2_code == 0)
+    assert(sl2_out.is_empty())
+
+    // Pins CRUD (via `pin`, `pins`, `unpin`, and `pins add`/`pins remove`).
+    let (pa_code, pa_out, _) = run_captured(
+        ["--root", root.clone(), "pin", "winget:BurntSushi.ripgrep.MSVC", "14.1.0"],
+        [],
+        [],
+    )
+    assert(pa_code == 0)
+    assert(pa_out.contains("pinned winget:BurntSushi.ripgrep.MSVC = 14.1.0"))
+
+    let (pl_code, pl_out, _) = run_captured(["--root", root.clone(), "pins"], [], [])
+    assert(pl_code == 0)
+    assert(pl_out.contains("winget:BurntSushi.ripgrep.MSVC = 14.1.0"))
+
+    let (plj_code, plj_out, _) = run_captured(["--root", root.clone(), "pins", "list", "--json"], [], [])
+    assert(plj_code == 0)
+    assert(plj_out.contains("\"version\": \"14.1.0\""))
+
+    let (pu_code, pu_out, _) = run_captured(
+        ["--root", root.clone(), "unpin", "winget:BurntSushi.ripgrep.MSVC"],
+        [],
+        [],
+    )
+    assert(pu_code == 0)
+    assert(pu_out.contains("unpinned winget:BurntSushi.ripgrep.MSVC"))
+
+    let (pl2_code, pl2_out, _) = run_captured(["--root", root.clone(), "pins"], [], [])
+    assert(pl2_code == 0)
+    assert(pl2_out.is_empty())
+
+    // Bundle validate, plan, and apply --dry-run (digest and file).
+    let bundle_path = std.path.join(root, "bundle.toml")
+    write_text_file(
+        bundle_path,
+        "version = 1\n[tools.jq]\nprovider = \"apt\"\npackage = \"jq\"\nversion = \"1.7\"\n[pins]\njq = \"1.7\"\n",
+    )?
+    let (bv_code, bv_out, bv_err) = run_captured(["bundle", "validate", bundle_path.clone()], [], [])
+    assert(bv_code == 0)
+    assert(bv_err.is_empty())
+    assert(bv_out.contains("valid bundle v1: 1 tools"))
+
+    let (bvj_code, bvj_out, _) = run_captured(["bundle", "validate", bundle_path.clone(), "--json"], [], [])
+    assert(bvj_code == 0)
+    assert(bvj_out.contains("\"valid\": true"))
+
+    let (bp_code, bp_out, _) = run_captured(["--root", root.clone(), "bundle", "plan", bundle_path.clone()], [], [])
+    assert(bp_code == 0)
+    let digest = extract_digest(bp_out)
+    assert(digest.len() == 64)
+    assert(bp_out.contains("apt-get install -y -- jq=1.7"))
+
+    let (ba_code, ba_out, _) = run_captured(["--root", root.clone(), "bundle", "apply", digest, "--dry-run"], [], [])
+    assert(ba_code == 0)
+    assert(ba_out.contains("[dry-run] apt-get install -y -- jq=1.7"))
+
+    let (baf_code, baf_out, _) = run_captured(["--root", root.clone(), "bundle", "apply", bundle_path.clone(), "--dry-run"], [], [])
+    assert(baf_code == 0)
+    assert(baf_out.contains("[dry-run] apt-get install -y -- jq=1.7"))
+
+    // Top-level plan + apply --dry-run parity.
+    let (tp_code, tp_out, _) = run_captured(["--root", root.clone(), "plan", "install", "apt:curl"], [], [])
+    assert(tp_code == 0)
+    let curl_digest = extract_digest(tp_out)
+    assert(curl_digest.len() == 64)
+
+    let (ta_code, ta_out, _) = run_captured(["--root", root.clone(), "apply", curl_digest, "--dry-run"], [], [])
+    assert(ta_code == 0)
+    assert(ta_out.contains("apt-get install -y -- curl"))
+
+    // Invalid bundle fails closed.
+    let bad_bundle = std.path.join(root, "bad.toml")
+    write_text_file(bad_bundle, "version = 99\nunknown_key = true\n")?
+    let (bad_bv_code, _, bad_bv_err) = run_captured(["bundle", "validate", bad_bundle], [], [])
+    assert(bad_bv_code == 1)
+    assert(!bad_bv_err.is_empty())
+
+    let bad_ext = std.path.join(root, "bundle.txt")
+    write_text_file(bad_ext, "version = 1\n")?
+    let (ext_code, _, ext_err) = run_captured(["bundle", "validate", bad_ext], [], [])
+    assert(ext_code == 1)
+    assert(ext_err.contains("toml"))
+
+    // Neoenv config check parity.
+    let neoenv = std.path.join(root, "neoenv.toml")
+    write_text_file(
+        neoenv,
+        "format_version = 1\n[[tools]]\nid = \"demo\"\nversion = \"v1.2.3\"\nprovider = \"github-release\"\nbinaries = [\"demo\"]\n[tools.github_release]\nrepository = \"owner/demo\"\nasset = \"demo-{os}-{arch}.tar.gz\"\n",
+    )?
+    let (ne_code, ne_out, _) = run_captured(["config", "check-neoenv", neoenv], [], [])
+    assert(ne_code == 0)
+    assert(ne_out.contains("valid Neoenv tool profile: 1 tools"))
+    }
+}
+
+test "invalid flags, arguments, paths, delegation loops, and self return errors" {
+    provide { std.sys.Host } {
+    let (empty_code, _, empty_err) = run_captured([], [], [])
+    assert(empty_code == 2)
+    assert(empty_err.contains("missing subcommand"))
+
+    let (unk_flag_code, _, unk_flag_err) = run_captured(["--bogus"], [], [])
+    assert(unk_flag_code == 2)
+    assert(unk_flag_err.contains("unexpected argument"))
+
+    let (miss_val_code, _, miss_val_err) = run_captured(["--driver"], [], [])
+    assert(miss_val_code == 2)
+    assert(miss_val_err.contains("missing value"))
+
+    let (bad_scope_code, _, bad_scope_err) = run_captured(["--scope", "galaxy", "list"], [], [])
+    assert(bad_scope_code == 2)
+    assert(bad_scope_err.contains("install scope"))
+
+    let (miss_arg_code, _, _) = run_captured(["install"], [], [])
+    assert(miss_arg_code == 2)
+
+    let (extra_arg_code, _, _) = run_captured(["providers", "extra"], [], [])
+    assert(extra_arg_code == 2)
+
+    let (miss_src_code, _, _) = run_captured(["source"], [], [])
+    assert(miss_src_code == 2)
+
+    let (miss_bun_code, _, _) = run_captured(["bundle"], [], [])
+    assert(miss_bun_code == 2)
+
+    let (self_code, _, self_err) = run_captured(["self", "update"], [], [])
+    assert(self_code == 2)
+    assert(self_err.contains("unrecognized subcommand 'self'"))
+
+    let (dir_drv_code, _, dir_drv_err) = run_captured(["-D", "/tmp/dir", "list"], [], [])
+    assert(dir_drv_code == 1)
+    assert(dir_drv_err.contains("provider ID"))
+
+    // Delegation loop fails closed before running vget.
+    let (loop_code, _, loop_err, calls) = run_with_process_mock(
+        ["--dry-run", "install", "vget:acme/tool"],
+        [("VAELGET_DELEGATION_CHAIN", "vpm:vget:install:acme/tool")],
+        [],
+        "",
+        0,
+    )
+    assert(loop_code == 1)
+    assert(loop_err.contains("delegation loop"))
+    assert(calls.is_empty())
+
+    // Live execution through mock ProcessRunner forwards invocation and outputs JSON.
+    let (exec_code, exec_out, exec_err, exec_calls) = run_with_process_mock(
+        ["-D", "apt", "--json", "install", "curl"],
+        [],
+        [],
+        "installed curl\n",
+        0,
+    )
+    assert(exec_code == 0)
+    assert(exec_err.is_empty())
+    assert(exec_out.contains("\"provider\": \"apt\""))
+    assert(exec_out.contains("installed curl"))
+    assert(exec_calls.len() == 1)
+    assert(exec_calls[0].inv.program == "apt-get")
+    }
+}
+
+test "doctor reports healthy and unhealthy states and completions omit self" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("vpm-doc-")?
+    let root = tmp.path()
+    defer {
+        let _ = try tmp.close()
+    }
+
+    let (ok_code, ok_out, _) = run_captured(
+        ["--root", root.clone(), "dr", "--json"],
+        [("VPM_DRIVER", "brew")],
+        ["brew"],
+    )
+    assert(ok_code == 0)
+    assert(ok_out.contains("\"healthy\": true"))
+    assert(ok_out.contains("\"resolved\": \"brew\""))
+
+    let (bad_code, bad_out, _) = run_captured(
+        ["--root", root.clone(), "doctor"],
+        [("VPM_DRIVER", "brew")],
+        [],
+    )
+    assert(bad_code == 1)
+    assert(bad_out.contains("status: unhealthy"))
+
+    let (comp_code, comp_out, _) = run_captured(["shell", "completions", "zsh"], [], [])
+    assert(comp_code == 0)
+    assert(comp_out.contains("#compdef vpm"))
+    assert(!comp_out.contains(" self "))
+
+    // Smoke-test direct run_cli wiring with Stdio.Capture.
+    let direct_code = provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let c = run_cli(["--version"])
+            assert(std.sys.Stdio.Capture.stdout_text()? == "vpm 0.0.0-alpha.0\n")
+            c
+        }
+    }
+    assert(direct_code == 0)
+    }
+}

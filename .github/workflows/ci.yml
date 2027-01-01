@@ -1,0 +1,212 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+
+jobs:
+  quality:
+    name: Quality (Blood v0.0.28)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Install pinned Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version | tee "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.28([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Run quality gates and build binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x eng/ci.sh
+          ./eng/ci.sh --build
+
+      - name: Smoke-test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/vget --version
+          ./dist/vpm --version
+          ./dist/vget validate examples/machine-dsc/vaelenv.yaml --section packages
+
+      - name: Check Unix installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck install.sh
+          fi
+          VAELGET_VERSION=0.0.0-alpha.0 bash install.sh --check
+          bash install.sh --self-test
+
+  cross-build:
+    name: Cross-build (${{ matrix.slug }})
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64-glibc
+            vget_entry: vaelget.vget.main
+          - slug: linux-amd64-musl
+            vget_entry: vaelget.vget_pure.main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SLUG: ${{ matrix.slug }}
+      VGET_ENTRY: ${{ matrix.vget_entry }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install clang and LLVM tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils
+
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/vaelget-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelget-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
+          fi
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+
+      - name: Install pinned Blood v0.0.28
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+            -o "$RUNNER_TEMP/${archive}"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/${archive}" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/blood-bin"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/blood-bin"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Cross-build and smoke-test vget and vpm (${{ matrix.slug }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x eng/build-target.sh
+          ./eng/build-target.sh "$SLUG" "$VGET_ENTRY" "$RUNNER_TEMP/vget"
+          ./eng/build-target.sh "$SLUG" vaelget.vpm.main "$RUNNER_TEMP/vpm"
+          chmod +x "$RUNNER_TEMP/vget" "$RUNNER_TEMP/vpm"
+          "$RUNNER_TEMP/vget" --version
+          "$RUNNER_TEMP/vpm" --version
+          "$RUNNER_TEMP/vget" validate examples/machine-dsc/vaelenv.yaml --section packages
+
+  windows-installer:
+    name: Check Windows installer
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check install.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPath = (Resolve-Path 'install.ps1').Path
+          $env:INSTALL_PS1_PATH = $scriptPath
+          $env:VAELGET_VERSION = '0.0.0-alpha.0'
+          $parseCmd = '$errors = $null; $tokens = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:INSTALL_PS1_PATH, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { foreach ($e in $errors) { Write-Error ($e.Extent.StartLineNumber.ToString() + ":" + $e.Extent.StartColumnNumber.ToString() + " " + $e.Message) }; exit 1 }'
+          foreach ($shell in @('powershell.exe', 'pwsh')) {
+            Write-Host "Checking install.ps1 with $shell"
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $parseCmd
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed to parse install.ps1" }
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -Check
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed install.ps1 -Check" }
+            & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -SelfTest
+            if ($LASTEXITCODE -ne 0) { throw "$shell failed install.ps1 -SelfTest" }
+          }

@@ -1,0 +1,390 @@
+namespace vaelget.ospm;
+
+/// Mutable call recorder for deterministic `ProcessRunner` mock layers.
+priv struct RecordedRun {
+    pub inv: Invocation,
+    pub delegation_hop: Option<str>,
+}
+
+priv layer MockProcessRunner(
+    state: view std.sync.Shared<std.sync.Mutex<Vec<RecordedRun>>>,
+    stdout: str,
+    exit_code: i32,
+): ProcessRunner {
+    fn capture(inv: Invocation, delegation_hop: Option<str>) -> CommandOutput fails { ProcessError } {
+        let _ = delegation_hop
+        std.sync.Shared.with_mutex(state, { mut log =>
+            log.push(RecordedRun {
+                inv: inv.clone(),
+                delegation_hop: delegation_hop.clone(),
+            })
+        })
+        CommandOutput.new(exit_code, stdout, "")
+    }
+}
+
+priv layer MockHttpTransport(body: str, expected_prefix: str): HttpTransport {
+    fn get_json(url: str, _max_bytes: u64) -> str fails { AdapterError } {
+        if !url.starts_with(expected_prefix) {
+            fail AdapterError.Http { message: "unexpected URL prefix" }
+        }
+        body.clone()
+    }
+}
+
+priv fn new_run_log() -> std.sync.Shared<std.sync.Mutex<Vec<RecordedRun>>> {
+    std.sync.Shared.new_mutex(Vec.new<RecordedRun>())
+}
+
+priv fn take_runs(state: view std.sync.Shared<std.sync.Mutex<Vec<RecordedRun>>>) -> Vec<RecordedRun> {
+    std.sync.Shared.with_mutex(state, { mut log =>
+        let snap = log.clone()
+        log.clear()
+        snap
+    })
+}
+
+priv fn has_flag_pair(args: Vec<str>, flag: str, value: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag && args[i + 1] == value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+test "provider alias normalization, scope matrix, and platform applicability" {
+    assert(normalize_provider_name("choco") == "chocolatey")
+    assert(normalize_provider_name("freebsd-ports") == "ports")
+    assert(normalize_provider_name("dotnet-tool") == "dotnet")
+    assert(normalize_provider_name("uv-tool") == "uv")
+    assert(normalize_provider_name("ruby") == "gem")
+    assert(normalize_provider_name("spinel") == "rv")
+    assert(normalize_provider_name("swift") == "mint")
+    assert(normalize_provider_name("php") == "composer")
+    assert(normalize_provider_name("elixir") == "mix")
+    assert(normalize_provider_name("haskell") == "cabal")
+    assert(normalize_provider_name("lua") == "luarocks")
+    assert(normalize_provider_name("vpkg") == "vget")
+    assert(normalize_provider_name("gh") == "github")
+
+    for scope in [vaelget.core.InstallScope.Project, vaelget.core.InstallScope.User] {
+        assert((try validate_provider_scope("apt", scope)).is_err())
+    }
+    for scope in [vaelget.core.InstallScope.Global, vaelget.core.InstallScope.Project] {
+        assert((try validate_provider_scope("scoop", scope)).is_err())
+    }
+    for provider in ["winget", "flatpak", "brew"] {
+        validate_provider_scope(provider, .User)?
+        validate_provider_scope(provider, .Global)?
+        assert((try validate_provider_scope(provider, .Project)).is_err())
+    }
+    for provider in ["cargo", "uv", "npm", "pnpm", "pip", "vget"] {
+        for scope in [
+            vaelget.core.InstallScope.Project,
+            vaelget.core.InstallScope.User,
+            vaelget.core.InstallScope.Global,
+        ] {
+            validate_provider_scope(provider, scope)?
+        }
+    }
+
+    assert(provider_applies("apt", .Linux))
+    assert(provider_applies("apk", .Linux))
+    assert(provider_applies("zypper", .Linux))
+    assert(provider_applies("snap", .Linux))
+    assert(!provider_applies("winget", .Linux))
+    assert(provider_applies("winget", .Windows))
+    assert(provider_applies("brew", .Macos))
+    assert(provider_applies("brew", .Linux))
+    assert(provider_applies("github", .Linux))
+    assert(provider_applies("vget", .Windows))
+}
+
+test "detect_available_providers and resolve_provider select platform defaults" {
+    provide { ExecutableProbe.AllowList(["dnf", "apt-get", "cargo", "flatpak", "uv"]) } {
+        assert(default_provider_for_os(.Linux) == .Some("apt"))
+        assert(default_provider_for_os(.Windows) == .Some("winget"))
+        assert(default_provider_for_os(.Macos) == .Some("brew"))
+        assert(default_provider_for_os(.Any) == .None)
+
+        let available = detect_available_providers(.Linux)
+        let ids: Vec<str> = []
+        for desc in available {
+            ids.push(desc.id.clone())
+        }
+        assert(ids.contains("apt"))
+        assert(ids.contains("dnf"))
+        assert(ids.contains("cargo"))
+        assert(ids.contains("flatpak"))
+        assert(ids.contains("uv"))
+        assert(ids.contains("github"))
+        assert(!ids.contains("winget"))
+        assert(!ids.contains("pacman"))
+
+        let def_linux = resolve_provider(.None, .Linux)?
+        assert(def_linux.id == "apt")
+        assert(def_linux.origin == "neotales.ospm")
+
+        let choco = resolve_provider(.Some("choco"), .Windows)?
+        assert(choco.id == "chocolatey")
+        assert(choco.executable == "choco")
+
+        assert((try resolve_provider(.Some("no-such-pm"), .Linux)).is_err())
+    }
+
+    provide { ExecutableProbe.AllowList([]) } {
+        assert(default_provider_for_os(.Linux) == .None)
+        assert((try resolve_provider(.None, .Linux)).is_err())
+    }
+}
+
+test "winget source filter validates overrides and omits wildcard" {
+    assert(DEFAULT_WINGET_STORE == "winget")
+    assert(validate_winget_store("  msstore  ")? == .Some("msstore"))
+    assert(validate_winget_store("*")? == .None)
+    assert(validate_winget_store("ALL")? == .None)
+
+    let too_long = ""
+    for _ in 0..65 {
+        too_long.push("a")
+    }
+    let invalids: Vec<str> = ["", "   ", "--bad", "a b", "wing\net", "winget;rm", "bad/store", too_long]
+    for bad in invalids {
+        assert((try validate_winget_store(bad)).is_err())
+        let bad_ctx = ProviderContext { source: .Some(bad.clone()) }
+        assert((try plan_invocation_with_ctx("winget", .Install, .Some("jqlang.jq"), bad_ctx)).is_err())
+    }
+
+    for op in [ProviderOp.Install, ProviderOp.Update, ProviderOp.Search, ProviderOp.Info] {
+        let plan = plan_invocation_with_ctx("winget", op, .Some("jqlang.jq"), ProviderContext.default())?
+        assert(has_flag_pair(plan.args, "--source", "winget"))
+    }
+
+    let msstore = plan_invocation_with_ctx(
+        "winget",
+        .Install,
+        .Some("jqlang.jq"),
+        ProviderContext { source: .Some("msstore") },
+    )?
+    assert(has_flag_pair(msstore.args, "--source", "msstore"))
+
+    for wildcard in ["all", "*"] {
+        let plan = plan_invocation_with_ctx(
+            "winget",
+            .Install,
+            .Some("jqlang.jq"),
+            ProviderContext { source: .Some(wildcard.clone()) },
+        )?
+        assert(!plan.args.contains("--source"))
+    }
+
+    for op in [ProviderOp.Remove, ProviderOp.List, ProviderOp.Refresh] {
+        let tgt: Option<str> = if op == .Remove { .Some("jqlang.jq") } else { .None }
+        let plan = plan_invocation_with_ctx("winget", op, tgt, ProviderContext.default())?
+        assert(!plan.args.contains("--source"))
+    }
+}
+
+test "command construction across system, language-tool, and vget providers" {
+    let choco = plan_invocation("choco", .List, .None)?
+    assert(choco.program == "choco")
+    assert(choco.args == ["list", "-r"])
+
+    let apt_inst = plan_invocation_with_ctx(
+        "apt",
+        .Install,
+        .Some("ripgrep"),
+        ProviderContext { exact_version: .Some("14.1.0") },
+    )?
+    assert(apt_inst.program == "apt-get")
+    assert(apt_inst.args == ["install", "-y", "--", "ripgrep=14.1.0"])
+
+    let apk_inst = plan_invocation("apk", .Install, .Some("curl"))?
+    assert(apk_inst.program == "apk")
+
+    let zypper_inst = plan_invocation("zypper", .Install, .Some("jq"))?
+    assert(zypper_inst.program == "zypper")
+
+    let brew_upd = plan_invocation("brew", .Update, .Some("jq"))?
+    assert(brew_upd.program == "brew")
+    assert(brew_upd.args == ["upgrade", "--", "jq"])
+
+    let npm_inst = plan_invocation_with_ctx(
+        "npm",
+        .Install,
+        .Some("@scope/cli"),
+        ProviderContext { exact_version: .Some("2.0.0") },
+    )?
+    assert(npm_inst.program == "npm")
+    assert(npm_inst.args == ["install", "-g", "@scope/cli@2.0.0"])
+
+    let uv_inst = plan_invocation_with_ctx(
+        "uv-tool",
+        .Install,
+        .Some("ruff"),
+        ProviderContext { exact_version: .Some("0.8.0") },
+    )?
+    assert(uv_inst.program == "uv")
+    assert(uv_inst.args == ["tool", "install", "--", "ruff==0.8.0"])
+
+    let pip_inst = plan_invocation_with_ctx(
+        "pip",
+        .Install,
+        .Some("httpie"),
+        ProviderContext { scope: .Some(.User), exact_version: .Some("3.2.4") },
+    )?
+    assert(pip_inst.program == "pip")
+    assert(pip_inst.args == ["install", "--user", "httpie==3.2.4"])
+
+    let ports_inst = plan_invocation("freebsd-ports", .Install, .Some("textproc/ripgrep"))?
+    assert(ports_inst.program == "make")
+    assert(ports_inst.args == ["-C", "/usr/ports/textproc/ripgrep", "BATCH=yes", "install", "clean"])
+    assert((try plan_invocation("ports", .Install, .Some("invalid-origin"))).is_err())
+
+    let vget_inst = plan_invocation_with_ctx(
+        "vpkg",
+        .Install,
+        .Some("acme/tool"),
+        ProviderContext { scope: .Some(.User), exact_version: .Some("1.2.3") },
+    )?
+    assert(vget_inst.program == "vget")
+    assert(vget_inst.args == ["--scope", "user", "install", "acme/tool@1.2.3"])
+
+    assert((try plan_invocation("vget", .Refresh, .None)).is_err())
+    assert((try plan_invocation("vget", .Install, .Some("--evil"))).is_err())
+    assert((try plan_invocation("aur", .Install, .Some("yay-bin"))).is_err())
+    assert((try plan_invocation("aur", .Update, .Some("yay-bin"))).is_err())
+    assert((try plan_invocation("flatpak", .Install, .Some("not-reverse-dns"))).is_err())
+}
+
+test "delegation chain propagation guards loops and depth limits" {
+    let base: Vec<(str, str)> = [("PATH", "/usr/bin"), ("HOME", "/home/dev")]
+    let env1 = build_delegated_env(base, "vget:a/b")?
+    assert(env1.contains((vaelget.core.DELEGATION_CHAIN_ENV, "vget:a/b")))
+    assert(env1.contains(("PATH", "/usr/bin")))
+
+    let env2 = build_delegated_env(env1, "hop-2")?
+    let env3 = build_delegated_env(env2, "hop-3")?
+    let env4 = build_delegated_env(env3, "hop-4")?
+    assert(env4.contains((vaelget.core.DELEGATION_CHAIN_ENV, "vget:a/b,hop-2,hop-3,hop-4")))
+
+    // Depth limit (4 hops) and repeated hops must fail closed.
+    assert((try build_delegated_env(env4, "hop-5")).is_err())
+    assert((try build_delegated_env(env2, "vget:a/b")).is_err())
+
+    provide { std.sys.Env.Empty } {
+        let cmd = neotales.exec.Command.new("echo").arg("ok")
+        let delegated = apply_delegation(move cmd, "ospm:apt")?
+        assert(delegated.get_envs().contains("VAELGET_DELEGATION_CHAIN=ospm:apt"))
+    }
+    assert((try validate_invocation(Invocation.new("", []))).is_err())
+    assert((try sanitize_argument("ok\u{0000}bad")).is_err())
+}
+
+test "adapter dispatch enforces safety boundaries and executes facade operations" {
+    let runs = new_run_log()
+    defer std.sync.Shared.release_mutex(move runs)
+    provide {
+        MockProcessRunner(runs, "ripgrep|14.1.0\ngit|2.45.0\n", 0),
+        HttpTransport.Denied,
+    } {
+        let choco_pkgs = execute_list(ProviderQuery { provider: "choco" })?
+        assert(choco_pkgs.len() == 2)
+        assert(choco_pkgs[0].name == "ripgrep")
+        assert(choco_pkgs[0].version == "14.1.0")
+        let calls = take_runs(runs)
+        assert(calls.len() == 1)
+        assert(calls[0].inv.program == "choco")
+        assert(calls[0].inv.args == ["list", "-r"])
+
+        let facade = OspmFacade.new(.Windows).with_winget_source(.Some("msstore"))
+        let _ = facade.install(InstallRequest {
+            provider: "winget",
+            package: "BurntSushi.ripgrep.MSVC",
+            scope: .Some(.User),
+            delegation_hop: .Some("vget:rg"),
+        })?
+        let w_calls = take_runs(runs)
+        assert(w_calls.len() == 1)
+        assert(has_flag_pair(w_calls[0].inv.args, "--scope", "user"))
+        assert(has_flag_pair(w_calls[0].inv.args, "--source", "msstore"))
+        assert(w_calls[0].delegation_hop == .Some("vget:rg"))
+
+        // DNF rejects leading-dash queries and adds `--`.
+        let dnf = DnfAdapter.new()
+        assert((try dnf.search("--exclude=bad", AdapterOptions.default())).is_err())
+        let _ = dnf.search("ripgrep", AdapterOptions.default())?
+        let d_calls = take_runs(runs)
+        assert(d_calls[0].inv.args.contains("--"))
+
+        // Scoop rejects cmd.exe metacharacters and honors --global.
+        let scoop = ScoopAdapter.new().with_scope(.Some(.Global))
+        assert((try scoop.search("foo & calc", AdapterOptions.default())).is_err())
+        scoop.install("ripgrep", AdapterOptions.default())?
+        let s_calls = take_runs(runs)
+        assert(s_calls[0].inv.args.contains("--global"))
+
+        // Flatpak enforces reverse-DNS app IDs and system scope.
+        let fp = FlatpakAdapter.new().with_scope(.Some(.Global))
+        fp.install("org.mozilla.firefox", AdapterOptions.default())?
+        assert((try fp.install("not-reverse-dns", AdapterOptions.default())).is_err())
+        let f_calls = take_runs(runs)
+        assert(f_calls[0].inv.args.contains("--system"))
+        assert(f_calls[0].inv.args.contains("--noninteractive"))
+
+        // Invalid winget store fails closed before any runner call.
+        assert((try facade.install(InstallRequest {
+            provider: "winget",
+            package: "jqlang.jq",
+            source: .Some("--evil"),
+        })).is_err())
+        assert(take_runs(runs).is_empty())
+
+        // AUR automated install fails closed.
+        let aur = AurAdapter.new()
+        assert((try aur.install("yay-bin", AdapterOptions.default())).is_err())
+    }
+}
+
+test "aur rpc v5 and github release adapters parse JSON via HttpTransport" {
+    let aur_runs = new_run_log()
+    defer std.sync.Shared.release_mutex(move aur_runs)
+    let aur_json = r#"{"results":[{"Name":"yay-bin","Version":"12.4.2-1","Description":"AUR helper"}]}"#
+    provide {
+        MockProcessRunner(aur_runs, "yay-bin 12.4.2-1\n", 0),
+        MockHttpTransport(aur_json, "https://aur.archlinux.org/rpc/v5/search/"),
+    } {
+        let hits = execute_search(ProviderQuery {
+            provider: "aur",
+            target: .Some("yay"),
+        })?
+        assert(hits.len() == 1)
+        assert(hits[0].name == "yay-bin")
+        assert(hits[0].version == "12.4.2-1")
+
+        let foreign = execute_list(ProviderQuery { provider: "aur" })?
+        assert(foreign.len() == 1)
+        assert(foreign[0].name == "yay-bin")
+    }
+
+    let gh_runs = new_run_log()
+    defer std.sync.Shared.release_mutex(move gh_runs)
+    let gh_json = r#"{"tag_name":"v1.2.3","name":"Release 1.2.3","draft":false,"prerelease":false,"html_url":"https://github.com/acme/tool/releases/tag/v1.2.3","assets":[{"name":"tool.tar.gz","browser_download_url":"https://github.com/acme/tool/releases/download/v1.2.3/tool.tar.gz","size":1024}]}"#
+    provide {
+        MockProcessRunner(gh_runs, "", 0),
+        MockHttpTransport(gh_json, "https://api.github.com/repos/"),
+    } {
+        let info = execute_info(ProviderQuery {
+            provider: "github",
+            target: .Some("acme/tool"),
+        })?
+        assert(info.name == "acme/tool")
+        assert(info.version == "v1.2.3")
+        assert(info.description == "Release 1.2.3")
+        assert((try validate_github_repo("../evil")).is_err())
+        assert((try validate_github_repo("no-slash")).is_err())
+    }
+}

@@ -1,0 +1,695 @@
+namespace vaelget.state;
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    out.to_str() catch { std.Malformed {} => s.clone() }
+}
+
+priv fn make_pkg(id: str, scope: str, version: str) -> vaelget.core.InstalledPackage {
+    vaelget.core.InstalledPackage {
+        id: id.clone(),
+        scope: scope.clone(),
+        version: version.clone(),
+        kind: "package",
+        source: "local",
+        manifest_sha256: repeat_str("a", 64),
+        installed_at: "1700000000",
+    }
+}
+
+test "in-memory store sources, pins, and bundle plans roundtrip" {
+    provide { std.sys.MemFs } {
+        let store = StateStore.open_in_memory()?
+        defer StateStore.close(move store)
+
+        store.add_source(Source {
+            driver: "apt",
+            scope: "global",
+            name: "main",
+            location: "https://deb.debian.org",
+        })?
+        store.add_source(Source {
+            driver: "apt",
+            scope: "global",
+            name: "main",
+            location: "https://mirror.example.org",
+        })?
+        let sources = store.list_sources()?
+        assert(sources.len() == 1)
+        assert(sources[0].location == "https://mirror.example.org")
+        assert((try store.add_source(Source {
+            driver: "apt",
+            scope: "global",
+            name: "bad",
+            location: "https://example.org/\nbad",
+        })).is_err())
+        store.remove_source("apt", "global", "main")?
+        store.remove_source("apt", "global", "main")?
+        assert(store.list_sources()?.is_empty())
+
+        let apt = vaelget.core.ProviderId.new("apt")?
+        let curl = vaelget.core.PackageIdentity.new(apt, "curl", .None)?
+        let git = vaelget.core.PackageIdentity.new(apt, "git", .Some("2.45"))?
+        store.set_pin(curl, "8.0")?
+        store.set_pin(curl, "8.0")?
+        let conflict = try store.set_pin(curl, "9.0")
+        match conflict {
+            .Err(e) => assert(e.code() == "PIN_CONFLICT"),
+            .Ok(_) => assert(false),
+        }
+        assert(store.get_pin("apt", "curl")? == .Some(Pin { driver: "apt", name: "curl", version: "8.0" }))
+        assert(store.list_pins()?.len() == 1)
+        store.remove_pin("apt", "curl")?
+        assert(store.get_pin("apt", "curl")?.is_none())
+
+        let plan = store.save_bundle_plan([git.clone(), curl.clone(), curl.clone()])?
+        assert(plan.intents.len() == 2)
+        assert(plan.intents[0].name == "curl")
+        assert(plan.intents[1].name == "git")
+        let loaded = store.get_bundle_plan(plan.digest)?
+        assert(loaded == .Some(plan))
+        assert(store.get_bundle_plan(repeat_str("0", 64))?.is_none())
+
+        let git_conflict = vaelget.core.PackageIdentity.new(apt, "git", .Some("2.46"))?
+        let bad_plan = try store.save_bundle_plan([git, git_conflict])
+        match bad_plan {
+            .Err(e) => assert(e.code() == "PLAN_CONFLICT"),
+            .Ok(_) => assert(false),
+        }
+    }
+}
+
+test "bundle plan rejects tampered digest and unknown fields" {
+    provide { std.sys.MemFs } {
+        let store = StateStore.open_in_memory()?
+        defer StateStore.close(move store)
+
+        let apt = vaelget.core.ProviderId.new("apt")?
+        let pkg = vaelget.core.PackageIdentity.new(apt, "curl", .None)?
+        let plan = store.save_bundle_plan([pkg])?
+
+        exec_params_sql(
+            mut store.db,
+            "UPDATE bundle_plans SET intents=?2 WHERE digest=?1",
+            [
+                bsqlite.OwnedVal.text(plan.digest),
+                bsqlite.OwnedVal.blob(std.bytes.of_str("{\"format\":1,\"intents\":[]}").view_of()),
+            ],
+            "tamper plan",
+        )?
+        let mismatch = try store.get_bundle_plan(plan.digest)
+        match mismatch {
+            .Err(e) => assert(e.code() == "PLAN_CORRUPT"),
+            .Ok(_) => assert(false),
+        }
+
+        let extra = std.bytes.of_str("{\"format\":1,\"intents\":[],\"extra\":true}")
+        let extra_digest = vaelget.core.sha256_hex(extra.view_of())
+        exec_params_sql(
+            mut store.db,
+            "INSERT INTO bundle_plans(digest,intents) VALUES(?1,?2)",
+            [bsqlite.OwnedVal.text(extra_digest), bsqlite.OwnedVal.blob(extra.view_of())],
+            "insert extra field plan",
+        )?
+        let unknown = try store.get_bundle_plan(extra_digest)
+        match unknown {
+            .Err(e) => assert(e.code() == "PLAN_CORRUPT"),
+            .Ok(_) => assert(false),
+        }
+    }
+}
+
+test "install bundle commit is atomic and rolls back on failure" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-state-bundle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_path = tmp.join("bundle.sqlite") catch { e => fail vaelget.core.io_error(e) }
+
+        let store = StateStore.open(db_path)?
+        defer StateStore.close(move store)
+
+        let id = vaelget.core.PackageId.new("neotales/app")?
+        let scope = vaelget.core.InstallScope.User
+        let old_pkg = make_pkg("neotales/app", "user", "1")
+        let old_art = vaelget.core.InstalledArtifact {
+            seq: 1,
+            kind: "file",
+            path: "old",
+            sha256: .None,
+            metadata_json: "{}",
+        }
+        let old_dep = vaelget.core.InstalledDependency {
+            package_id: "neotales/app",
+            scope: "user",
+            dep_id: "neotales/dep",
+            version_req: .None,
+            optional: false,
+        }
+        let old_script = vaelget.core.StoredUninstallScript {
+            package_id: "neotales/app",
+            scope: scope,
+            script_rel_path: "uninstall.js",
+            script_sha256: "old",
+            script_bytes: [1, 255],
+            helper_files_json: "{}",
+            manifest_toml: "old manifest",
+        }
+        store.record_install_bundle(vaelget.core.InstallBundleCommit {
+            package: old_pkg.clone(),
+            artifacts: [old_art.clone()],
+            manifest_toml: .Some("old manifest"),
+            dependencies: [old_dep.clone()],
+            explicit: false,
+            uninstall_script: .Some(old_script.clone()),
+        })?
+
+        let manifest = store.get_installed_manifest(id, scope)?
+        assert(manifest.is_some())
+        if manifest is .Some(m) {
+            assert(m.manifest_toml == "old manifest")
+            assert(m.manifest_sha256 == vaelget.core.sha256_hex(std.bytes.of_str("old manifest").view_of()))
+        }
+
+        exec_sql(
+            mut store.db,
+            "CREATE TRIGGER deny_bundle BEFORE INSERT ON package_uninstall_scripts BEGIN SELECT RAISE(ABORT, 'denied'); END",
+            "create trigger",
+        )?
+        let new_bundle = vaelget.core.InstallBundleCommit {
+            package: make_pkg("neotales/app", "user", "2"),
+            artifacts: [vaelget.core.InstalledArtifact {
+                seq: 1,
+                kind: "file",
+                path: "new",
+                sha256: .None,
+                metadata_json: "{}",
+            }],
+            manifest_toml: .Some("new manifest"),
+            dependencies: [vaelget.core.InstalledDependency {
+                package_id: "neotales/app",
+                scope: "user",
+                dep_id: "neotales/new-dep",
+                version_req: .None,
+                optional: false,
+            }],
+            explicit: true,
+            uninstall_script: .Some(old_script.clone()),
+        }
+        assert((try store.record_install_bundle(new_bundle)).is_err())
+        assert(store.get_installed(id, scope)? == .Some(old_pkg))
+        assert(store.get_artifacts(id, scope)? == [old_art])
+        assert(store.get_installed_manifest(id, scope)? == manifest)
+        assert(store.get_dependencies(id, scope)? == [old_dep])
+        assert(!store.is_package_explicit(id, scope)?)
+        assert(store.get_uninstall_script(id, scope)? == .Some(old_script))
+
+        exec_sql(mut store.db, "DROP TRIGGER deny_bundle", "drop trigger")?
+        store.remove_installed(id, scope)?
+        assert(store.get_installed(id, scope)?.is_none())
+        assert(store.get_installed_manifest(id, scope)?.is_none())
+        assert(store.get_uninstall_script(id, scope)?.is_none())
+        assert(store.get_artifacts(id, scope)?.is_empty())
+        assert(store.get_dependencies(id, scope)?.is_empty())
+    }
+}
+
+test "installed package journal, dependencies, dependents, orphans, pins, and uninstall scripts" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let store = StateStore.open_in_memory()?
+        defer StateStore.close(move store)
+
+        let scope = vaelget.core.InstallScope.User
+        let a = vaelget.core.PackageId.new("neotales/a")?
+        let b = vaelget.core.PackageId.new("neotales/b")?
+        let c = vaelget.core.PackageId.new("neotales/c")?
+        for id in [a.clone(), b.clone(), c.clone()] {
+            store.record_install(make_pkg(id.as_str(), "user", "1"), [
+                vaelget.core.InstalledArtifact {
+                    seq: 2,
+                    kind: "bin",
+                    path: "/tmp/bin",
+                    sha256: .Some(repeat_str("b", 64)),
+                    metadata_json: "{}",
+                },
+                vaelget.core.InstalledArtifact {
+                    seq: 1,
+                    kind: "dir",
+                    path: "/tmp",
+                    sha256: .None,
+                    metadata_json: "{}",
+                },
+            ])?
+        }
+        assert(store.list_installed_packages(.Some(scope))?.len() == 3)
+        assert(store.list_installed_packages(.Some(.Global))?.is_empty())
+        let arts = store.get_artifacts(a, scope)?
+        assert(arts.len() == 2 && arts[0].seq == 1 && arts[1].seq == 2)
+
+        store.record_dependencies(a, scope, [vaelget.core.InstalledDependency {
+            package_id: "neotales/a",
+            scope: "user",
+            dep_id: "neotales/b",
+            version_req: .Some("^1"),
+            optional: false,
+        }])?
+        store.record_dependencies(b, scope, [vaelget.core.InstalledDependency {
+            package_id: "neotales/b",
+            scope: "user",
+            dep_id: "neotales/c",
+            version_req: .Some("^1"),
+            optional: false,
+        }])?
+        store.set_package_explicit(b, scope, false)?
+        store.set_package_explicit(c, scope, false)?
+        assert(store.is_package_explicit(a, scope)?)
+        assert(!store.is_package_explicit(b, scope)?)
+        assert(store.get_dependents(b, scope)? == [a.clone()])
+        assert(store.find_orphaned_packages(scope)?.is_empty())
+
+        let script = vaelget.core.StoredUninstallScript {
+            package_id: "neotales/a",
+            scope: scope,
+            script_rel_path: "scripts/uninstall.js",
+            script_sha256: "hash",
+            script_bytes: [0, 255],
+            helper_files_json: "{}",
+            manifest_toml: "manifest",
+        }
+        store.record_uninstall_script(script)?
+        assert(store.get_uninstall_script(a, scope)? == .Some(script))
+        store.remove_uninstall_script(a, scope)?
+        assert(store.get_uninstall_script(a, scope)?.is_none())
+
+        store.set_package_pinned(c, scope, true)?
+        store.set_package_pinned(c, scope, true)?
+        assert(store.is_package_pinned(c, scope)?)
+        assert(store.list_pinned_packages(.None)? == [(c.clone(), scope)])
+        assert(store.list_pinned_packages(.Some(.Global))?.is_empty())
+
+        store.remove_installed(a, scope)?
+        assert(store.find_orphaned_packages(scope)? == [b.clone()])
+        store.set_package_pinned(c, scope, false)?
+        assert(store.find_orphaned_packages(scope)? == [b, c])
+    }
+}
+
+test "side-by-side versions roundtrip and active switching" {
+    provide { std.sys.MemFs } {
+        let store = StateStore.open_in_memory()?
+        defer StateStore.close(move store)
+
+        let id = vaelget.core.PackageId.new("neotales/rg")?
+        let scope = vaelget.core.InstallScope.User
+        let v1 = vaelget.core.InstalledVersion {
+            id: id.as_str(),
+            version: "14.0.0",
+            scope: "user",
+            kind: "package",
+            source: "local",
+            manifest_sha256: repeat_str("1", 64),
+            install_dir: "/tmp/installs/rg/14.0.0",
+            bins: ["rg"],
+            active: false,
+            installed_at: "1700000000",
+        }
+        let v2 = vaelget.core.InstalledVersion {
+            id: id.as_str(),
+            version: "14.1.0",
+            scope: "user",
+            kind: "package",
+            source: "local",
+            manifest_sha256: repeat_str("2", 64),
+            install_dir: "/tmp/installs/rg/14.1.0",
+            bins: ["rg", "rg-helper"],
+            active: true,
+            installed_at: "1700000001",
+        }
+        let art = vaelget.core.InstalledArtifact {
+            seq: 1,
+            kind: "bin",
+            path: "/tmp/installs/rg/14.0.0/bin/rg",
+            sha256: .Some(repeat_str("a", 64)),
+            metadata_json: "{}",
+        }
+        store.record_version(v1, [art.clone()])?
+        store.record_version(v2, [])?
+
+        assert(store.list_versions(.Some(id.clone()), .Some(scope))?.len() == 2)
+        assert(store.get_version(id, "14.0.0", scope)? == .Some(v1))
+        assert(store.get_version_artifacts(id, "14.0.0", scope)? == [art])
+
+        store.set_active_version(id, "14.0.0", scope)?
+        if store.get_version(id, "14.0.0", scope)? is .Some(got) {
+            assert(got.active)
+        } else {
+            assert(false)
+        }
+        if store.get_version(id, "14.1.0", scope)? is .Some(got) {
+            assert(!got.active)
+        } else {
+            assert(false)
+        }
+        assert((try store.set_active_version(id, "99.0.0", scope)).is_err())
+
+        store.remove_version(id, "14.0.0", scope)?
+        assert(store.get_version(id, "14.0.0", scope)?.is_none())
+        assert(store.get_version_artifacts(id, "14.0.0", scope)?.is_empty())
+    }
+}
+
+test "dsc run and step persistence, upsert, checkpoint rollback, and completion" {
+    provide { std.sys.MemFs } {
+        let store = StateStore.open_in_memory()?
+        defer StateStore.close(move store)
+
+        let run = DscRunRecord {
+            run_id: "run1",
+            profile_id: "profile",
+            profile_sha256: "hash",
+            profile_path: .Some("profile.toml"),
+            status: .Running,
+            reboot_policy: "defer",
+            reboot_reason: .None,
+            started_at: "1",
+            updated_at: "1",
+            boot_id: .None,
+            resume_scope: .None,
+            target_triple: "linux-x86_64-gnu",
+            profile_section: .Some("deploy.packages"),
+        }
+        let step = DscStepRecord {
+            run_id: "run1",
+            seq: 1,
+            step_id: "first",
+            scope: "user",
+            ensure: "present",
+            status: .Pending,
+            action: "install",
+            detail: .None,
+            reboot_triggered: false,
+            updated_at: "1",
+            target_version: .Some("1.0.0"),
+        }
+        // Duplicate step_id rolls back run creation atomically.
+        assert((try store.create_dsc_run(run, [step.clone(), step.clone()])).is_err())
+        assert(store.get_dsc_run("run1")?.is_none())
+
+        store.create_dsc_run(run, [step.clone()])?
+        assert(store.get_dsc_run("run1")? == .Some((run.clone(), [step.clone()])))
+        assert(store.list_dsc_steps("run1")? == [step.clone()])
+
+        let step2 = DscStepRecord {
+            run_id: "run1",
+            seq: 2,
+            step_id: "second",
+            scope: "user",
+            ensure: "present",
+            status: .Skipped,
+            action: "noop",
+            detail: .Some("already installed"),
+            reboot_triggered: false,
+            updated_at: "2",
+            target_version: .None,
+        }
+        store.upsert_dsc_step("run1", step2)?
+        let step2_updated = DscStepRecord {
+            run_id: "run1",
+            seq: 2,
+            step_id: "second",
+            scope: "user",
+            ensure: "present",
+            status: .Completed,
+            action: "install",
+            detail: .Some("done"),
+            reboot_triggered: false,
+            updated_at: "3",
+            target_version: .Some("2.0.0"),
+        }
+        store.upsert_dsc_step("run1", step2_updated)?
+        assert(store.list_dsc_steps("run1")? == [step.clone(), step2_updated])
+
+        let done_step = DscStepRecord {
+            run_id: "run1",
+            seq: 1,
+            step_id: "first",
+            scope: "user",
+            ensure: "present",
+            status: .Completed,
+            action: "install",
+            detail: .Some("ok"),
+            reboot_triggered: true,
+            updated_at: "2",
+            target_version: .Some("1.0.0"),
+        }
+        exec_sql(
+            mut store.db,
+            "CREATE TRIGGER reject_dsc_update BEFORE UPDATE ON dsc_runs BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+            "create trigger",
+        )?
+        assert((try store.record_dsc_step_and_run_status(
+            "run1",
+            done_step,
+            .AwaitingReboot,
+            .Some("restart"),
+            .Some("boot-1"),
+            .Some("user"),
+        )).is_err())
+        assert(store.list_dsc_steps("run1")?[0].status == .Pending)
+        exec_sql(mut store.db, "DROP TRIGGER reject_dsc_update", "drop trigger")?
+
+        store.record_dsc_step_and_run_status(
+            "run1",
+            done_step,
+            .AwaitingReboot,
+            .Some("restart"),
+            .Some("boot-1"),
+            .Some("user"),
+        )?
+        store.update_dsc_run_status("run1", .Completed, .None, "3")?
+        if store.get_dsc_run("run1")? is .Some((got_run, _)) {
+            assert(got_run.status == .Completed)
+            assert(got_run.boot_id.is_none())
+            assert(got_run.resume_scope.is_none())
+            assert(got_run.profile_section == .Some("deploy.packages"))
+        } else {
+            assert(false)
+        }
+
+        let run2 = DscRunRecord {
+            run_id: "run2",
+            profile_id: "other",
+            profile_sha256: "hash",
+            profile_path: .None,
+            status: .Completed,
+            reboot_policy: "defer",
+            reboot_reason: .None,
+            started_at: "3",
+            updated_at: "3",
+            boot_id: .None,
+            resume_scope: .None,
+            target_triple: "linux-x86_64-gnu",
+            profile_section: .None,
+        }
+        store.create_dsc_run(run2, [])?
+        let runs = store.list_dsc_runs()?
+        assert(runs.len() == 2)
+        assert(runs[0].run_id == "run2")
+        assert(runs[1].run_id == "run1")
+        if store.latest_dsc_run(.Some("profile"))? is .Some((latest, _)) {
+            assert(latest.run_id == "run1")
+        } else {
+            assert(false)
+        }
+        assert(store.latest_dsc_run(.Some("missing"))?.is_none())
+    }
+}
+
+test "schema migrations v1 through v6, profile_section alter, and future version rejection" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-state-mig")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        for target_ver in 1i64..=7i64 {
+            let db_path = tmp.join("v$target_ver.sqlite") catch { e => fail vaelget.core.io_error(e) }
+            {
+                let fresh = StateStore.open(db_path)?
+                StateStore.close(move fresh)
+            }
+            {
+                let raw = bsqlite.Database.open_rw(db_path) catch { e => fail store_error(e, "open raw") }
+                defer bsqlite.Database.close(move raw)
+                exec_sql(mut raw, "DELETE FROM schema_migrations", "clear migrations")?
+                if target_ver < 6 {
+                    exec_sql(mut raw, "DROP TABLE package_pins", "drop v6")?
+                }
+                if target_ver < 5 {
+                    exec_sql(mut raw, "DROP INDEX idx_dsc_run_steps_run; DROP TABLE dsc_run_steps; DROP TABLE dsc_runs", "drop v5")?
+                }
+                if target_ver < 4 {
+                    exec_sql(mut raw, "DROP INDEX idx_package_dependencies_dep; DROP TABLE package_dependencies; DROP TABLE package_install_flags; DROP TABLE package_uninstall_scripts; DROP TABLE package_manifests", "drop v4")?
+                }
+                if target_ver < 3 {
+                    exec_sql(mut raw, "DROP INDEX idx_versioned_artifacts_pkg; DROP TABLE versioned_artifacts; DROP TABLE installed_versions", "drop v3")?
+                }
+                if target_ver < 2 {
+                    exec_sql(mut raw, "DROP INDEX idx_installed_artifacts_pkg", "drop v2 idx")?
+                    exec_sql(mut raw, "DROP TABLE schema_migrations; CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1)); INSERT INTO schema_migrations VALUES(1)", "downgrade v1")?
+                } else {
+                    exec_params_sql(mut raw, "INSERT INTO schema_migrations(version) VALUES(?1)", [bsqlite.OwnedVal.Int(target_ver)], "set ver")?
+                }
+            }
+
+            if target_ver == 7 {
+                let err = try StateStore.open(db_path)
+                match err {
+                    .Err(e) => assert(e.code() == "STATE_SCHEMA_FUTURE"),
+                    .Ok(s) => {
+                        StateStore.close(move s)
+                        assert(false)
+                    },
+                }
+            } else {
+                let migrated = StateStore.open(db_path)?
+                StateStore.close(move migrated)
+
+                {
+                    let check = bsqlite.Database.open_rw(db_path) catch { e => fail store_error(e, "open check") }
+                    defer bsqlite.Database.close(move check)
+                    let rows = query_sql(mut check, "SELECT MAX(version) FROM schema_migrations", "read max ver")?
+                    assert(row_i64(rows, 0, 0)? == 6)
+                }
+
+                let reopened = StateStore.open(db_path)?
+                StateStore.close(move reopened)
+            }
+        }
+
+        // Legacy v5 database without profile_section column migrates via ALTER TABLE.
+        let v5_old = tmp.join("v5-old.sqlite") catch { e => fail vaelget.core.io_error(e) }
+        {
+            let s = StateStore.open(v5_old)?
+            StateStore.close(move s)
+        }
+        {
+            let conn = bsqlite.Database.open_rw(v5_old) catch { e => fail store_error(e, "open v5") }
+            defer bsqlite.Database.close(move conn)
+            exec_sql(
+                mut conn,
+                "DROP TABLE dsc_runs; CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL); DROP TABLE package_pins; DELETE FROM schema_migrations; INSERT INTO schema_migrations VALUES(5)",
+                "downgrade v5 old",
+            )?
+        }
+
+        let run = DscRunRecord {
+            run_id: "run-section",
+            profile_id: "profile",
+            profile_sha256: "hash",
+            profile_path: .Some("profile.yaml"),
+            status: .Running,
+            reboot_policy: "defer",
+            reboot_reason: .None,
+            started_at: "1",
+            updated_at: "1",
+            boot_id: .None,
+            resume_scope: .None,
+            target_triple: "linux-x86_64-gnu",
+            profile_section: .Some("deploy.packages"),
+        }
+        {
+            let migrated_v5 = StateStore.open(v5_old)?
+            defer StateStore.close(move migrated_v5)
+            migrated_v5.create_dsc_run(run, [])?
+            assert(migrated_v5.get_dsc_run("run-section")? == .Some((run.clone(), [])))
+        }
+
+        {
+            let reopened_v5 = StateStore.open(v5_old)?
+            defer StateStore.close(move reopened_v5)
+            assert(reopened_v5.list_dsc_runs()? == [run])
+        }
+    }
+}
+
+test "open_read_only inspects without creating or migrating and rejects writes" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-state-ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let missing = tmp.join("missing.sqlite") catch { e => fail vaelget.core.io_error(e) }
+        match (try StateStore.open_read_only(missing)) {
+            .Err(_) => (),
+            .Ok(s) => {
+                StateStore.close(move s)
+                assert(false)
+            },
+        }
+        let exists_missing = std.sys.Fs.exists(missing) catch { e => fail vaelget.core.io_error(e) }
+        assert(!exists_missing)
+
+        let empty = tmp.join("empty.sqlite") catch { e => fail vaelget.core.io_error(e) }
+        std.sys.Fs.write(empty, []) catch { e => fail vaelget.core.io_error(e) }
+        match (try StateStore.open_read_only(empty)) {
+            .Err(_) => (),
+            .Ok(s) => {
+                StateStore.close(move s)
+                assert(false)
+            },
+        }
+
+        let db_path = tmp.join("ro.sqlite") catch { e => fail vaelget.core.io_error(e) }
+        let id = vaelget.core.PackageId.new("neotales/node")?
+        let scope = vaelget.core.InstallScope.Project
+        {
+            let rw = StateStore.open(db_path)?
+            defer StateStore.close(move rw)
+            rw.record_install(make_pkg("neotales/node", "project", "22.0.0"), [])?
+            rw.record_version(vaelget.core.InstalledVersion {
+                id: id.as_str(),
+                version: "22.0.0",
+                scope: "project",
+                kind: "external",
+                source: "local",
+                manifest_sha256: repeat_str("a", 64),
+                install_dir: "/tmp/vael/node/22.0.0",
+                bins: ["node"],
+                active: true,
+                installed_at: "1",
+            }, [])?
+            rw.set_package_pinned(id, scope, true)?
+        }
+
+        {
+            let ro = StateStore.open_read_only(db_path)?
+            defer StateStore.close(move ro)
+            assert(ro.list_installed_packages(.Some(scope))?.len() == 1)
+            assert(ro.list_versions(.Some(id.clone()), .Some(scope))?.len() == 1)
+            assert(ro.is_package_pinned(id, scope)?)
+            assert((try ro.set_active_version(id, "22.0.0", scope)).is_err())
+        }
+
+        // Downgrade to v5 without package_pins and confirm read-only open does not migrate.
+        {
+            let conn = bsqlite.Database.open_rw(db_path) catch { e => fail store_error(e, "downgrade") }
+            defer bsqlite.Database.close(move conn)
+            exec_sql(mut conn, "DROP TABLE package_pins; DELETE FROM schema_migrations; INSERT INTO schema_migrations VALUES(5)", "downgrade v5")?
+        }
+
+        {
+            let ro_v5 = StateStore.open_read_only(db_path)?
+            defer StateStore.close(move ro_v5)
+            assert(ro_v5.list_installed_packages(.Some(scope))?.len() == 1)
+            assert(!ro_v5.is_package_pinned(id, scope)?)
+            assert(ro_v5.list_pinned_packages(.None)?.is_empty())
+        }
+
+        {
+            let verify = bsqlite.Database.open(db_path) catch { e => fail store_error(e, "verify") }
+            defer bsqlite.Database.close(move verify)
+            let ver_rows = query_sql(mut verify, "SELECT MAX(version) FROM schema_migrations", "read ver")?
+            assert(row_i64(ver_rows, 0, 0)? == 5)
+        }
+    }
+}

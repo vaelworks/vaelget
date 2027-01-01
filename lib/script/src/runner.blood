@@ -1,0 +1,2732 @@
+namespace vaelget.script;
+
+/// Maximum bytes accepted for an installer/uninstall script or helper file (1 MiB).
+pub const MAX_SCRIPT_BYTES: u64 = 1048576
+
+/// Maximum bytes accepted for serialized actions or config JSON output (4 MiB).
+pub const MAX_SCRIPT_OUTPUT_BYTES: u64 = 4194304
+
+/// Maximum bytes retained for captured stdout or stderr (1 MiB).
+pub const MAX_STDIO_CAPTURE_BYTES: u64 = 1048576
+
+/// Default heap memory limit recorded in [[ScriptOptions]] (16 MiB).
+pub const DEFAULT_MEMORY_LIMIT_BYTES: u64 = 16777216
+
+/// Default stack size limit recorded in [[ScriptOptions]] (1 MiB).
+pub const DEFAULT_MAX_STACK_BYTES: u64 = 1048576
+
+/// Default interrupt tick budget recorded in [[ScriptOptions]].
+pub const DEFAULT_INTERRUPT_BUDGET: u64 = 500000
+
+/// Default wall-clock timeout for external JS/TS runner invocations (10 s).
+pub const DEFAULT_TIMEOUT_MS: u64 = 10000
+
+/// Candidate external JS/TS runtimes probed in priority order.
+/// `vjs` and `vaeljs` are preferred because they provide deny-by-default sandboxing
+/// and native pure `vael:*` built-in modules.
+priv const RUNNER_CANDIDATES: [str; 5] = ["vjs", "vaeljs", "deno", "bun", "node"]
+priv const QUOTE_SINGLE: u8 = 39
+priv const QUOTE_DOUBLE: u8 = 34
+priv const QUOTE_BACKTICK: u8 = 96
+
+/// Context passed into `vaelget:internal` for installer and uninstall scripts.
+@derive(Eq, Show)
+pub struct ScriptContext {
+    /// Package identifier.
+    pub package_id: str,
+    /// Package version.
+    pub version: str,
+    /// Display name.
+    pub name: str,
+    /// Target OS string (`linux`, `macos`, `windows`).
+    pub os: str,
+    /// Target CPU architecture (`x86_64`, `aarch64`, ...).
+    pub arch: str,
+    /// Install scope (`user`, `project`, or `global`).
+    pub scope: str,
+    /// Relative paths of files available in staging.
+    pub staging_files: Vec<str>,
+    /// Key-value template/environment variables provided by the installer.
+    pub vars: std.OrderedMap<str, str>,
+}
+
+/// Serializes `ctx` to the exact snake_case JSON object consumed by `sdk.js`.
+pub fn ScriptContext.to_json(ctx: ScriptContext) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"package_id\":")
+    push_json_str(mut out, ctx.package_id)
+    out.push_str(",\"version\":")
+    push_json_str(mut out, ctx.version)
+    out.push_str(",\"name\":")
+    push_json_str(mut out, ctx.name)
+    out.push_str(",\"os\":")
+    push_json_str(mut out, ctx.os)
+    out.push_str(",\"arch\":")
+    push_json_str(mut out, ctx.arch)
+    out.push_str(",\"scope\":")
+    push_json_str(mut out, ctx.scope)
+    out.push_str(",\"staging_files\":[")
+    for i in 0..ctx.staging_files.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, ctx.staging_files[i])
+    }
+    out.push_str("],\"vars\":{")
+    let first: bool = true
+    ctx.vars.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        push_json_str(mut out, v)
+    }
+    out.push_str("}}")
+    out.to_str() catch {
+        std.Malformed {} => "{}",
+    }
+}
+
+/// Explicit host-capability grants approved by the user or policy for a script run.
+pub struct ScriptCapabilities {
+    /// Canonical `vael:*` privileged module specifiers (or `"*"` for all demanded modules)
+    /// explicitly accepted by the user or auto-accept policy.
+    pub accepted_modules: Set<str>,
+}
+
+/// Returns empty capabilities granting zero privileged host modules.
+pub fn ScriptCapabilities.empty() -> ScriptCapabilities {
+    ScriptCapabilities { accepted_modules: Set.new<str>() }
+}
+
+/// Builds capabilities accepting exactly the provided module specifiers.
+pub fn ScriptCapabilities.with_modules(modules: [str]) -> ScriptCapabilities {
+    let set = Set.new<str>()
+    for m in modules {
+        let _ = set.insert(m.clone())
+    }
+    ScriptCapabilities { accepted_modules: set }
+}
+
+/// Builds capabilities accepting all demanded privileged modules (`"*"`).
+pub fn ScriptCapabilities.accept_all() -> ScriptCapabilities {
+    let set = Set.new<str>()
+    let _ = set.insert("*")
+    ScriptCapabilities { accepted_modules: set }
+}
+
+/// Returns `true` if `caps` accepts `spec` (either directly or via `"*"`).
+pub fn ScriptCapabilities.accepts(caps: ScriptCapabilities, spec: str) -> bool {
+    caps.accepted_modules.contains("*") || caps.accepted_modules.contains(spec)
+}
+
+/// Resource and execution limits applied to each script invocation.
+@derive(Copy, Eq, Show)
+pub struct ScriptOptions {
+    /// Maximum JS heap memory in bytes (default: 16 MiB).
+    pub memory_limit_bytes: u64 = DEFAULT_MEMORY_LIMIT_BYTES,
+    /// Maximum JS call stack in bytes (default: 1 MiB).
+    pub max_stack_bytes: u64 = DEFAULT_MAX_STACK_BYTES,
+    /// Maximum interrupt ticks before aborting (default: 500,000).
+    pub interrupt_budget: u64 = DEFAULT_INTERRUPT_BUDGET,
+    /// Wall-clock timeout in milliseconds for external JS/TS runners (default: 10,000 ms).
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    /// Maximum output bytes captured from external JS/TS runners (default: 4 MiB).
+    pub max_output_bytes: u64 = MAX_SCRIPT_OUTPUT_BYTES,
+    /// When `true`, dynamic JS/TS scripts beyond the built-in static evaluator run via an
+    /// external `vjs` / `vaeljs` / `deno` / `bun` / `node` runner discovered on `PATH`.
+    pub allow_external_runner: bool = true,
+}
+
+/// Returns default [[ScriptOptions]].
+pub fn ScriptOptions.default() -> ScriptOptions {
+    ScriptOptions {}
+}
+
+/// Validated installer actions and captured console output from a script run.
+@derive(Eq, Show)
+pub struct ScriptOutput {
+    /// Validated installer actions emitted by the script.
+    pub actions: Vec<vaelget.manifest.InstallAction>,
+    /// Captured stdout text.
+    pub stdout: str,
+    /// Captured stderr text.
+    pub stderr: str,
+}
+
+// ----- Shared package-private helpers -----
+
+priv fn script_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Script { message: message.clone() }
+}
+
+priv fn manifest_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Manifest { message: message.clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn find_sub(haystack: str, needle: str) -> Option<u64> {
+    match try haystack.find(needle) {
+        .Ok(pos) => .Some(pos),
+        .Err(_) => .None,
+    }
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.len() >= suffix.len() && s.ends_with(suffix) {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn clamp_capture(s: str) -> str {
+    if s.len() <= MAX_STDIO_CAPTURE_BYTES {
+        s.clone()
+    } else {
+        let end = s.floor_char_boundary(MAX_STDIO_CAPTURE_BYTES)
+        s[0..end].clone()
+    }
+}
+
+priv fn map_script_extension_if_vael(raw: str) -> str {
+    let lower = ascii_lower(raw)
+    if lower.ends_with(".vts") && raw.len() >= 4 {
+        "${raw[0..raw.len() - 4]}.ts"
+    } else if lower.ends_with(".vjs") && raw.len() >= 4 {
+        "${raw[0..raw.len() - 4]}.js"
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn has_script_extension(raw: str) -> bool {
+    let lower = ascii_lower(raw)
+    lower.ends_with(".js")
+        || lower.ends_with(".vjs")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".vts")
+        || lower.ends_with(".mts")
+}
+
+priv fn normalize_script_path(raw: str) -> str fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_relative_path(raw)?
+    if !has_script_extension(raw) {
+        fail script_err("unsupported script extension: \"$raw\" (expected .vts, .ts, .mts, .vjs, .js, or .mjs)")
+    }
+    map_script_extension_if_vael(raw)
+}
+
+priv fn probe_regular_file_local(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn bytes_to_utf8_lossy(data: [u8]) -> str {
+    match try std.text.from_utf8_slice(data) {
+        .Ok(s) => s,
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            for b in data {
+                if b < 0x80 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte('?')
+                }
+            }
+            out.to_str() catch {
+                std.Malformed {} => "?",
+            }
+        },
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    push_json_str(mut out, s)
+    out.to_str() catch {
+        std.Malformed {} => "\"\"",
+    }
+}
+
+priv fn js_val_to_std_json_str(v: JsVal) -> str {
+    let out = std.bytes.Bytes.new()
+    write_js_val_json(mut out, v)
+    out.to_str() catch {
+        std.Malformed {} => "null",
+    }
+}
+
+priv fn write_js_val_json(mut out: std.bytes.Bytes, v: JsVal) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { v: b } => {
+            if b {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+        },
+        .Int { v: n } => out.push_i64(n),
+        .Uint { v: n } => out.push_u64(n),
+        .Float { text } => out.push_str(text),
+        .Str { v: s } => push_json_str(mut out, s),
+        .Array { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                write_js_val_json(mut out, items[i])
+            }
+            out.push_byte(']')
+        },
+        .Object { entries } => {
+            out.push_byte('{')
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                push_json_str(mut out, entries[i].key)
+                out.push_byte(':')
+                write_js_val_json(mut out, entries[i].value)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+// ----- Shared JS/TS value representation -----
+
+priv struct JsEntry {
+    key: str,
+    value: JsVal,
+}
+
+priv enum JsVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Uint { v: u64 },
+    Float { text: str },
+    Str { v: str },
+    Array { items: Vec<JsVal> },
+    Object { entries: Vec<JsEntry> },
+}
+
+priv fn js_obj_get(entries: [JsEntry], key: str) -> Option<JsVal> {
+    let i: u64 = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn js_obj_has(entries: [JsEntry], key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn js_obj_set(mut entries: Vec<JsEntry>, key: str, value: JsVal) {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i] = JsEntry { key: key.clone(), value: value.clone() }
+            return
+        }
+    }
+    entries.push(JsEntry { key: key.clone(), value: value.clone() })
+}
+
+priv fn js_obj_remove(mut entries: Vec<JsEntry>, key: str) -> Option<JsVal> {
+    let found: Option<JsVal> = .None
+    let next: Vec<JsEntry> = []
+    for e in entries {
+        if e.key == key {
+            found = .Some(e.value.clone())
+        } else {
+            next.push(e.clone())
+        }
+    }
+    entries = next
+    found
+}
+
+priv fn js_val_from_std_json(v: std.json.Value) -> JsVal {
+    match v {
+        .Null => JsVal.Null,
+        .Bool { value } => JsVal.Bool { v: value },
+        .Number { value } => {
+            let t = value.text.clone()
+            if !t.contains(".") && !t.contains("e") && !t.contains("E") {
+                if t.starts_with("-") {
+                    let parsed_i: Option<i64> = try std.num.parse_i64(t)
+                    match parsed_i {
+                        .Some(n) => JsVal.Int { v: n },
+                        .None => JsVal.Float { text: t },
+                    }
+                } else {
+                    let parsed_u: Option<u64> = try std.num.parse_u64(t)
+                    match parsed_u {
+                        .Some(n) => JsVal.Uint { v: n },
+                        .None => JsVal.Float { text: t },
+                    }
+                }
+            } else {
+                JsVal.Float { text: t }
+            }
+        },
+        .Str { value } => JsVal.Str { v: value.clone() },
+        .List { items } => {
+            let out: Vec<JsVal> = []
+            for i in 0..items.len() {
+                out.push(js_val_from_std_json(items.get(i)))
+            }
+            JsVal.Array { items: out }
+        },
+        .Object { keys, values } => {
+            let out: Vec<JsEntry> = []
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                js_obj_set(mut out, keys.get(i), js_val_from_std_json(values.get(i)))
+            }
+            JsVal.Object { entries: out }
+        },
+    }
+}
+
+priv fn js_val_as_str(v: JsVal) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn js_val_as_bool(v: JsVal) -> Option<bool> {
+    match v {
+        .Bool { v: b } => .Some(b),
+        _ => .None,
+    }
+}
+
+priv fn js_val_as_u64(v: JsVal) -> Option<u64> {
+    match v {
+        .Uint { v: n } => .Some(n),
+        .Int { v: n } if n >= 0 => .Some(n.to_u64()),
+        _ => .None,
+    }
+}
+
+// ----- Import specifier scanning & rewriting -----
+
+priv fn ends_with_keyword(s: str, keyword: str) -> bool {
+    if !s.ends_with(keyword) || s.len() < keyword.len() {
+        return false
+    }
+    let prefix_len = s.len() - keyword.len()
+    if prefix_len == 0 {
+        return true
+    }
+    let prev = s.byte(prefix_len - 1)
+    !(is_ident_cont(prev))
+}
+
+priv fn trim_tail_end(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && is_ascii_ws(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_import_tail_context(tail: str) -> (bool, bool) {
+    // Returns (is_import_context, is_dynamic_call)
+    let trimmed = trim_tail_end(tail)
+    if ends_with_keyword(trimmed, "from") || ends_with_keyword(trimmed, "import") {
+        return (true, false)
+    }
+    if trimmed.ends_with("(") && trimmed.len() >= 1 {
+        let before_paren = trim_tail_end(trimmed[0..trimmed.len() - 1])
+        if ends_with_keyword(before_paren, "import") {
+            return (true, true)
+        }
+    }
+    (false, false)
+}
+
+priv fn push_tail_byte(mut tail: std.bytes.Bytes, b: u8) {
+    tail.push_byte(b)
+    if tail.len() > 160 {
+        let view = tail.view_of()
+        let keep = std.bytes.Bytes.with_capacity(128)
+        let start = view.len() - 128
+        for i in start..view.len() {
+            keep.push_byte(view[i])
+        }
+        tail = keep
+    }
+}
+
+priv fn relative_prefix_to_internal(rel_file: str) -> str {
+    // `rel_file` is normalized relative to `<temp>/pkg/` or `<temp>/cfg/`.
+    let depth: u64 = 1
+    for i in 0..rel_file.len() {
+        if rel_file.byte(i) == '/' {
+            depth += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..depth {
+        out.push_str("../")
+    }
+    out.push_str("vaelget_internal/")
+    out.to_str() catch {
+        std.Malformed {} => "../vaelget_internal/",
+    }
+}
+
+/// Rewrites relative `.vts`/`.vjs` module specifiers (and optionally virtual
+/// `vaelget:*` / `vael:env` / `vael:hearth` specifiers when `internal_prefix`
+/// is non-empty) in import/export/dynamic-import string literals.
+priv fn rewrite_import_specifiers(source: [u8], internal_prefix: Option<str>) -> Vec<u8> {
+    let text = bytes_to_utf8_lossy(source)
+    let len = text.len()
+    let out = std.bytes.Bytes.with_capacity(len + 64)
+    let tail = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == '/' && i + 1 < len && text.byte(i + 1) == '/' {
+            while i < len && text.byte(i) != '\n' {
+                out.push_byte(text.byte(i))
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < len && text.byte(i + 1) == '*' {
+            out.push_byte('/')
+            out.push_byte('*')
+            i += 2
+            while i + 1 < len && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                out.push_byte(text.byte(i))
+                i += 1
+            }
+            if i + 1 < len {
+                out.push_byte('*')
+                out.push_byte('/')
+                i += 2
+            } else if i < len {
+                out.push_byte(text.byte(i))
+                i += 1
+            }
+            continue
+        }
+        if b == QUOTE_SINGLE || b == QUOTE_DOUBLE || b == QUOTE_BACKTICK {
+            let quote = b
+            i += 1
+            let content = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < len {
+                let ch = text.byte(i)
+                if ch == '\\' {
+                    content.push_byte(ch)
+                    if i + 1 < len {
+                        content.push_byte(text.byte(i + 1))
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if ch == quote {
+                    closed = true
+                    i += 1
+                    break
+                }
+                content.push_byte(ch)
+                i += 1
+            }
+            let tail_str = bytes_to_utf8_lossy(tail.view_of())
+            let content_str = bytes_to_utf8_lossy(content.view_of())
+            let (is_imp, _) = is_import_tail_context(tail_str)
+            let rewritten = if is_imp
+                && closed
+                && !content_str.contains("\\")
+                && !content_str.contains(r"${")
+            {
+                rewrite_one_specifier(content_str, internal_prefix)
+            } else {
+                content_str
+            }
+            out.push_byte(quote)
+            out.push_str(rewritten)
+            if closed {
+                out.push_byte(quote)
+            }
+            tail.clear()
+            tail.push_byte(' ')
+            continue
+        }
+        out.push_byte(b)
+        push_tail_byte(mut tail, b)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rewrite_one_specifier(spec: str, internal_prefix: Option<str>) -> str {
+    if spec.starts_with("./") || spec.starts_with("../") {
+        return map_script_extension_if_vael(spec)
+    }
+    if internal_prefix is .Some(prefix) {
+        match spec {
+            "vaelget:internal" => "${prefix}internal.js",
+            "vaelget:config-internal" => "${prefix}config_internal.js",
+            "vaelget:config" | "vaelget:vpkg" => "${prefix}config_sdk.js",
+            "vael:env" | "vael:hearth" => "${prefix}vaelenv.js",
+            _ => spec.clone(),
+        }
+    } else {
+        spec.clone()
+    }
+}
+
+priv struct ScannedImports {
+    specifiers: Vec<str>,
+    has_dynamic_non_literal: bool,
+}
+
+/// Extracts all static `import`/`export ... from` and dynamic `import("...")`
+/// specifiers from JS/TS source, skipping comments and ordinary string literals.
+priv fn scan_module_imports(source: str) -> ScannedImports {
+    let specifiers: Vec<str> = []
+    let has_dynamic_non_literal: bool = false
+    let len = source.len()
+    let tail = std.bytes.Bytes.with_capacity(128)
+    let i: u64 = 0
+    while i < len {
+        let b = source.byte(i)
+        if b == '/' && i + 1 < len && source.byte(i + 1) == '/' {
+            while i < len && source.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < len && source.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < len && !(source.byte(i) == '*' && source.byte(i + 1) == '/') {
+                i += 1
+            }
+            if i + 1 < len {
+                i += 2
+            } else {
+                i = len
+            }
+            continue
+        }
+        if b == QUOTE_SINGLE || b == QUOTE_DOUBLE || b == QUOTE_BACKTICK {
+            let quote = b
+            i += 1
+            let content = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < len {
+                let ch = source.byte(i)
+                if ch == '\\' {
+                    content.push_byte(ch)
+                    if i + 1 < len {
+                        content.push_byte(source.byte(i + 1))
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if ch == quote {
+                    closed = true
+                    i += 1
+                    break
+                }
+                content.push_byte(ch)
+                i += 1
+            }
+            let tail_str = bytes_to_utf8_lossy(tail.view_of())
+            let (is_imp, _) = is_import_tail_context(tail_str)
+            if is_imp && closed {
+                let content_str = bytes_to_utf8_lossy(content.view_of())
+                if quote == QUOTE_BACKTICK && content_str.contains(r"${") {
+                    has_dynamic_non_literal = true
+                } else {
+                    specifiers.push(content_str)
+                }
+            }
+            tail.clear()
+            tail.push_byte(' ')
+            continue
+        }
+        if b == '(' {
+            let tail_str = bytes_to_utf8_lossy(tail.view_of())
+            let trimmed = trim_tail_end(tail_str)
+            if ends_with_keyword(trimmed, "import") {
+                let j: u64 = i + 1
+                while j < len && is_ascii_ws(source.byte(j)) {
+                    j += 1
+                }
+                if j < len {
+                    let nb = source.byte(j)
+                    if nb != QUOTE_SINGLE && nb != QUOTE_DOUBLE && nb != QUOTE_BACKTICK {
+                        has_dynamic_non_literal = true
+                    }
+                }
+            }
+        }
+        push_tail_byte(mut tail, b)
+        i += 1
+    }
+    ScannedImports {
+        specifiers: specifiers,
+        has_dynamic_non_literal: has_dynamic_non_literal,
+    }
+}
+
+priv fn has_foreign_specifier(text: str) -> bool {
+    text.contains("\"vael:")
+        || text.contains("'vael:")
+        || text.contains("\"node:")
+        || text.contains("'node:")
+}
+
+priv fn foreign_module_hint_text(err_text: str, source: str, helpers: Map<str, Vec<u8>>) -> str {
+    let lower = ascii_lower(err_text)
+    let looks_unresolved = lower.contains("vael:")
+        || lower.contains("node:")
+        || lower.contains("cannot find module")
+        || lower.contains("failed to resolve")
+        || lower.contains("unknown module")
+        || lower.contains("module not found")
+        || lower.contains("no such module")
+        || lower.contains("could not resolve")
+        || lower.contains("does not provide an export")
+    let foreign_in_src: bool = has_foreign_specifier(source)
+    if !foreign_in_src {
+        helpers.for_each { _k, v =>
+            if !foreign_in_src && has_foreign_specifier(bytes_to_utf8_lossy(v.view_of())) {
+                foreign_in_src = true
+            }
+        }
+    }
+    if looks_unresolved && (foreign_in_src || lower.contains("vael:")) {
+        " (host-specific modules are unavailable in standalone vget; pass evaluated JSON to MachineProfile.from_json_value or export pure config data)"
+    } else {
+        ""
+    }
+}
+
+/// Validates all module imports in `source` before static or external execution.
+priv fn validate_source_imports(
+    source: str,
+    allowed_privileged: Set<str>,
+    allow_vael_env_shim: bool,
+    label: str,
+    is_config_mode: bool,
+) fails { vaelget.core.CoreError } {
+    let scanned = scan_module_imports(source)
+    if scanned.has_dynamic_non_literal {
+        fail script_err("non-literal dynamic import() is forbidden in $label")
+    }
+    for spec in scanned.specifiers {
+        let lower = ascii_lower(spec)
+        if spec.starts_with("./") || spec.starts_with("../") {
+            continue
+        }
+        if lower.starts_with("node:") {
+            fail script_err("forbidden module import \"$spec\" in $label")
+        }
+        if lower == "vael:env" || lower == "vael:hearth" {
+            if !allow_vael_env_shim {
+                fail script_err("module \"$spec\" is a declarative config shim and is forbidden in lifecycle scripts ($label); use `vael:os/env` via [demands] script_modules")
+            }
+            continue
+        }
+        if lower.starts_with("vael:") {
+            let canonical = try {
+                vaelget.manifest.validate_script_module(spec)?
+            } catch {
+                _ => fail script_err("unknown or unsupported module import \"$spec\" in $label"),
+            }
+            if vaelget.manifest.is_privileged_script_module(canonical) {
+                if !allowed_privileged.contains(canonical) {
+                    if is_config_mode {
+                        fail script_err("privileged module \"$canonical\" is forbidden during hermetic config evaluation in $label (host-specific modules are unavailable in standalone vget; pass evaluated JSON to MachineProfile.from_json_value or export pure config data)")
+                    } else {
+                        fail script_err("privileged module \"$canonical\" is not declared in [demands] script_modules ($label)")
+                    }
+                }
+            }
+            continue
+        }
+        if lower == "vaelget:config" || lower == "vaelget:vpkg" {
+            if !is_config_mode {
+                fail script_err("module \"$spec\" is only available in config scripts ($label)")
+            }
+            continue
+        }
+        if lower == "vaelget:sdk" || lower == "vaelget:internal" {
+            if is_config_mode {
+                fail script_err("module \"$spec\" is only available in lifecycle scripts ($label)")
+            }
+            continue
+        }
+        if lower == "vaelget:config-internal" {
+            if !is_config_mode {
+                fail script_err("module \"$spec\" is only available in config scripts ($label)")
+            }
+            continue
+        }
+        fail script_err("forbidden external module import \"$spec\" in $label (host-specific modules are unavailable in standalone vget; pass evaluated JSON to MachineProfile.from_json_value or export pure config data)")
+    }
+}
+
+/// Validates `[demands] script_modules` and checks that every privileged module
+/// is explicitly accepted in `capabilities`. Returns the set of canonical
+/// privileged modules granted for this run.
+priv fn validate_demands_script_modules(
+    demands: vaelget.manifest.ManifestDemands,
+    capabilities: ScriptCapabilities,
+) -> Set<str> fails { vaelget.core.CoreError } {
+    let demanded_privileged = Set.new<str>()
+    for raw in demands.script_modules {
+        let canonical = vaelget.manifest.validate_script_module(raw)?
+        if vaelget.manifest.is_privileged_script_module(canonical) {
+            let _ = demanded_privileged.insert(canonical)
+        }
+    }
+    let accept_all = capabilities.accepted_modules.contains("*")
+    if !accept_all {
+        let missing: Vec<str> = []
+        let view = demanded_privileged.items_view()
+        for m in view {
+            if !capabilities.accepted_modules.contains(m) {
+                missing.push(m.clone())
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort()
+            let joined = std.text.join(missing, ", ")
+            fail script_err("script demands privileged host modules [$joined] which were not accepted; re-run with acceptance or configure [demands].auto_accept_script_modules")
+        }
+    }
+    demanded_privileged
+}
+
+// ----- Mini JS/TS expression & statement parser (pure-Blood static evaluator) -----
+
+priv struct JsParser {
+    src: str,
+    pos: u64,
+    depth: u64,
+}
+
+priv const MAX_JS_PARSE_DEPTH: u64 = 64
+
+priv fn JsParser.new(src: str) -> JsParser {
+    JsParser { src: src.clone(), pos: 0, depth: 0 }
+}
+
+priv fn js_parser_new(src: str) -> JsParser {
+    JsParser.new(src)
+}
+
+priv fn js_parser_eof(p: JsParser) -> bool {
+    p.eof()
+}
+
+priv fn js_parser_peek(p: JsParser) -> u8 {
+    p.peek()
+}
+
+priv fn js_parser_skip_ws_comments(mut p: JsParser) -> bool {
+    p.skip_ws_comments()
+}
+
+priv fn js_parser_read_ident(mut p: JsParser) -> Option<str> {
+    p.read_ident()
+}
+
+priv fn js_parser_eat_char(mut p: JsParser, expected: u8) -> bool {
+    p.eat_char(expected)
+}
+
+priv fn js_parser_eat_keyword(mut p: JsParser, kw: str) -> bool {
+    p.eat_keyword(kw)
+}
+
+priv fn js_parser_read_string(mut p: JsParser) -> Option<str> {
+    p.read_string()
+}
+
+priv fn js_parser_parse_expr(
+    mut p: JsParser,
+    ctx_opt: Option<ScriptContext>,
+    sdk_param: str,
+    allow_config_wrappers: bool,
+    vael_env_define_packages_is_identity: bool,
+) -> Option<JsVal> {
+    p.parse_expr(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity)
+}
+
+priv fn JsParser.eof(p: JsParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn JsParser.peek(p: JsParser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0 }
+}
+
+priv fn JsParser.skip_ws_comments(mut p: JsParser) -> bool {
+    let len = p.src.len()
+    while p.pos < len {
+        let b = p.src.byte(p.pos)
+        if is_ascii_ws(b) {
+            p.pos += 1
+            continue
+        }
+        if b == '/' && p.pos + 1 < len && p.src.byte(p.pos + 1) == '/' {
+            p.pos += 2
+            while p.pos < len && p.src.byte(p.pos) != '\n' {
+                p.pos += 1
+            }
+            continue
+        }
+        if b == '/' && p.pos + 1 < len && p.src.byte(p.pos + 1) == '*' {
+            p.pos += 2
+            let closed: bool = false
+            while p.pos + 1 < len {
+                if p.src.byte(p.pos) == '*' && p.src.byte(p.pos + 1) == '/' {
+                    p.pos += 2
+                    closed = true
+                    break
+                }
+                p.pos += 1
+            }
+            if !closed {
+                return false
+            }
+            continue
+        }
+        break
+    }
+    true
+}
+
+priv fn JsParser.read_ident(mut p: JsParser) -> Option<str> {
+    if !p.skip_ws_comments() || p.eof() {
+        return .None
+    }
+    if !is_ident_start(p.peek()) {
+        return .None
+    }
+    let start = p.pos
+    p.pos += 1
+    while !p.eof() && is_ident_cont(p.peek()) {
+        p.pos += 1
+    }
+    .Some(p.src[start..p.pos].clone())
+}
+
+priv fn JsParser.eat_char(mut p: JsParser, expected: u8) -> bool {
+    if !p.skip_ws_comments() || p.eof() {
+        return false
+    }
+    if p.peek() == expected {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn JsParser.eat_keyword(mut p: JsParser, kw: str) -> bool {
+    let saved = p.pos
+    if p.read_ident() is .Some(id) && id == kw {
+        true
+    } else {
+        p.pos = saved
+        false
+    }
+}
+
+priv fn JsParser.read_string(mut p: JsParser) -> Option<str> {
+    if !p.skip_ws_comments() || p.eof() {
+        return .None
+    }
+    let quote = p.peek()
+    if quote != QUOTE_DOUBLE && quote != QUOTE_SINGLE && quote != QUOTE_BACKTICK {
+        return .None
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    let len = p.src.len()
+    while p.pos < len {
+        let ch = p.src.byte(p.pos)
+        if ch == quote {
+            p.pos += 1
+            return match try out.to_str() {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        }
+        if quote == QUOTE_BACKTICK && ch == '$' && p.pos + 1 < len && p.src.byte(p.pos + 1) == '{' {
+            return .None
+        }
+        if ch == '\\' {
+            p.pos += 1
+            if p.pos >= len {
+                return .None
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1
+            match esc {
+                QUOTE_DOUBLE => out.push_byte(QUOTE_DOUBLE),
+                QUOTE_SINGLE => out.push_byte(QUOTE_SINGLE),
+                QUOTE_BACKTICK => out.push_byte(QUOTE_BACKTICK),
+                '\\' => out.push_byte('\\'),
+                '/' => out.push_byte('/'),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                'b' => out.push_byte(8),
+                'f' => out.push_byte(12),
+                '0' => out.push_byte(0),
+                'x' => {
+                    if p.pos + 2 > len {
+                        return .None
+                    }
+                    let .Some(h1) = hex_val(p.src.byte(p.pos)) else { return .None }
+                    let .Some(h2) = hex_val(p.src.byte(p.pos + 1)) else { return .None }
+                    p.pos += 2
+                    let cp = h1 * 16 + h2
+                    if cp < 0x80 {
+                        out.push_byte(cp.to_u8())
+                    } else {
+                        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    }
+                },
+                'u' => {
+                    if p.pos + 4 > len {
+                        return .None
+                    }
+                    let .Some(h1) = hex_val(p.src.byte(p.pos)) else { return .None }
+                    let .Some(h2) = hex_val(p.src.byte(p.pos + 1)) else { return .None }
+                    let .Some(h3) = hex_val(p.src.byte(p.pos + 2)) else { return .None }
+                    let .Some(h4) = hex_val(p.src.byte(p.pos + 3)) else { return .None }
+                    p.pos += 4
+                    let cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+                    if cp >= 0xd800 && cp <= 0xdfff {
+                        return .None
+                    }
+                    if cp < 0x80 {
+                        out.push_byte(cp.to_u8())
+                    } else if cp < 0x800 {
+                        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    } else {
+                        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+                        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+                        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+                    }
+                },
+                _ => out.push_byte(esc),
+            }
+            continue
+        }
+        out.push_byte(ch)
+        p.pos += 1
+    }
+    .None
+}
+
+priv fn JsParser.read_number(mut p: JsParser) -> Option<JsVal> {
+    if !p.skip_ws_comments() || p.eof() {
+        return .None
+    }
+    let start = p.pos
+    let neg: bool = false
+    if p.peek() == '-' {
+        neg = true
+        p.pos += 1
+    }
+    if p.eof() || !is_digit(p.peek()) {
+        p.pos = start
+        return .None
+    }
+    // Check 0x / 0o / 0b radix prefixes
+    if p.peek() == '0' && p.pos + 1 < p.src.len() {
+        let next = p.src.byte(p.pos + 1)
+        if (next == 'x' || next == 'X') || (next == 'o' || next == 'O') || (next == 'b' || next == 'B') {
+            if neg {
+                p.pos = start
+                return .None
+            }
+            let base: u64 = if next == 'x' || next == 'X' { 16 } else if next == 'o' || next == 'O' { 8 } else { 2 }
+            p.pos += 2
+            let digits_start = p.pos
+            let acc: u64 = 0
+            while !p.eof() {
+                let c = p.peek()
+                if c == '_' {
+                    p.pos += 1
+                    continue
+                }
+                let .Some(dv) = hex_val(c) else { break }
+                if dv.to_u64() >= base {
+                    return .None
+                }
+                if acc > (std.u64.MAX - dv.to_u64()) / base {
+                    return .None
+                }
+                acc = acc * base + dv.to_u64()
+                p.pos += 1
+            }
+            if p.pos == digits_start {
+                return .None
+            }
+            if !p.eof() && is_ident_cont(p.peek()) {
+                return .None
+            }
+            return .Some(JsVal.Uint { v: acc })
+        }
+    }
+    let is_float: bool = false
+    while !p.eof() && (is_digit(p.peek()) || p.peek() == '_') {
+        p.pos += 1
+    }
+    if !p.eof() && p.peek() == '.' {
+        is_float = true
+        p.pos += 1
+        if p.eof() || !is_digit(p.peek()) {
+            return .None
+        }
+        while !p.eof() && (is_digit(p.peek()) || p.peek() == '_') {
+            p.pos += 1
+        }
+    }
+    if !p.eof() && (p.peek() == 'e' || p.peek() == 'E') {
+        is_float = true
+        p.pos += 1
+        if !p.eof() && (p.peek() == '+' || p.peek() == '-') {
+            p.pos += 1
+        }
+        if p.eof() || !is_digit(p.peek()) {
+            return .None
+        }
+        while !p.eof() && (is_digit(p.peek()) || p.peek() == '_') {
+            p.pos += 1
+        }
+    }
+    if !p.eof() && is_ident_cont(p.peek()) {
+        p.pos = start
+        return .None
+    }
+    let raw = p.src[start..p.pos].clone().replace("_", "")
+    if is_float {
+        .Some(JsVal.Float { text: raw })
+    } else if neg {
+        let parsed_i: Option<i64> = try std.num.parse_i64(raw)
+        match parsed_i {
+            .Some(n) => .Some(JsVal.Int { v: n }),
+            .None => .None,
+        }
+    } else {
+        let parsed_u: Option<u64> = try std.num.parse_u64(raw)
+        match parsed_u {
+            .Some(n) => .Some(JsVal.Uint { v: n }),
+            .None => .None,
+        }
+    }
+}
+
+priv fn JsParser.skip_as_const(mut p: JsParser) {
+    let saved = p.pos
+    if p.eat_keyword("as") && p.eat_keyword("const") {
+        return
+    }
+    p.pos = saved
+}
+
+priv fn JsParser.parse_expr(
+    mut p: JsParser,
+    ctx_opt: Option<ScriptContext>,
+    sdk_param: str,
+    allow_config_wrappers: bool,
+    vael_env_define_packages_is_identity: bool,
+) -> Option<JsVal> {
+    if p.depth >= MAX_JS_PARSE_DEPTH || !p.skip_ws_comments() || p.eof() {
+        return .None
+    }
+    p.depth += 1
+    let res = p.parse_expr_inner(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity)
+    p.depth -= 1
+    if res is .Some(v) {
+        p.skip_as_const()
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn JsParser.parse_expr_inner(
+    mut p: JsParser,
+    ctx_opt: Option<ScriptContext>,
+    sdk_param: str,
+    allow_config_wrappers: bool,
+    vael_env_define_packages_is_identity: bool,
+) -> Option<JsVal> {
+    let b = p.peek()
+    if b == QUOTE_DOUBLE || b == QUOTE_SINGLE || b == QUOTE_BACKTICK {
+        let .Some(s) = p.read_string() else { return .None }
+        return .Some(JsVal.Str { v: s })
+    }
+    if b == '[' {
+        p.pos += 1
+        let items: Vec<JsVal> = []
+        if p.eat_char(']') {
+            return .Some(JsVal.Array { items: items })
+        }
+        loop {
+            let .Some(item) = p.parse_expr(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity) else {
+                return .None
+            }
+            items.push(item)
+            if p.eat_char(',') {
+                if p.eat_char(']') {
+                    return .Some(JsVal.Array { items: items })
+                }
+                continue
+            }
+            if p.eat_char(']') {
+                return .Some(JsVal.Array { items: items })
+            }
+            return .None
+        }
+    }
+    if b == '{' {
+        p.pos += 1
+        let entries: Vec<JsEntry> = []
+        if p.eat_char('}') {
+            return .Some(JsVal.Object { entries: entries })
+        }
+        loop {
+            if !p.skip_ws_comments() || p.eof() {
+                return .None
+            }
+            let kb = p.peek()
+            let key: str = if kb == QUOTE_DOUBLE || kb == QUOTE_SINGLE || kb == QUOTE_BACKTICK {
+                let .Some(ks) = p.read_string() else { return .None }
+                ks
+            } else if is_ident_start(kb) {
+                let .Some(ks) = p.read_ident() else { return .None }
+                ks
+            } else if is_digit(kb) {
+                let .Some(nv) = p.read_number() else { return .None }
+                match nv {
+                    .Uint { v } => std.text.show(v),
+                    _ => return .None,
+                }
+            } else {
+                return .None
+            }
+            if !p.eat_char(':') {
+                return .None
+            }
+            let .Some(val) = p.parse_expr(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity) else {
+                return .None
+            }
+            js_obj_set(mut entries, key, val)
+            if p.eat_char(',') {
+                if p.eat_char('}') {
+                    return .Some(JsVal.Object { entries: entries })
+                }
+                continue
+            }
+            if p.eat_char('}') {
+                return .Some(JsVal.Object { entries: entries })
+            }
+            return .None
+        }
+    }
+    if b == '(' {
+        p.pos += 1
+        let .Some(inner) = p.parse_expr(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity) else {
+            return .None
+        }
+        if !p.eat_char(')') {
+            return .None
+        }
+        return .Some(inner)
+    }
+    if b == '-' || is_digit(b) {
+        return p.read_number()
+    }
+    if is_ident_start(b) {
+        let .Some(ident) = p.read_ident() else { return .None }
+        if ident == "true" {
+            return .Some(JsVal.Bool { v: true })
+        }
+        if ident == "false" {
+            return .Some(JsVal.Bool { v: false })
+        }
+        if ident == "null" || ident == "undefined" {
+            return .Some(JsVal.Null)
+        }
+        // Check static `vg.context.<field>` / `vg.context.vars.<key>` in lifecycle mode
+        if ctx_opt is .Some(ctx) && !sdk_param.is_empty() && ident == sdk_param {
+            if p.eat_char('.') && p.eat_keyword("context") && p.eat_char('.') {
+                let .Some(field) = p.read_ident() else { return .None }
+                return match field {
+                    "packageId" => .Some(JsVal.Str { v: ctx.package_id.clone() }),
+                    "version" => .Some(JsVal.Str { v: ctx.version.clone() }),
+                    "name" => .Some(JsVal.Str { v: ctx.name.clone() }),
+                    "os" => .Some(JsVal.Str { v: ctx.os.clone() }),
+                    "arch" => .Some(JsVal.Str { v: ctx.arch.clone() }),
+                    "scope" => .Some(JsVal.Str { v: ctx.scope.clone() }),
+                    "stagingFiles" => {
+                        let arr: Vec<JsVal> = []
+                        for sf in ctx.staging_files {
+                            arr.push(JsVal.Str { v: sf.clone() })
+                        }
+                        .Some(JsVal.Array { items: arr })
+                    },
+                    "vars" => {
+                        if p.eat_char('.') {
+                            let .Some(vk) = p.read_ident() else { return .None }
+                            match ctx.vars.get_cloned(vk) {
+                                .Some(vv) => .Some(JsVal.Str { v: vv }),
+                                .None => .Some(JsVal.Null),
+                            }
+                        } else {
+                            let entries: Vec<JsEntry> = []
+                            ctx.vars.for_each { k, v =>
+                                js_obj_set(mut entries, k, JsVal.Str { v: v.clone() })
+                            }
+                            .Some(JsVal.Object { entries: entries })
+                        }
+                    },
+                    _ => .None,
+                }
+            }
+            return .None
+        }
+        // Check config identity/tagging wrapper calls
+        if allow_config_wrappers && p.eat_char('(') {
+            let .Some(arg) = p.parse_expr(ctx_opt, sdk_param, allow_config_wrappers, vael_env_define_packages_is_identity) else {
+                return .None
+            }
+            if p.eat_char(',') {
+                if !p.eat_char(')') {
+                    return .None
+                }
+            } else if !p.eat_char(')') {
+                return .None
+            }
+            return match ident {
+                "defineConfig" | "defineProject" | "defineTask" | "defineJob"
+                | "defineContext" | "defineEnv" | "defineVault" => .Some(arg),
+                "defineMachineConfig" => match arg {
+                    .Object { entries } => {
+                        let next = entries.clone()
+                        js_obj_set(mut next, "__vaelgetKind", JsVal.Str { v: "machine_profile" })
+                        .Some(JsVal.Object { entries: next })
+                    },
+                    _ => .None,
+                },
+                "defineBundle" => match arg {
+                    .Object { entries } => {
+                        let next = entries.clone()
+                        js_obj_set(mut next, "__vaelgetKind", JsVal.Str { v: "bundle" })
+                        .Some(JsVal.Object { entries: next })
+                    },
+                    _ => .None,
+                },
+                "definePackages" => {
+                    if vael_env_define_packages_is_identity {
+                        .Some(arg)
+                    } else {
+                        match arg {
+                            .Object { entries } => {
+                                if js_obj_get(entries.view_of(), "__vaelgetKind") is .Some(.Str { v: "machine_profile" })
+                                    && js_obj_has(entries.view_of(), "packages")
+                                {
+                                    .Some(JsVal.Object { entries: entries.clone() })
+                                } else {
+                                    let wrapped: Vec<JsEntry> = []
+                                    js_obj_set(mut wrapped, "__vaelgetKind", JsVal.Str { v: "machine_profile" })
+                                    js_obj_set(mut wrapped, "packages", arg)
+                                    .Some(JsVal.Object { entries: wrapped })
+                                }
+                            },
+                            .Array { .. } => {
+                                let wrapped: Vec<JsEntry> = []
+                                js_obj_set(mut wrapped, "__vaelgetKind", JsVal.Str { v: "machine_profile" })
+                                js_obj_set(mut wrapped, "packages", arg)
+                                .Some(JsVal.Object { entries: wrapped })
+                            },
+                            _ => .None,
+                        }
+                    }
+                },
+                _ => .None,
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+// ----- Static lifecycle script evaluator -----
+
+priv fn js_val_as_str_vec(v: JsVal) -> Option<Vec<str>> {
+    match v {
+        .Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str { v: s } => out.push(s.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn build_static_action_json(method: str, args: [JsVal]) -> Option<str> {
+    let entries: Vec<JsEntry> = []
+    match method {
+        "mkdir" => {
+            if args.len() != 2 { return .None }
+            let .Some(root) = js_val_as_str(args[0]) else { return .None }
+            let .Some(path) = js_val_as_str(args[1]) else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "create_dir" })
+            js_obj_set(mut entries, "root", JsVal.Str { v: root })
+            js_obj_set(mut entries, "path", JsVal.Str { v: path })
+        },
+        "copyFile" => {
+            if args.len() < 3 || args.len() > 4 { return .None }
+            let .Some(src) = js_val_as_str(args[0]) else { return .None }
+            let .Some(root) = js_val_as_str(args[1]) else { return .None }
+            let .Some(dest) = js_val_as_str(args[2]) else { return .None }
+            let executable: bool = false
+            let overwrite: bool = false
+            if args.len() == 4 {
+                match args[3] {
+                    .Object { entries: opts } => {
+                        if js_obj_get(opts.view_of(), "executable") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            executable = b
+                        }
+                        if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            overwrite = b
+                        }
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "copy_file" })
+            js_obj_set(mut entries, "src", JsVal.Str { v: src })
+            js_obj_set(mut entries, "root", JsVal.Str { v: root })
+            js_obj_set(mut entries, "dest", JsVal.Str { v: dest })
+            js_obj_set(mut entries, "executable", JsVal.Bool { v: executable })
+            js_obj_set(mut entries, "overwrite", JsVal.Bool { v: overwrite })
+        },
+        "copyDir" => {
+            if args.len() < 3 || args.len() > 4 { return .None }
+            let .Some(src) = js_val_as_str(args[0]) else { return .None }
+            let .Some(root) = js_val_as_str(args[1]) else { return .None }
+            let .Some(dest) = js_val_as_str(args[2]) else { return .None }
+            let overwrite: bool = false
+            let allow_rel: bool = false
+            if args.len() == 4 {
+                match args[3] {
+                    .Object { entries: opts } => {
+                        if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            overwrite = b
+                        }
+                        if js_obj_get(opts.view_of(), "allowRelativeSymlinks") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            allow_rel = b
+                        }
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "copy_dir" })
+            js_obj_set(mut entries, "src", JsVal.Str { v: src })
+            js_obj_set(mut entries, "root", JsVal.Str { v: root })
+            js_obj_set(mut entries, "dest", JsVal.Str { v: dest })
+            js_obj_set(mut entries, "overwrite", JsVal.Bool { v: overwrite })
+            js_obj_set(mut entries, "allow_relative_symlinks", JsVal.Bool { v: allow_rel })
+        },
+        "writeFile" => {
+            if args.len() < 3 || args.len() > 4 { return .None }
+            let .Some(root) = js_val_as_str(args[0]) else { return .None }
+            let .Some(dest) = js_val_as_str(args[1]) else { return .None }
+            let .Some(content) = js_val_as_str(args[2]) else { return .None }
+            let executable: bool = false
+            let overwrite: bool = false
+            if args.len() == 4 {
+                match args[3] {
+                    .Object { entries: opts } => {
+                        if js_obj_get(opts.view_of(), "executable") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            executable = b
+                        }
+                        if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            overwrite = b
+                        }
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "write_file" })
+            js_obj_set(mut entries, "root", JsVal.Str { v: root })
+            js_obj_set(mut entries, "dest", JsVal.Str { v: dest })
+            js_obj_set(mut entries, "content", JsVal.Str { v: content })
+            js_obj_set(mut entries, "executable", JsVal.Bool { v: executable })
+            js_obj_set(mut entries, "overwrite", JsVal.Bool { v: overwrite })
+        },
+        "writeConfig" => {
+            if args.len() < 2 || args.len() > 3 { return .None }
+            let .Some(dest) = js_val_as_str(args[0]) else { return .None }
+            let .Some(content) = js_val_as_str(args[1]) else { return .None }
+            let executable: bool = false
+            let overwrite: bool = false
+            if args.len() == 3 {
+                match args[2] {
+                    .Object { entries: opts } => {
+                        if js_obj_get(opts.view_of(), "executable") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            executable = b
+                        }
+                        if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                            let .Some(b) = js_val_as_bool(v) else { return .None }
+                            overwrite = b
+                        }
+                    },
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "write_file" })
+            js_obj_set(mut entries, "root", JsVal.Str { v: "config" })
+            js_obj_set(mut entries, "dest", JsVal.Str { v: dest })
+            js_obj_set(mut entries, "content", JsVal.Str { v: content })
+            js_obj_set(mut entries, "executable", JsVal.Bool { v: executable })
+            js_obj_set(mut entries, "overwrite", JsVal.Bool { v: overwrite })
+        },
+        "installBin" => {
+            if args.len() < 1 || args.len() > 2 { return .None }
+            let .Some(src) = js_val_as_str(args[0]) else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "install_bin" })
+            js_obj_set(mut entries, "src", JsVal.Str { v: src })
+            if args.len() == 2 {
+                match args[1] {
+                    .Str { v: nm } => js_obj_set(mut entries, "name", JsVal.Str { v: nm.clone() }),
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+        },
+        "installFont" => {
+            if args.len() < 1 || args.len() > 2 { return .None }
+            let .Some(src) = js_val_as_str(args[0]) else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "install_font" })
+            js_obj_set(mut entries, "src", JsVal.Str { v: src })
+            if args.len() == 2 {
+                match args[1] {
+                    .Str { v: nm } => js_obj_set(mut entries, "name", JsVal.Str { v: nm.clone() }),
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+        },
+        "installIcon" => {
+            if args.len() < 2 || args.len() > 3 { return .None }
+            let .Some(src) = js_val_as_str(args[0]) else { return .None }
+            let .Some(nm) = js_val_as_str(args[1]) else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "install_icon" })
+            js_obj_set(mut entries, "src", JsVal.Str { v: src })
+            js_obj_set(mut entries, "name", JsVal.Str { v: nm })
+            if args.len() == 3 {
+                match args[2] {
+                    .Str { v: sz } => js_obj_set(mut entries, "size", JsVal.Str { v: sz.clone() }),
+                    .Null => {},
+                    _ => return .None,
+                }
+            }
+        },
+        "installDesktopIcon" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(nm) = js_obj_get(opts.view_of(), "name") else { return .None }
+            let .Some(ex) = js_obj_get(opts.view_of(), "exec") else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "install_desktop_icon" })
+            js_obj_set(mut entries, "name", nm)
+            js_obj_set(mut entries, "exec", ex)
+            if js_obj_get(opts.view_of(), "icon") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "icon", v)
+            }
+            if js_obj_get(opts.view_of(), "comment") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "comment", v)
+            }
+            if js_obj_get(opts.view_of(), "categories") is .Some(v) {
+                let .Some(_) = js_val_as_str_vec(v) else { return .None }
+                js_obj_set(mut entries, "categories", v)
+            }
+            if js_obj_get(opts.view_of(), "terminal") is .Some(v) {
+                let .Some(b) = js_val_as_bool(v) else { return .None }
+                js_obj_set(mut entries, "terminal", JsVal.Bool { v: b })
+            }
+        },
+        "installMenuEntry" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(nm) = js_obj_get(opts.view_of(), "name") else { return .None }
+            let .Some(ex) = js_obj_get(opts.view_of(), "exec") else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "install_menu_entry" })
+            js_obj_set(mut entries, "name", nm)
+            js_obj_set(mut entries, "exec", ex)
+            if js_obj_get(opts.view_of(), "icon") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "icon", v)
+            }
+            if js_obj_get(opts.view_of(), "comment") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "comment", v)
+            }
+            if js_obj_get(opts.view_of(), "categories") is .Some(v) {
+                let .Some(_) = js_val_as_str_vec(v) else { return .None }
+                js_obj_set(mut entries, "categories", v)
+            }
+            if js_obj_get(opts.view_of(), "mimeTypes") is .Some(v) {
+                let .Some(_) = js_val_as_str_vec(v) else { return .None }
+                js_obj_set(mut entries, "mime_types", v)
+            }
+            if js_obj_get(opts.view_of(), "terminal") is .Some(v) {
+                let .Some(b) = js_val_as_bool(v) else { return .None }
+                js_obj_set(mut entries, "terminal", JsVal.Bool { v: b })
+            }
+        },
+        "registerFileExtension" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(ext) = js_obj_get(opts.view_of(), "extension") else { return .None }
+            let .Some(mime) = js_obj_get(opts.view_of(), "mimeType") else { return .None }
+            let .Some(app) = js_obj_get(opts.view_of(), "appName") else { return .None }
+            let .Some(ex) = js_obj_get(opts.view_of(), "exec") else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "register_file_extension" })
+            js_obj_set(mut entries, "extension", ext)
+            js_obj_set(mut entries, "mime_type", mime)
+            js_obj_set(mut entries, "app_name", app)
+            js_obj_set(mut entries, "exec", ex)
+            if js_obj_get(opts.view_of(), "icon") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "icon", v)
+            }
+            if js_obj_get(opts.view_of(), "description") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "description", v)
+            }
+        },
+        "extractArchive" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(src) = js_obj_get(opts.view_of(), "src") else { return .None }
+            let .Some(fmt) = js_obj_get(opts.view_of(), "format") else { return .None }
+            let .Some(root) = js_obj_get(opts.view_of(), "root") else { return .None }
+            let .Some(dest) = js_val_as_str(js_obj_get(opts.view_of(), "dest") ?? JsVal.Null) else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "extract_archive" })
+            js_obj_set(mut entries, "src", src)
+            js_obj_set(mut entries, "format", fmt)
+            js_obj_set(mut entries, "root", root)
+            js_obj_set(mut entries, "dest", JsVal.Str { v: dest })
+            if js_obj_get(opts.view_of(), "stripComponents") is .Some(v) {
+                js_obj_set(mut entries, "strip_components", v)
+            }
+            if js_obj_get(opts.view_of(), "members") is .Some(v) {
+                js_obj_set(mut entries, "members", v)
+            }
+            if js_obj_get(opts.view_of(), "sha256") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "sha256", v)
+            }
+            if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                js_obj_set(mut entries, "overwrite", v)
+            }
+            if js_obj_get(opts.view_of(), "allowRelativeSymlinks") is .Some(v) {
+                js_obj_set(mut entries, "allow_relative_symlinks", v)
+            }
+        },
+        "setPermissions" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(root) = js_obj_get(opts.view_of(), "root") else { return .None }
+            let .Some(path) = js_obj_get(opts.view_of(), "path") else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "set_permissions" })
+            js_obj_set(mut entries, "root", root)
+            js_obj_set(mut entries, "path", path)
+            if js_obj_get(opts.view_of(), "preset") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "preset", v)
+            }
+            if js_obj_get(opts.view_of(), "unixMode") is .Some(v) {
+                js_obj_set(mut entries, "unix_mode", v)
+            }
+            if js_obj_get(opts.view_of(), "windowsAcl") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "windows_acl", v)
+            }
+            if js_obj_get(opts.view_of(), "recursive") is .Some(v) {
+                js_obj_set(mut entries, "recursive", v)
+            }
+        },
+        "installService" | "installScheduledTask" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let action_name = if method == "installService" { "install_service" } else { "install_scheduled_task" }
+            js_obj_set(mut entries, "action", JsVal.Str { v: action_name })
+            let .Some(nm) = js_obj_get(opts.view_of(), "name") else { return .None }
+            let .Some(desc) = js_obj_get(opts.view_of(), "description") else { return .None }
+            let .Some(ex) = js_obj_get(opts.view_of(), "exec") else { return .None }
+            let .Some(trig_val) = js_obj_get(opts.view_of(), "trigger") else { return .None }
+            let .Object { entries: trig_raw } = trig_val else { return .None }
+            let trig: Vec<JsEntry> = []
+            for te in trig_raw {
+                let tk = if te.key == "keepAlive" { "keep_alive" } else { te.key.clone() }
+                js_obj_set(mut trig, tk, te.value)
+            }
+            js_obj_set(mut entries, "name", nm)
+            js_obj_set(mut entries, "description", desc)
+            js_obj_set(mut entries, "exec", ex)
+            js_obj_set(mut entries, "trigger", JsVal.Object { entries: trig })
+            if js_obj_get(opts.view_of(), "args") is .Some(v) {
+                js_obj_set(mut entries, "args", v)
+            }
+            if js_obj_get(opts.view_of(), "env") is .Some(v) {
+                js_obj_set(mut entries, "env", v)
+            }
+            if js_obj_get(opts.view_of(), "workingDir") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "working_dir", v)
+            }
+            if js_obj_get(opts.view_of(), "enable") is .Some(v) {
+                js_obj_set(mut entries, "enable", v)
+            }
+            if js_obj_get(opts.view_of(), "startNow") is .Some(v) {
+                js_obj_set(mut entries, "start_now", v)
+            }
+        },
+        "killProcess" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(nm) = js_obj_get(opts.view_of(), "name") else { return .None }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "kill_process" })
+            js_obj_set(mut entries, "name", nm)
+            if js_obj_get(opts.view_of(), "gracefulTimeoutMs") is .Some(v) {
+                js_obj_set(mut entries, "graceful_timeout_ms", v)
+            }
+            if js_obj_get(opts.view_of(), "force") is .Some(v) {
+                js_obj_set(mut entries, "force", v)
+            }
+        },
+        "setRegistryValue" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(hive) = js_obj_get(opts.view_of(), "hive") else { return .None }
+            let .Some(subkey) = js_obj_get(opts.view_of(), "subkey") else { return .None }
+            let .Some(val) = js_obj_get(opts.view_of(), "value") else { return .None }
+            let nm_val = js_obj_get(opts.view_of(), "name") ?? JsVal.Str { v: "" }
+            js_obj_set(mut entries, "action", JsVal.Str { v: "set_registry_value" })
+            js_obj_set(mut entries, "hive", hive)
+            js_obj_set(mut entries, "subkey", subkey)
+            js_obj_set(mut entries, "name", nm_val)
+            js_obj_set(mut entries, "value", val)
+            if js_obj_get(opts.view_of(), "overwrite") is .Some(v) {
+                js_obj_set(mut entries, "overwrite", v)
+            }
+        },
+        "setEnv" => {
+            if args.len() != 1 { return .None }
+            let .Object { entries: opts } = args[0] else { return .None }
+            let .Some(key_val) = js_obj_get(opts.view_of(), "key") else { return .None }
+            // Reject removed `relPath` alias just like sdk.js + action validation
+            js_obj_set(mut entries, "action", JsVal.Str { v: "set_env" })
+            js_obj_set(mut entries, "key", key_val)
+            let has_val: bool = false
+            let has_root: bool = false
+            let has_path: bool = false
+            if js_obj_get(opts.view_of(), "value") is .Some(v) && !(v is .Null) {
+                has_val = true
+                js_obj_set(mut entries, "value", v)
+            }
+            if js_obj_get(opts.view_of(), "root") is .Some(v) && !(v is .Null) {
+                has_root = true
+                js_obj_set(mut entries, "root", v)
+            }
+            if js_obj_get(opts.view_of(), "path") is .Some(v) && !(v is .Null) {
+                has_path = true
+                js_obj_set(mut entries, "rel_path", v)
+            }
+            if !has_val && !has_root && has_path {
+                js_obj_set(mut entries, "root", JsVal.Str { v: "system" })
+            }
+            if js_obj_get(opts.view_of(), "op") is .Some(v) && !(v is .Null) {
+                js_obj_set(mut entries, "op", v)
+            }
+            // Also detect unknown keys like relPath that would make static eval diverge from sdk.js
+            if js_obj_has(opts.view_of(), "relPath") {
+                return .None
+            }
+        },
+        "addToPath" => {
+            js_obj_set(mut entries, "action", JsVal.Str { v: "add_to_path" })
+            if args.is_empty() {
+                js_obj_set(mut entries, "root", JsVal.Str { v: "bin" })
+            } else if args.len() == 1 {
+                let .Object { entries: opts } = args[0] else { return .None }
+                let root_val = match js_obj_get(opts.view_of(), "root") {
+                    .Some(v) if !(v is .Null) => v,
+                    _ => JsVal.Str { v: "bin" },
+                }
+                js_obj_set(mut entries, "root", root_val)
+                if js_obj_get(opts.view_of(), "path") is .Some(v) && !(v is .Null) {
+                    js_obj_set(mut entries, "rel_path", v)
+                }
+            } else {
+                return .None
+            }
+        },
+        _ => return .None,
+    }
+    .Some(js_val_to_std_json_str(JsVal.Object { entries: entries }))
+}
+
+priv fn skip_ts_type_annotation(mut p: JsParser) -> bool {
+    let depth: u64 = 0
+    let len = p.src.len()
+    while p.pos < len {
+        let b = p.src.byte(p.pos)
+        if b == '/' && p.pos + 1 < len && p.src.byte(p.pos + 1) == '/' {
+            while p.pos < len && p.src.byte(p.pos) != '\n' {
+                p.pos += 1
+            }
+            continue
+        }
+        if b == '(' || b == '{' || b == '[' || b == '<' {
+            depth += 1
+            p.pos += 1
+            continue
+        }
+        if b == ')' || b == '}' || b == ']' || b == '>' {
+            if depth == 0 {
+                return true
+            }
+            depth -= 1
+            p.pos += 1
+            continue
+        }
+        if depth == 0 && (b == ',' || b == '=' || b == ';') {
+            return true
+        }
+        p.pos += 1
+    }
+    depth == 0
+}
+
+priv fn skip_ts_interface_or_type(mut p: JsParser) -> bool {
+    let saved = p.pos
+    let .Some(kw) = p.read_ident() else {
+        p.pos = saved
+        return false
+    }
+    if kw == "interface" {
+        let _ = p.read_ident() ?? return false
+        if !p.eat_char('{') {
+            p.pos = saved
+            return false
+        }
+        let depth: u64 = 1
+        while !p.eof() && depth > 0 {
+            let b = p.peek()
+            p.pos += 1
+            if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                depth -= 1
+            }
+        }
+        return depth == 0
+    }
+    if kw == "type" {
+        let _ = p.read_ident() ?? return false
+        if !p.eat_char('=') {
+            p.pos = saved
+            return false
+        }
+        while !p.eof() {
+            let b = p.peek()
+            p.pos += 1
+            if b == ';' {
+                return true
+            }
+            if b == '\n' {
+                return true
+            }
+        }
+        return true
+    }
+    p.pos = saved
+    false
+}
+
+priv fn parse_fn_param_name(mut p: JsParser) -> Option<str> {
+    if !p.eat_char('(') {
+        return .None
+    }
+    if p.eat_char(')') {
+        return .Some("")
+    }
+    let .Some(param) = p.read_ident() else { return .None }
+    if p.eat_char(':') {
+        if !skip_ts_type_annotation(mut p) {
+            return .None
+        }
+    }
+    if !p.eat_char(')') {
+        return .None
+    }
+    .Some(param)
+}
+
+priv fn skip_optional_return_type(mut p: JsParser) -> bool {
+    if p.eat_char(':') {
+        let depth: u64 = 0
+        let len = p.src.len()
+        while p.pos < len {
+            let b = p.src.byte(p.pos)
+            if b == '{' && depth == 0 {
+                return true
+            }
+            if b == '(' || b == '{' || b == '[' || b == '<' {
+                depth += 1
+            } else if b == ')' || b == '}' || b == ']' || b == '>' {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            p.pos += 1
+        }
+        return false
+    }
+    true
+}
+
+priv fn eval_static_fn_body(
+    mut p: JsParser,
+    sdk_param: str,
+    context: ScriptContext,
+    mut actions_json: Vec<str>,
+    mut stdout: std.bytes.Bytes,
+    mut stderr: std.bytes.Bytes,
+) -> bool {
+    if !p.eat_char('{') {
+        return false
+    }
+    loop {
+        if !p.skip_ws_comments() {
+            return false
+        }
+        if p.eat_char(';') {
+            continue
+        }
+        if p.eat_char('}') {
+            return true
+        }
+        let .Some(recv) = p.read_ident() else { return false }
+        if !p.eat_char('.') {
+            return false
+        }
+        let .Some(method) = p.read_ident() else { return false }
+        if !p.eat_char('(') {
+            return false
+        }
+        let args: Vec<JsVal> = []
+        if !p.eat_char(')') {
+            loop {
+                let .Some(arg) = p.parse_expr(.Some(context.clone()), sdk_param, false, false) else {
+                    return false
+                }
+                args.push(arg)
+                if p.eat_char(',') {
+                    if p.eat_char(')') {
+                        break
+                    }
+                    continue
+                }
+                if p.eat_char(')') {
+                    break
+                }
+                return false
+            }
+        }
+        let _ = p.eat_char(';')
+        if recv == "console" && (method == "log" || method == "error") {
+            let line = std.bytes.Bytes.new()
+            for i in 0..args.len() {
+                if i > 0 {
+                    line.push_byte(' ')
+                }
+                match args[i] {
+                    .Str { v: s } => line.push_str(s),
+                    .Bool { v: b } => line.push_str(if b { "true" } else { "false" }),
+                    .Int { v: n } => line.push_i64(n),
+                    .Uint { v: n } => line.push_u64(n),
+                    .Float { text } => line.push_str(text),
+                    .Null => line.push_str("null"),
+                    _ => return false,
+                }
+            }
+            line.push_byte('\n')
+            let line_str = line.to_str() catch {
+                std.Malformed {} => return false,
+            }
+            if method == "log" {
+                stdout.push_str(line_str)
+            } else {
+                stderr.push_str(line_str)
+            }
+        } else if !sdk_param.is_empty() && recv == sdk_param {
+            let .Some(action_json) = build_static_action_json(method, args.view_of()) else {
+                return false
+            }
+            actions_json.push(action_json)
+        } else {
+            return false
+        }
+    }
+}
+
+/// Attempts pure-Blood static evaluation of a simple declarative lifecycle script
+/// (`export function install(vg) { ... }`, `export default { install(vg) { ... } }`,
+/// or `export default function(vg) { ... }`). Returns `.None` whenever the script
+/// uses dynamic JS/TS constructs so the caller can delegate to an external runner.
+priv fn try_eval_lifecycle_static(
+    source: str,
+    context: ScriptContext,
+    lifecycle: str,
+) -> Option<(Vec<str>, str, str)> {
+    let p = JsParser.new(source)
+    let matched_entry: bool = false
+    let actions_json: Vec<str> = []
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+
+    while p.skip_ws_comments() && !p.eof() {
+        if skip_ts_interface_or_type(mut p) {
+            continue
+        }
+        if !p.eat_keyword("export") {
+            return .None
+        }
+        if p.eat_keyword("default") {
+            let saved = p.pos
+            let _ = p.eat_keyword("async")
+            if p.eat_keyword("function") {
+                let _ = p.read_ident()
+                let .Some(param) = parse_fn_param_name(mut p) else { return .None }
+                if !skip_optional_return_type(mut p) { return .None }
+                if !eval_static_fn_body(mut p, param, context, mut actions_json, mut stdout, mut stderr) {
+                    return .None
+                }
+                matched_entry = true
+                let _ = p.eat_char(';')
+                continue
+            }
+            p.pos = saved
+            if p.eat_char('{') {
+                // `export default { install(vg) { ... } }`
+                loop {
+                    if !p.skip_ws_comments() { return .None }
+                    if p.eat_char('}') {
+                        break
+                    }
+                    let _ = p.eat_keyword("async")
+                    let .Some(mname) = p.read_ident() else { return .None }
+                    let .Some(param) = parse_fn_param_name(mut p) else { return .None }
+                    if !skip_optional_return_type(mut p) { return .None }
+                    if mname == lifecycle {
+                        if !eval_static_fn_body(mut p, param, context, mut actions_json, mut stdout, mut stderr) {
+                            return .None
+                        }
+                        matched_entry = true
+                    } else {
+                        let dummy_a: Vec<str> = []
+                        let dummy_o = std.bytes.Bytes.new()
+                        let dummy_e = std.bytes.Bytes.new()
+                        if !eval_static_fn_body(mut p, param, context, mut dummy_a, mut dummy_o, mut dummy_e) {
+                            return .None
+                        }
+                    }
+                    let _ = p.eat_char(',')
+                }
+                let _ = p.eat_char(';')
+                continue
+            }
+            return .None
+        }
+        let _ = p.eat_keyword("async")
+        if !p.eat_keyword("function") {
+            return .None
+        }
+        let .Some(fname) = p.read_ident() else { return .None }
+        let .Some(param) = parse_fn_param_name(mut p) else { return .None }
+        if !skip_optional_return_type(mut p) { return .None }
+        if fname == lifecycle {
+            if !eval_static_fn_body(mut p, param, context, mut actions_json, mut stdout, mut stderr) {
+                return .None
+            }
+            matched_entry = true
+        } else {
+            let dummy_a: Vec<str> = []
+            let dummy_o = std.bytes.Bytes.new()
+            let dummy_e = std.bytes.Bytes.new()
+            if !eval_static_fn_body(mut p, param, context, mut dummy_a, mut dummy_o, mut dummy_e) {
+                return .None
+            }
+        }
+        let _ = p.eat_char(';')
+    }
+
+    if !matched_entry {
+        return .None
+    }
+    let out_s = stdout.to_str() catch {
+        std.Malformed {} => return .None,
+    }
+    let err_s = stderr.to_str() catch {
+        std.Malformed {} => return .None,
+    }
+    .Some((actions_json, clamp_capture(out_s), clamp_capture(err_s)))
+}
+
+// ----- External JS/TS runner execution via `neotales.exec` -----
+
+priv fn find_js_runner() -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    for i in 0..RUNNER_CANDIDATES.len() {
+        let name = RUNNER_CANDIDATES[i]
+        if neotales.exec.which(name) is .Some(path) {
+            return .Some((name, path))
+        }
+    }
+    .None
+}
+
+priv fn extract_marked_json(raw_stdout: str, marker: str) -> Option<(str, str)> {
+    let lines = raw_stdout.lines()
+    let found_idx: Option<u64> = .None
+    for i in 0..lines.len() {
+        if lines[i].starts_with(marker) {
+            found_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = found_idx else { return .None }
+    let line = lines[idx]
+    let payload = line[marker.len()..line.len()].clone()
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        if i != idx {
+            kept.push(lines[i].clone())
+        }
+    }
+    let clean = std.text.join(kept, "\n")
+    .Some((payload, clamp_capture(clean)))
+}
+
+priv fn write_staged_file(path: str, content: [u8]) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if (try std.path.parent_in(flavor, path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+    let owned: Vec<u8> = []
+    for b in content {
+        owned.push(b)
+    }
+    std.sys.Fs.write(path, owned) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn write_staged_text(path: str, content: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    write_staged_file(path, std.bytes.of_str(content).view_of())?
+}
+
+priv struct StagedRunInput {
+    bucket: str,
+    entry_rel: str,
+    entry_bytes: Vec<u8>,
+    extra_files: Map<str, Vec<u8>>,
+    internal_js_name: str,
+    internal_js_body: str,
+    runner_js: str,
+    marker: str,
+    demanded_privileged: Set<str>,
+    options: ScriptOptions,
+    context_hint_src: str,
+}
+
+priv fn run_staged_js(
+    input: StagedRunInput,
+    is_config_mode: bool,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let .Some((runner_name, runner_path)) = find_js_runner() else {
+        fail script_err("no supported JavaScript/TypeScript runner found on PATH (checked vjs, vaeljs, deno, bun, node)")
+    }
+
+    let td = std.r#test.TempDir.with_prefix("vaelget-script-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        execute_in_temp_dir(td.path(), runner_name, runner_path, input, is_config_mode)?
+    }
+    td.close_quiet()
+    match res {
+        .Ok(val) => val,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn execute_in_temp_dir(
+    root: str,
+    runner_name: str,
+    runner_path: str,
+    input: StagedRunInput,
+    is_config_mode: bool,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    let internal_dir = std.path.join_in(flavor, root, "vaelget_internal")
+    let bucket_dir = std.path.join_in(flavor, root, input.bucket)
+    let readable_files: Vec<str> = []
+
+    let internal_path = std.path.join_in(flavor, internal_dir, input.internal_js_name)
+    write_staged_text(internal_path, input.internal_js_body)?
+    readable_files.push(internal_path)
+
+    let sdk_path = std.path.join_in(flavor, internal_dir, "sdk.js")
+    let rewritten_sdk = rewrite_import_specifiers(std.bytes.of_str(SDK_JS).view_of(), .Some("./"))
+    write_staged_file(sdk_path, rewritten_sdk.view_of())?
+    readable_files.push(sdk_path)
+
+    let cfg_sdk_path = std.path.join_in(flavor, internal_dir, "config_sdk.js")
+    write_staged_text(cfg_sdk_path, CONFIG_SDK_JS)?
+    readable_files.push(cfg_sdk_path)
+
+    let vaelenv_path = std.path.join_in(flavor, internal_dir, "vaelenv.js")
+    write_staged_text(vaelenv_path, VAELENV_MODULE_JS)?
+    readable_files.push(vaelenv_path)
+
+    let stage_err: Option<vaelget.core.CoreError> = .None
+    input.extra_files.for_each { rel, bytes =>
+        if stage_err.is_none() {
+            let safe_res = try {
+                let norm = vaelget.core.validate_relative_path(rel)?
+                let mapped = map_script_extension_if_vael(norm)
+                let dst = std.path.join_in(flavor, bucket_dir, mapped)
+                let prefix = relative_prefix_to_internal(mapped)
+                let rewritten = rewrite_import_specifiers(bytes.view_of(), .Some(prefix))
+                write_staged_file(dst, rewritten.view_of())?
+                dst
+            }
+            match safe_res {
+                .Ok(dst) => readable_files.push(dst),
+                .Err(e) => stage_err = .Some(e),
+            }
+        }
+    }
+    if stage_err is .Some(e) {
+        fail e
+    }
+
+    let entry_dst = std.path.join_in(flavor, bucket_dir, input.entry_rel)
+    let entry_prefix = relative_prefix_to_internal(input.entry_rel)
+    let rewritten_entry = rewrite_import_specifiers(input.entry_bytes.view_of(), .Some(entry_prefix))
+    write_staged_file(entry_dst, rewritten_entry.view_of())?
+    readable_files.push(entry_dst)
+
+    let runner_path_js = std.path.join_in(flavor, internal_dir, "runner.js")
+    write_staged_text(runner_path_js, input.runner_js)?
+    readable_files.push(runner_path_js.clone())
+
+    let allow_fs = input.demanded_privileged.contains("vael:fs")
+    let allow_env = input.demanded_privileged.contains("vael:os/env")
+    let allow_net = input.demanded_privileged.contains("vael:fetch")
+    let allow_run = input.demanded_privileged.contains("vael:exec")
+
+    let cmd = neotales.exec.Command.new(runner_path)
+        .cwd(root)
+        .timeout_ms(input.options.timeout_ms)
+        .max_output_bytes(input.options.max_output_bytes)
+    if !allow_env {
+        cmd = cmd.env_clear()
+    }
+    if runner_name == "vjs" || runner_name == "vaeljs" {
+        cmd = cmd
+            .arg("--only-explicit")
+            .arg("--no-config")
+            .arg("--no-npm")
+            .arg("--no-allow-remote")
+            .arg("--no-node-compat")
+            .arg("--deny-ffi")
+        if allow_fs {
+            cmd = cmd.arg("--allow-fs=read,write")
+        } else {
+            cmd = cmd.arg("--deny-fs=write")
+            for rf in readable_files {
+                cmd = cmd.arg("--allow-fs=read@path:$rf")
+            }
+        }
+        cmd = cmd.arg(if allow_env { "--allow-env" } else { "--deny-env" })
+        cmd = cmd.arg(if allow_net { "--allow-net" } else { "--deny-net" })
+        cmd = cmd.arg(if allow_run { "--allow-run" } else { "--deny-run" })
+        cmd = cmd.arg(runner_path_js)
+    } else if runner_name == "deno" {
+        cmd = cmd
+            .arg("run")
+            .arg("--no-prompt")
+            .arg("--no-npm")
+            .arg("--cached-only")
+        if allow_fs {
+            cmd = cmd.arg("--allow-read").arg("--allow-write")
+        } else {
+            cmd = cmd.arg("--allow-read=$root")
+        }
+        if allow_env {
+            cmd = cmd.arg("--allow-env")
+        }
+        if allow_net {
+            cmd = cmd.arg("--allow-net")
+        }
+        if allow_run {
+            cmd = cmd.arg("--allow-run")
+        }
+        cmd = cmd.arg(runner_path_js)
+    } else {
+        cmd = cmd.arg(runner_path_js)
+    }
+
+    let out = cmd.output() catch {
+        err => {
+            let desc = err.describe()
+            let hint = if is_config_mode {
+                foreign_module_hint_text(desc, input.context_hint_src, input.extra_files)
+            } else {
+                ""
+            }
+            fail script_err("script execution failed: $desc$hint")
+        },
+    }
+    let stdout_raw = out.text()
+    let stderr_raw = clamp_capture(out.error_text())
+    if !out.is_ok() {
+        let hint = if is_config_mode {
+            foreign_module_hint_text(stderr_raw, input.context_hint_src, input.extra_files)
+        } else {
+            ""
+        }
+        let suffix = if stderr_raw.is_empty() { "" } else { " (stderr: $stderr_raw)" }
+        fail script_err("script execution failed: runner exited with ${out.code}$hint$suffix")
+    }
+    let .Some((payload, clean_stdout)) = extract_marked_json(stdout_raw, input.marker) else {
+        let suffix = if stderr_raw.is_empty() { "" } else { " (stderr: $stderr_raw)" }
+        fail script_err("script did not submit expected JSON payload$suffix")
+    }
+    if payload.len() > MAX_SCRIPT_OUTPUT_BYTES {
+        fail script_err("emitted script payload exceeds 4 MiB")
+    }
+    (payload, clean_stdout, stderr_raw)
+}
+
+priv fn render_lifecycle_internal_js(context_json: str, marker: str) -> str {
+    let ctx_lit = json_quote(context_json)
+    let marker_lit = json_quote(marker)
+    let max_bytes = std.text.show(MAX_SCRIPT_OUTPUT_BYTES)
+    """
+    const __origLog = console.log;
+    const __contextJson = $ctx_lit;
+    const __marker = $marker_lit;
+    let __submitted = false;
+    export function getContextJson() {
+      return __contextJson;
+    }
+    export function submitActionsJson(payload) {
+      if (typeof payload !== "string") {
+        throw new TypeError("submitActionsJson expects a string");
+      }
+      if (payload.length > $max_bytes) {
+        throw new RangeError("emitted actions payload exceeds 4 MiB");
+      }
+      __submitted = true;
+      __origLog(__marker + payload);
+    }
+    export function __wasSubmitted() {
+      return __submitted;
+    }
+    """
+}
+
+priv fn render_lifecycle_runner_js(pkg_specifier: str, lifecycle: str) -> str {
+    let pkg_lit = json_quote(pkg_specifier)
+    """
+    import { submitActionsJson } from "./internal.js";
+    import sdk, { __serializeActions } from "./sdk.js";
+    import * as pkgMod from $pkg_lit;
+
+    const entry = typeof pkgMod.$lifecycle === "function"
+      ? pkgMod.$lifecycle
+      : (typeof pkgMod.default?.$lifecycle === "function" ? pkgMod.default.$lifecycle
+      : (typeof pkgMod.default === "function" ? pkgMod.default : null));
+
+    if (!entry) {
+      throw new Error("$lifecycle script must export an `$lifecycle(vg)` function or default function");
+    }
+
+    await entry(sdk);
+    submitActionsJson(__serializeActions());
+    """
+}
+
+priv fn compute_marker(prefix: str, bytes: [u8]) -> str {
+    let digest = vaelget.core.sha256_hex(bytes)
+    "__VAELGET_${prefix}_${digest}__:"
+}
+
+// ----- Public lifecycle script runners -----
+
+/// Executes a constrained JS/TS install script with empty `ManifestDemands` (`User` scope).
+pub fn run_install_script(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let scope: vaelget.core.InstallScope = match context.scope {
+        "global" => .Global,
+        "project" => .Project,
+        _ => .User,
+    }
+    run_install_script_with_demands(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        vaelget.manifest.ManifestDemands.empty(),
+    )?
+}
+
+/// Executes a constrained JS/TS install script enforcing `demands` and `scope`
+/// with zero privileged host module grants.
+pub fn run_install_script_with_demands(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    run_install_script_with_capabilities(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        ScriptCapabilities.empty(),
+    )?
+}
+
+/// Executes an install script enforcing `demands`, `scope`, and approved [[ScriptCapabilities]].
+pub fn run_install_script_with_capabilities(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+    capabilities: ScriptCapabilities,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    run_lifecycle_script(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        capabilities,
+        "install",
+    )?
+}
+
+/// Executes a constrained JS/TS uninstall script with empty `ManifestDemands` (`User` scope).
+pub fn run_uninstall_script(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let scope: vaelget.core.InstallScope = match context.scope {
+        "global" => .Global,
+        "project" => .Project,
+        _ => .User,
+    }
+    run_uninstall_script_with_demands(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        vaelget.manifest.ManifestDemands.empty(),
+    )?
+}
+
+/// Executes an uninstall script with no privileged module grants.
+pub fn run_uninstall_script_with_demands(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    run_uninstall_script_with_capabilities(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        ScriptCapabilities.empty(),
+    )?
+}
+
+/// Executes an uninstall script with explicitly approved [[ScriptCapabilities]].
+pub fn run_uninstall_script_with_capabilities(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+    capabilities: ScriptCapabilities,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    run_lifecycle_script(
+        script_rel_path,
+        script_source,
+        extra_pkg_files,
+        context,
+        options,
+        scope,
+        demands,
+        capabilities,
+        "uninstall",
+    )?
+}
+
+priv fn run_lifecycle_script(
+    script_rel_path: str,
+    script_source: [u8],
+    extra_pkg_files: Map<str, Vec<u8>>,
+    context: ScriptContext,
+    options: ScriptOptions,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+    capabilities: ScriptCapabilities,
+    lifecycle: str,
+) -> ScriptOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_vsh_script_path(script_rel_path) {
+        return run_vsh_lifecycle_script(
+            script_rel_path,
+            script_source,
+            extra_pkg_files,
+            context,
+            options,
+            scope,
+            demands,
+            capabilities,
+            lifecycle,
+        )?
+    }
+    if script_source.len() > MAX_SCRIPT_BYTES {
+        fail script_err("script $script_rel_path exceeds 1 MiB size limit")
+    }
+    let normalized_script = normalize_script_path(script_rel_path)?
+    let demanded_privileged = validate_demands_script_modules(demands, capabilities)?
+
+    let source_text = bytes_to_utf8_lossy(script_source)
+    validate_source_imports(source_text, demanded_privileged, false, script_rel_path, false)?
+
+    let helper_err: Option<vaelget.core.CoreError> = .None
+    extra_pkg_files.for_each { rel, bytes =>
+        if helper_err.is_none() {
+            let check = try {
+                let _ = vaelget.core.validate_relative_path(rel)?
+                if bytes.len() > MAX_SCRIPT_BYTES {
+                    fail script_err("helper script $rel exceeds 1 MiB size limit")
+                }
+                let htext = bytes_to_utf8_lossy(bytes.view_of())
+                validate_source_imports(htext, demanded_privileged, false, rel, false)?
+            }
+            if check is .Err(e) {
+                helper_err = .Some(e)
+            }
+        }
+    }
+    if helper_err is .Some(e) {
+        fail e
+    }
+
+    let (raw_actions_json, stdout, stderr) = if extra_pkg_files.len() == 0
+        && demanded_privileged.len() == 0
+        && try_eval_lifecycle_static(source_text, context, lifecycle) is .Some((items, so, se))
+    {
+        let joined = std.text.join(items, ",")
+        ("[$joined]", so, se)
+    } else {
+        if !options.allow_external_runner {
+            fail script_err("script requires dynamic JavaScript/TypeScript evaluation, which is disabled (allow_external_runner = false)")
+        }
+        let context_json = context.to_json()
+        let marker = compute_marker("ACT", script_source)
+        let entry_owned: Vec<u8> = []
+        for b in script_source {
+            entry_owned.push(b)
+        }
+        let staged = StagedRunInput {
+            bucket: "pkg",
+            entry_rel: normalized_script,
+            entry_bytes: entry_owned,
+            extra_files: extra_pkg_files.clone(),
+            internal_js_name: "internal.js",
+            internal_js_body: render_lifecycle_internal_js(context_json, marker),
+            runner_js: render_lifecycle_runner_js("../pkg/$normalized_script", lifecycle),
+            marker: marker,
+            demanded_privileged: demanded_privileged,
+            options: options,
+            context_hint_src: source_text,
+        }
+        run_staged_js(staged, false)?
+    }
+
+    let actions = parse_and_validate_actions(raw_actions_json, scope, demands)?
+    ScriptOutput {
+        actions: actions,
+        stdout: stdout,
+        stderr: stderr,
+    }
+}
+
+priv fn parse_and_validate_actions(
+    raw_json: str,
+    scope: vaelget.core.InstallScope,
+    demands: vaelget.manifest.ManifestDemands,
+) -> Vec<vaelget.manifest.InstallAction> fails { vaelget.core.CoreError } {
+    if raw_json.len() > MAX_SCRIPT_OUTPUT_BYTES {
+        fail script_err("emitted actions payload exceeds 4 MiB")
+    }
+    let parsed = std.json.Value.parse(raw_json) catch {
+        err => fail script_err("invalid actions emitted by script: ${std.text.show(err)}"),
+    }
+    let actions: Vec<vaelget.manifest.InstallAction> = []
+    match parsed {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item_json = items.get(i).encode()
+                let action = vaelget.manifest.InstallAction.from_json(item_json) catch {
+                    err => fail script_err("invalid actions emitted by script: ${err.display()}"),
+                }
+                vaelget.manifest.validate_action_with_demands(action, scope, demands)?
+                actions.push(action)
+            }
+        },
+        _ => fail script_err("invalid actions emitted by script: expected JSON array"),
+    }
+    actions
+}

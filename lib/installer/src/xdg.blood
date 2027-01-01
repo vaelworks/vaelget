@@ -1,0 +1,130 @@
+namespace vaelget.installer;
+
+/// Recorded XDG cache/database refresh operation (`kind = "xdg_refresh"`) so
+/// uninstall refreshes the corresponding database after owned files are removed.
+@derive(Eq, Show, std.Json)
+pub struct XdgRefreshRecord {
+    pub kind: str,
+    pub path: str,
+}
+
+priv fn should_run_xdg(target_os: vaelget.core.TargetOs, sandboxed: bool, xdg_enabled: bool) -> bool {
+    if !xdg_enabled || sandboxed {
+        return false
+    }
+    if vaelget.core.TargetOs.current() != .Linux {
+        return false
+    }
+    match target_os {
+        .Linux | .Any => true,
+        _ => false,
+    }
+}
+
+priv fn run_hook_quiet(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = neotales.exec.Command.new(program)
+        .args(args)
+        .stdin_text("")
+        .stdout(.Null)
+        .stderr(.Null)
+    cmd.status_ok() ?? false
+}
+
+/// Refreshes the Freedesktop desktop entry database (`update-desktop-database`).
+/// Skipped when `sandboxed` is `true`, `xdg_enabled` is `false`, or host/target is not Linux.
+pub fn refresh_desktop_database(
+    menu_dir: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    run_hook_quiet("update-desktop-database", [menu_dir.clone()])
+}
+
+/// Refreshes the Freedesktop shared-mime-info database (`update-mime-database`).
+/// Expects `mime_packages_dir` (e.g. `$XDG_DATA_HOME/mime/packages`) and passes
+/// its parent `mime/` directory to `update-mime-database`.
+pub fn refresh_mime_database(
+    mime_packages_dir: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    let mime_root = std.path.parent(mime_packages_dir) catch {
+        NotFound {} => mime_packages_dir.clone(),
+    }
+    run_hook_quiet("update-mime-database", [mime_root])
+}
+
+/// Registers a default handler `.desktop` filename for `mime_type` via `xdg-mime default`.
+pub fn register_xdg_mime_default(
+    desktop_filename: str,
+    mime_type: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    run_hook_quiet("xdg-mime", ["default", desktop_filename.clone(), mime_type.clone()])
+}
+
+/// Marks a Linux desktop shortcut `.desktop` file trusted via `gio set`.
+pub fn mark_desktop_shortcut_trusted(
+    desktop_file: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    run_hook_quiet("gio", ["set", desktop_file.clone(), "metadata::trusted", "true"])
+}
+
+/// Refreshes GTK icon cache (`gtk-update-icon-cache -f -t`) on live Linux.
+pub fn refresh_icon_cache(
+    icons_dir: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    run_hook_quiet("gtk-update-icon-cache", ["-f", "-t", icons_dir.clone()])
+}
+
+/// Refreshes Fontconfig cache (`fc-cache -f`) on live Linux.
+pub fn refresh_font_cache(
+    fonts_dir: str,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+    xdg_enabled: bool,
+) -> bool needs { std.sys.Process } {
+    if !should_run_xdg(target_os, sandboxed, xdg_enabled) {
+        return false
+    }
+    run_hook_quiet("fc-cache", ["-f", fonts_dir.clone()])
+}
+
+/// Re-runs the XDG database/cache refresh recorded in `record` on uninstall.
+pub fn replay_xdg_refresh(record: XdgRefreshRecord) needs { std.sys.Process } {
+    if vaelget.core.TargetOs.current() != .Linux {
+        return
+    }
+    match record.kind {
+        "desktop_db" => { let _ = refresh_desktop_database(record.path, .Linux, false, true) },
+        "mime_db" => { let _ = refresh_mime_database(record.path, .Linux, false, true) },
+        "icons" => { let _ = refresh_icon_cache(record.path, .Linux, false, true) },
+        "fonts" => { let _ = refresh_font_cache(record.path, .Linux, false, true) },
+        _ => {},
+    }
+}

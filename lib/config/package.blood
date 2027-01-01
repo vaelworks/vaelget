@@ -1,0 +1,13 @@
+/// Strict configuration validation, Neoenv tool profile parsing, and cross-platform safe root resolution for Vaelget.
+Package {
+    name: "vaelget.config"
+    version: "0.0.0-alpha.0"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "vaelenv", source: .Git { url: "https://github.com/vaelworks/vaelenv.git", rev: "625596b142b68982f9c4a4c71651de3173e6d776", path: "lib/vaelenv" }, caps: [.Fs] }
+    ]
+}

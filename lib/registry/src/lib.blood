@@ -1,0 +1,3861 @@
+namespace vaelget.registry;
+
+priv const MAX_META_DEPTH: u64 = 8
+priv const MAX_SOLVER_STEPS: u64 = 10_000
+
+// ----- Prompt-aligned high-level registry index & entry types -----
+
+/// Artifact file location, digest, optional size, and optional detached signature path.
+@derive(Eq, Show)
+pub struct ArtifactEntry {
+    pub path: str,
+    pub sha256: str,
+    pub size_bytes: Option<u64> = .None,
+    pub signature_path: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ArtifactEntryWire {
+    path: str,
+    sha256: str,
+    @std.Json(omit_empty: true) size_bytes: Option<u64> = .None,
+    @std.Json(omit_empty: true) signature_path: Option<str> = .None,
+}
+
+/// Approved alias mapping entry in a `RegistryIndex`.
+@derive(Eq, Show)
+pub struct AliasEntry {
+    pub alias: vaelget.core.PackageAlias,
+    pub id: vaelget.core.PackageId,
+}
+
+/// One published version entry with artifact metadata in a package index.
+@derive(Eq, Show)
+pub struct PackageVersionEntry {
+    pub version: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub artifact: ArtifactEntry,
+    pub manifest_sha256: str,
+    pub manifest_path: str,
+    pub targets: Vec<vaelget.core.TargetTriple> = [],
+    pub highest_risk: str,
+    pub yanked: bool = false,
+}
+
+/// Summary entry for one package inside `RegistryIndex` (`index.json` / `index.json.zst`).
+@derive(Eq, Show)
+pub struct PackageIndexEntry {
+    pub id: vaelget.core.PackageId,
+    pub name: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub latest_version: str,
+    pub description: Option<str> = .None,
+    pub tags: Vec<vaelget.core.PackageTag> = [],
+    pub aliases: Vec<vaelget.core.PackageAlias> = [],
+    pub targets: Vec<vaelget.core.TargetTriple> = [],
+    pub highest_risk: str,
+    pub index_sha256: str,
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PackageIndexEntryWire {
+    id: str,
+    name: str,
+    kind: str,
+    latest_version: str,
+    @std.Json(omit_empty: true) description: Option<str> = .None,
+    tags: Vec<str> = [],
+    @std.Json(omit_empty: true) aliases: Vec<str> = [],
+    targets: Vec<TargetTripleWire> = [],
+    highest_risk: str,
+    index_sha256: str,
+}
+
+/// Derived JSON snapshot stored at `index.json` and `index.json.zst`.
+@derive(Eq, Show)
+pub struct RegistryIndex {
+    pub schema_version: u32,
+    pub name: str,
+    pub base_url: Option<str> = .None,
+    pub snapshot_version: u64,
+    pub generated_at: str,
+    pub expires_at: Option<str> = .None,
+    pub packages: Vec<PackageIndexEntry> = [],
+    pub aliases: Vec<AliasEntry> = [],
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RegistryIndexWire {
+    schema_version: u32,
+    name: str,
+    @std.Json(omit_empty: true) base_url: Option<str> = .None,
+    snapshot_version: u64,
+    generated_at: str,
+    @std.Json(omit_empty: true) expires_at: Option<str> = .None,
+    packages: Vec<PackageIndexEntryWire> = [],
+    aliases: Vec<ApprovedAliasWire> = [],
+}
+
+priv fn registry_index_to_wire(idx: RegistryIndex) -> RegistryIndexWire {
+    let pkgs: Vec<PackageIndexEntryWire> = []
+    for p in idx.packages {
+        pkgs.push(PackageIndexEntryWire {
+            id: p.id.as_str(),
+            name: p.name.clone(),
+            kind: p.kind.as_str(),
+            latest_version: p.latest_version.clone(),
+            description: p.description.clone(),
+            tags: tags_to_strs(p.tags.view_of()),
+            aliases: aliases_to_strs(p.aliases.view_of()),
+            targets: targets_to_wire(p.targets.view_of()),
+            highest_risk: p.highest_risk.clone(),
+            index_sha256: p.index_sha256.clone(),
+        })
+    }
+    let als: Vec<ApprovedAliasWire> = []
+    for a in idx.aliases {
+        als.push(ApprovedAliasWire {
+            alias: a.alias.as_str(),
+            id: a.id.as_str(),
+        })
+    }
+    RegistryIndexWire {
+        schema_version: idx.schema_version,
+        name: idx.name.clone(),
+        base_url: idx.base_url.clone(),
+        snapshot_version: idx.snapshot_version,
+        generated_at: idx.generated_at.clone(),
+        expires_at: idx.expires_at.clone(),
+        packages: pkgs,
+        aliases: als,
+    }
+}
+
+priv fn registry_index_from_wire(w: RegistryIndexWire) -> RegistryIndex fails { vaelget.core.CoreError } {
+    let pkgs: Vec<PackageIndexEntry> = []
+    for p in w.packages {
+        pkgs.push(PackageIndexEntry {
+            id: vaelget.core.PackageId.new(p.id)?,
+            name: p.name.clone(),
+            kind: vaelget.manifest.PackageKind.parse(p.kind)?,
+            latest_version: p.latest_version.clone(),
+            description: p.description.clone(),
+            tags: tags_from_strs(p.tags.view_of())?,
+            aliases: aliases_from_strs(p.aliases.view_of())?,
+            targets: targets_from_wire(p.targets.view_of())?,
+            highest_risk: p.highest_risk.clone(),
+            index_sha256: p.index_sha256.clone(),
+        })
+    }
+    let als: Vec<AliasEntry> = []
+    for a in w.aliases {
+        als.push(AliasEntry {
+            alias: vaelget.core.PackageAlias.new(a.alias)?,
+            id: vaelget.core.PackageId.new(a.id)?,
+        })
+    }
+    RegistryIndex {
+        schema_version: w.schema_version,
+        name: w.name.clone(),
+        base_url: w.base_url.clone(),
+        snapshot_version: w.snapshot_version,
+        generated_at: w.generated_at.clone(),
+        expires_at: w.expires_at.clone(),
+        packages: pkgs,
+        aliases: als,
+    }
+}
+
+/// Encodes a `RegistryIndex` to pretty-printed JSON bytes.
+pub fn RegistryIndex.to_json_bytes(idx: RegistryIndex) -> Vec<u8> fails { vaelget.core.CoreError } {
+    json_encode_pretty_bytes(registry_index_to_wire(idx))?
+}
+
+/// Decodes a `RegistryIndex` from JSON bytes.
+pub fn RegistryIndex.from_json_bytes(bytes: [u8]) -> RegistryIndex fails { vaelget.core.CoreError } {
+    let text = utf8_from_slice(bytes, "index.json")?
+    let wire = std.json.decode<RegistryIndexWire>(text) catch {
+        err => fail reg_err("invalid index.json: ${err.format()}"),
+    }
+    registry_index_from_wire(wire)?
+}
+
+/// Compresses a `RegistryIndex` to zstd-compressed JSON bytes (`index.json.zst`).
+pub fn RegistryIndex.to_zst(idx: RegistryIndex) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let json = idx.to_json_bytes()?
+    std.compress.zstd.compress(json.view_of())
+}
+
+/// Decompresses and decodes `index.json.zst`.
+pub fn RegistryIndex.from_zst(bytes: [u8]) -> RegistryIndex fails { vaelget.core.CoreError } {
+    let text = zstd_decompress_utf8(bytes, "index.json.zst")?
+    let wire = std.json.decode<RegistryIndexWire>(text) catch {
+        err => fail reg_err("invalid index.json.zst: ${err.format()}"),
+    }
+    registry_index_from_wire(wire)?
+}
+
+priv fn build_registry_index(
+    feed: FeedDescriptor,
+    catalog: [CatalogEntry],
+    aliases: [ApprovedAliasEntry],
+) -> RegistryIndex {
+    let pkgs: Vec<PackageIndexEntry> = []
+    for e in catalog {
+        pkgs.push(PackageIndexEntry {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            kind: e.kind,
+            latest_version: e.latest.clone(),
+            description: e.summary.clone(),
+            tags: e.tags.clone(),
+            aliases: e.aliases.clone(),
+            targets: e.targets.clone(),
+            highest_risk: e.highest_risk.clone(),
+            index_sha256: e.index_sha256.clone(),
+        })
+    }
+    let als: Vec<AliasEntry> = []
+    for a in aliases {
+        als.push(AliasEntry {
+            alias: a.alias.clone(),
+            id: a.id.clone(),
+        })
+    }
+    RegistryIndex {
+        schema_version: feed.schema_version,
+        name: feed.name.clone(),
+        base_url: feed.base_url.clone(),
+        snapshot_version: feed.snapshot_version,
+        generated_at: feed.generated_at.clone(),
+        expires_at: feed.expires_at.clone(),
+        packages: pkgs,
+        aliases: als,
+    }
+}
+
+// ----- Rust v1/v2 parity models -----
+
+/// Top-level `registry.toml` metadata (or synthesized from v2 `feed.json` + `catalog.ndjson.zst`).
+@derive(Eq, Show)
+pub struct RegistryMetadata {
+    pub schema_version: u32,
+    pub name: str,
+    pub base_url: Option<str> = .None,
+    pub packages: Vec<RegistrySummary> = [],
+}
+
+/// Summary entry stored inside `RegistryMetadata` for search and listing.
+@derive(Eq, Show)
+pub struct RegistrySummary {
+    pub id: vaelget.core.PackageId,
+    pub name: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub latest_version: str,
+    pub description: Option<str> = .None,
+    pub tags: Vec<vaelget.core.PackageTag> = [],
+    pub aliases: Vec<vaelget.core.PackageAlias> = [],
+}
+
+/// Per-package full version index.
+@derive(Eq, Show)
+pub struct PackageIndex {
+    pub id: vaelget.core.PackageId,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub tags: Vec<vaelget.core.PackageTag> = [],
+    pub versions: Vec<PublishedVersion> = [],
+}
+
+/// One published version entry inside `PackageIndex`.
+@derive(Eq, Show)
+pub struct PublishedVersion {
+    pub version: str,
+    pub kind: vaelget.manifest.PackageKind,
+    pub sha256: str,
+    pub artifact: str,
+    pub manifest_toml: str,
+    pub targets: Vec<vaelget.core.TargetTriple> = [],
+    pub yanked: bool = false,
+}
+
+/// Result of resolving a package (including recursive metapackage resolution) for a target triple.
+@derive(Eq, Show)
+pub enum ResolvedArtifact {
+    Vpkg {
+        id: vaelget.core.PackageId,
+        version: str,
+        location: str,
+        sha256: str,
+        manifest: vaelget.manifest.VaelManifest,
+    },
+    VpkgUrl {
+        id: vaelget.core.PackageId,
+        version: str,
+        url: str,
+        sha256: str,
+    },
+    External {
+        id: vaelget.core.PackageId,
+        version: str,
+        manifest: vaelget.manifest.VaelManifest,
+        source: vaelget.manifest.ExternalSource,
+    },
+    Ospm {
+        id: vaelget.core.PackageId,
+        version: str,
+        ospm: vaelget.manifest.OspmTarget,
+    },
+}
+
+/// High-level resolved package record pairing identity, version, artifact, and optional manifest.
+@derive(Eq, Show)
+pub struct ResolvedPackage {
+    pub id: vaelget.core.PackageId,
+    pub version: str,
+    pub artifact: ResolvedArtifact,
+    pub manifest: Option<vaelget.manifest.VaelManifest> = .None,
+}
+
+/// Ranked search result returned by `search_packages`.
+@derive(Eq, Show)
+pub struct SearchMatch {
+    pub entry: RegistrySummary,
+    pub score: u32,
+    pub matched_alias: Option<vaelget.core.PackageAlias> = .None,
+}
+
+/// One selected package and its active dependency declarations in a dependency graph.
+@derive(Eq, Show)
+pub struct ResolvedGraphNode {
+    pub id: vaelget.core.PackageId,
+    pub resolved_id: vaelget.core.PackageId,
+    pub version: str,
+    pub artifact: ResolvedArtifact,
+    pub manifest: Option<vaelget.manifest.VaelManifest> = .None,
+    pub concrete_manifest: Option<vaelget.manifest.VaelManifest> = .None,
+    pub dependencies: Vec<vaelget.manifest.DependencySpec> = [],
+    pub is_root: bool,
+    pub already_installed_version: Option<str> = .None,
+}
+
+/// Packages in deterministic dependency-first installation order.
+@derive(Eq, Show)
+pub struct DependencyResolution {
+    pub install_order: Vec<ResolvedGraphNode>,
+}
+
+// ----- Sorting and version comparison helpers -----
+
+priv fn compare_semver_strs(a: str, b: str) -> Ordering {
+    let va = try semver.Version.parse(a)
+    let vb = try semver.Version.parse(b)
+    match (va, vb) {
+        (.Ok(x), .Ok(y)) => {
+            if x < y {
+                .Less
+            } else if x > y {
+                .Greater
+            } else {
+                .Equal
+            }
+        },
+        (.Ok(_), .Err(_)) => .Greater,
+        (.Err(_), .Ok(_)) => .Less,
+        (.Err(_), .Err(_)) => {
+            if a < b {
+                .Less
+            } else if a > b {
+                .Greater
+            } else {
+                .Equal
+            }
+        },
+    }
+}
+
+priv fn sort_flat_versions(mut versions: Vec<FlatIndexVersion>) {
+    versions.sort_by(|a: FlatIndexVersion, b: FlatIndexVersion| -> Ordering {
+        compare_semver_strs(a.version, b.version)
+    })
+}
+
+priv fn sort_published_versions(mut versions: Vec<PublishedVersion>) {
+    versions.sort_by(|a: PublishedVersion, b: PublishedVersion| -> Ordering {
+        compare_semver_strs(a.version, b.version)
+    })
+}
+
+priv fn sort_catalog_entries(mut entries: Vec<CatalogEntry>) {
+    entries.sort_by(|a: CatalogEntry, b: CatalogEntry| -> Ordering {
+        let sa = a.id.as_str()
+        let sb = b.id.as_str()
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}
+
+priv fn sort_summaries(mut items: Vec<RegistrySummary>) {
+    items.sort_by(|a: RegistrySummary, b: RegistrySummary| -> Ordering {
+        let sa = a.id.as_str()
+        let sb = b.id.as_str()
+        if sa < sb {
+            .Less
+        } else if sa > sb {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}
+
+priv fn is_compatible_upgrade(candidate: semver.Version, current: semver.Version, allow_major: bool) -> bool {
+    if candidate <= current {
+        return false
+    }
+    if allow_major {
+        return true
+    }
+    candidate.major == current.major && (current.major != 0 || candidate.minor == current.minor)
+}
+
+priv fn compute_highest_risk(manifest: vaelget.manifest.VaelManifest) -> str {
+    let probes: Vec<(vaelget.core.TargetOs, vaelget.core.TargetArch)> = [
+        (.Linux, .X86_64),
+        (.Macos, .Aarch64),
+        (.Windows, .X86_64),
+    ]
+    let highest = vaelget.manifest.DemandRisk.Low
+    for (os, arch) in probes {
+        if (try vaelget.core.TargetTriple.new(os, arch, .None)) is .Ok(triple) {
+            let report = manifest.demands_report(.User, triple)
+            if report.highest_risk.rank() > highest.rank() {
+                highest = report.highest_risk
+            }
+        }
+    }
+    highest.as_str()
+}
+
+// ----- Prepared publish and v2 / v1 upsert -----
+
+priv struct PreparedPublish {
+    manifest: vaelget.manifest.VaelManifest,
+    manifest_json: str,
+    manifest_toml: str,
+    manifest_sha256: str,
+    vpkg_bytes: Option<Vec<u8>>,
+    sig_bytes: Option<Vec<u8>>,
+    artifact_sha256: str,
+    targets: Vec<vaelget.core.TargetTriple>,
+}
+
+priv fn prepare_vpkg_publish(vpkg_path: str) -> PreparedPublish needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(vpkg_path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if st.kind == .Symlink {
+        fail reg_err("refusing to follow symlink at .vpkg path: $vpkg_path")
+    }
+    if st.kind != .File {
+        fail reg_err(".vpkg path is not a regular file: $vpkg_path")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(vpkg_path, MAX_ARTIFACT_FETCH_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let info = vaelget.vpkg.inspect_vpkg_bytes(bytes.view_of())?
+    if info.manifest.package.kind != .Package {
+        fail reg_err("publish_vpkg expects a kind = \"package\" archive")
+    }
+    let artifact_sha256 = bytes_sha256_hex(bytes.view_of())
+    let sig_path = "$vpkg_path.sig"
+    let sig_bytes: Option<Vec<u8>> = match try std.sys.Fs.lstat(sig_path) {
+        .Ok(sig_st) => {
+            if sig_st.kind == .Symlink {
+                fail reg_err("refusing to follow symlink at sibling signature: $sig_path")
+            }
+            if sig_st.kind == .File {
+                let raw_sig = std.sys.Fs.read_regular_bounded_nofollow(sig_path, 65_536) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                let sig_vec = std.bytes.Bytes.into_vec(move raw_sig)
+                let sig_text = utf8_from_vec(sig_vec.clone(), sig_path)?
+                let _ = std.json.decode<vaelget.core.SignatureEnvelope>(sig_text) catch {
+                    err => fail reg_err("invalid sibling signature $sig_path: ${err.format()}"),
+                }
+                .Some(sig_vec)
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+    let manifest_json = info.manifest.to_json_string()?
+    let manifest_toml = info.manifest.to_toml_string()?
+    let manifest_sha256 = bytes_sha256_hex(std.bytes.of_str(manifest_json).view_of())
+    let targets = collect_manifest_targets(info.manifest)
+    PreparedPublish {
+        manifest: info.manifest,
+        manifest_json: manifest_json,
+        manifest_toml: manifest_toml,
+        manifest_sha256: manifest_sha256,
+        vpkg_bytes: .Some(bytes),
+        sig_bytes: sig_bytes,
+        artifact_sha256: artifact_sha256,
+        targets: targets,
+    }
+}
+
+priv fn prepare_manifest_publish(manifest: vaelget.manifest.VaelManifest) -> PreparedPublish fails { vaelget.core.CoreError } {
+    manifest.validate()?
+    if manifest.package.kind == .Package {
+        fail reg_err("kind = \"package\" must be packed into .vpkg and published with publish_vpkg")
+    }
+    let manifest_json = manifest.to_json_string()?
+    let manifest_toml = manifest.to_toml_string()?
+    let manifest_sha256 = bytes_sha256_hex(std.bytes.of_str(manifest_json).view_of())
+    let targets = collect_manifest_targets(manifest)
+    PreparedPublish {
+        manifest: manifest.clone(),
+        manifest_json: manifest_json,
+        manifest_toml: manifest_toml,
+        manifest_sha256: manifest_sha256.clone(),
+        vpkg_bytes: .None,
+        sig_bytes: .None,
+        artifact_sha256: manifest_sha256,
+        targets: targets,
+    }
+}
+
+/// Initializes a new local v2 static flat-feed registry directory at `root`.
+pub fn init_registry(
+    root: str,
+    name: str,
+    base_url: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let _ = init_feed(root, name, base_url)?
+}
+
+/// Publishes a `.vpkg` archive into a local registry directory, rejecting existing versions unless `force` is set.
+pub fn publish_vpkg(
+    root: str,
+    vpkg_path: str,
+    force: bool,
+) -> PublishedVersion needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let prepared = prepare_vpkg_publish(vpkg_path)?
+    upsert_registry(root, prepared, force, false)?.into_version()
+}
+
+/// Idempotently publishes a `.vpkg` archive for automated indexing.
+pub fn publish_vpkg_idempotent(
+    root: str,
+    vpkg_path: str,
+    force: bool,
+) -> PublishStatus needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let prepared = prepare_vpkg_publish(vpkg_path)?
+    upsert_registry(root, prepared, force, true)?
+}
+
+/// Publishes a standalone `kind = "meta"` or `kind = "external"` manifest file into a local registry.
+pub fn publish_manifest(
+    root: str,
+    manifest_path: str,
+    force: bool,
+) -> PublishedVersion needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, MAX_METADATA_FILE_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let raw = utf8_from_vec(std.bytes.Bytes.into_vec(move raw_bytes), manifest_path)?
+    let format = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+    let manifest = vaelget.manifest.VaelManifest.parse(raw, format)?
+    publish_manifest_value(root, manifest, force)?
+}
+
+/// Publishes a validated in-memory `kind = "meta"` or `kind = "external"` manifest into a local registry.
+pub fn publish_manifest_value(
+    root: str,
+    manifest: vaelget.manifest.VaelManifest,
+    force: bool,
+) -> PublishedVersion needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let prepared = prepare_manifest_publish(manifest)?
+    upsert_registry(root, prepared, force, false)?.into_version()
+}
+
+/// Idempotently publishes an in-memory `kind = "meta"` or `kind = "external"` manifest into a local registry.
+pub fn publish_manifest_value_idempotent(
+    root: str,
+    manifest: vaelget.manifest.VaelManifest,
+    force: bool,
+) -> PublishStatus needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let prepared = prepare_manifest_publish(manifest)?
+    upsert_registry(root, prepared, force, true)?
+}
+
+priv fn read_approved_alias_entries_locked(
+    root_norm: str,
+    feed: FeedDescriptor,
+) -> Vec<ApprovedAliasEntry> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (aliases_rel, aliases_sha256): (Option<str>, Option<str>) = match feed.flat {
+        .Some(flat) => (flat.aliases.clone(), flat.aliases_sha256.clone()),
+        .None => (.None, .None),
+    }
+    match (aliases_rel, aliases_sha256) {
+        (.None, .None) => [],
+        (.Some(rel), .Some(expected_sha)) => {
+            let valid_rel = vaelget.core.validate_relative_path(rel)?
+            let bytes = match read_optional_nofollow(root_norm, valid_rel, "aliases", MAX_METADATA_FILE_BYTES)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing approved alias index $valid_rel referenced by feed.json"),
+            }
+            let actual = bytes_sha256_hex(bytes.view_of())
+            if actual != expected_sha {
+                fail reg_err("alias index sha256 mismatch: expected $expected_sha, got $actual")
+            }
+            decode_aliases_zst(bytes.view_of())?
+        },
+        _ => fail reg_err("feed.json has incomplete alias index configuration"),
+    }
+}
+
+priv fn read_approved_alias_map_locked(
+    root_norm: str,
+    feed: FeedDescriptor,
+) -> Map<vaelget.core.PackageAlias, vaelget.core.PackageId> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let entries = read_approved_alias_entries_locked(root_norm, feed)?
+    let out: Map<vaelget.core.PackageAlias, vaelget.core.PackageId> = Map.new()
+    for e in entries {
+        out.insert(e.alias.clone(), e.id.clone())
+    }
+    out
+}
+
+priv fn alias_entries_from_map(
+    aliases: Map<vaelget.core.PackageAlias, vaelget.core.PackageId>,
+) -> Vec<ApprovedAliasEntry> {
+    let keys: Vec<vaelget.core.PackageAlias> = []
+    for k in aliases.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let entries: Vec<ApprovedAliasEntry> = []
+    for alias in keys {
+        if aliases.lookup(alias) is .Some(id) {
+            entries.push(ApprovedAliasEntry { alias: alias.clone(), id: id })
+        }
+    }
+    entries
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn upsert_registry(
+    root: str,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> PublishStatus needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    if regular_file_exists_nofollow(root_norm, FEED_JSON_REL, "feed.json")? {
+        upsert_v2_feed(root_norm, prepared, force, idempotent)?
+    } else if regular_file_exists_nofollow(root_norm, "registry.toml", "registry.toml")? {
+        upsert_v1_registry(root_norm, prepared, force, idempotent)?
+    } else {
+        fail reg_err("not a vaelget registry (missing feed.json): $root")
+    }
+}
+
+priv fn upsert_v2_feed(
+    root_norm: str,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> PublishStatus needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root_norm"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let catalog_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let tags_rel = match flat.tags {
+        .Some(r) => vaelget.core.validate_relative_path(r)?,
+        .None => DEFAULT_TAGS_REL,
+    }
+    let alias_entries = read_approved_alias_entries_locked(root_norm, feed)?
+
+    let id = prepared.manifest.package.id
+    let ver = prepared.manifest.package.version
+    let shard_rel = index_shard_rel_path(id)
+
+    let versions: Vec<FlatIndexVersion> = match read_optional_nofollow(root_norm, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? {
+        .Some(raw_bytes) => {
+            let raw = utf8_from_vec(raw_bytes, shard_rel)?
+            decode_ndjson_versions(raw)?
+        },
+        .None => [],
+    }
+
+    let rel_manifest = package_manifest_rel_path(id, ver)?
+    let (rel_artifact, rel_sig): (str, Option<str>) = match prepared.vpkg_bytes {
+        .Some(_) => {
+            let vpkg_rel = package_vpkg_rel_path(id, ver)?
+            let sig_rel: Option<str> = match prepared.sig_bytes {
+                .Some(_) => .Some(package_sig_rel_path(id, ver)?),
+                .None => .None,
+            }
+            (vpkg_rel, sig_rel)
+        },
+        .None => (rel_manifest.clone(), .None),
+    }
+
+    let published_entry = PublishedVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: prepared.artifact_sha256.clone(),
+        artifact: rel_artifact.clone(),
+        manifest_toml: prepared.manifest_toml.clone(),
+        targets: prepared.targets.clone(),
+        yanked: false,
+    }
+
+    let existing_pos: Option<u64> = .None
+    for i in 0..versions.len() {
+        if versions[i].version == ver {
+            existing_pos = .Some(i)
+            break
+        }
+    }
+    if existing_pos is .Some(pos) {
+        let existing = versions[pos]
+        let sig_matches = match prepared.sig_bytes {
+            .None => true,
+            .Some(new_sig) => match existing.sig {
+                .None => false,
+                .Some(existing_sig_rel) => {
+                    let valid_sig = vaelget.core.validate_relative_path(existing_sig_rel)?
+                    match read_optional_nofollow(root_norm, valid_sig, "signature", 65_536)? {
+                        .Some(old_sig) => bytes_eq(old_sig.view_of(), new_sig.view_of()),
+                        .None => false,
+                    }
+                },
+            },
+        }
+        let same_content = existing.sha256 == prepared.artifact_sha256
+            && existing.manifest_sha256 == prepared.manifest_sha256
+            && sig_matches
+        if !force {
+            if idempotent && same_content {
+                let unchanged = PublishedVersion {
+                    version: published_entry.version,
+                    kind: published_entry.kind,
+                    sha256: published_entry.sha256,
+                    artifact: existing.artifact.clone(),
+                    manifest_toml: published_entry.manifest_toml,
+                    targets: published_entry.targets,
+                    yanked: existing.yanked,
+                }
+                return PublishStatus.Unchanged { version: unchanged }
+            }
+            if idempotent {
+                fail reg_err("version $ver of ${id.as_str()} already exists with different sha256 (pass --force to overwrite)")
+            }
+            fail reg_err("version $ver of ${id.as_str()} is already published")
+        }
+        let filtered: Vec<FlatIndexVersion> = []
+        for i in 0..versions.len() {
+            if i != pos {
+                filtered.push(versions[i].clone())
+            }
+        }
+        versions = filtered
+    }
+
+    if !force {
+        if regular_file_exists_nofollow(root_norm, rel_manifest, "manifest")?
+            || regular_file_exists_nofollow(root_norm, rel_artifact, "artifact")?
+        {
+            fail reg_err("artifact $rel_artifact already exists (pass --force to overwrite)")
+        }
+    }
+
+    ensure_parent_dir_nofollow(root_norm, rel_manifest, "manifest directory")?
+    write_atomic_nofollow(root_norm, rel_manifest, "manifest", std.bytes.of_str(prepared.manifest_json).view_of())?
+    if prepared.vpkg_bytes is .Some(vpkg_data) {
+        ensure_parent_dir_nofollow(root_norm, rel_artifact, "artifact directory")?
+        write_atomic_nofollow(root_norm, rel_artifact, "artifact", vpkg_data.view_of())?
+        match (rel_sig, prepared.sig_bytes) {
+            (.Some(sig_rel), .Some(sig_data)) => {
+                write_atomic_nofollow(root_norm, sig_rel, "signature", sig_data.view_of())?
+            },
+            _ => {},
+        }
+    }
+
+    let highest_risk = compute_highest_risk(prepared.manifest)
+    versions.push(FlatIndexVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: prepared.artifact_sha256.clone(),
+        artifact: rel_artifact,
+        manifest: rel_manifest,
+        manifest_sha256: prepared.manifest_sha256.clone(),
+        sig: rel_sig,
+        targets: prepared.targets.clone(),
+        highest_risk: highest_risk.clone(),
+        yanked: false,
+    })
+    sort_flat_versions(mut versions)
+
+    ensure_parent_dir_nofollow(root_norm, shard_rel, "shard directory")?
+    let ndjson_bytes = encode_ndjson_versions(versions.view_of())
+    write_atomic_nofollow(root_norm, shard_rel, "package shard", ndjson_bytes.view_of())?
+    let index_sha256 = bytes_sha256_hex(ndjson_bytes.view_of())
+
+    let catalog_entries: Vec<CatalogEntry> = match read_optional_nofollow(root_norm, catalog_rel, "catalog", MAX_METADATA_FILE_BYTES)? {
+        .Some(cat_bytes) => {
+            if bytes_sha256_hex(cat_bytes.view_of()) != flat.catalog_sha256 {
+                fail reg_err("existing catalog.ndjson.zst does not match catalog_sha256 in feed.json")
+            }
+            decode_catalog_zst(cat_bytes.view_of())?
+        },
+        .None => [],
+    }
+
+    let latest_ver = ver.clone()
+    let found_latest = false
+    for rev in 0..versions.len() {
+        let idx = versions.len() - 1 - rev
+        if !versions[idx].yanked {
+            latest_ver = versions[idx].version.clone()
+            found_latest = true
+            break
+        }
+    }
+    if !found_latest && !versions.is_empty() {
+        latest_ver = versions[versions.len() - 1].version.clone()
+    }
+
+    let target_set = Set.new<vaelget.core.TargetTriple>()
+    let summary_targets: Vec<vaelget.core.TargetTriple> = []
+    for v in versions {
+        for t in v.targets {
+            if target_set.insert(t.clone()) {
+                summary_targets.push(t.clone())
+            }
+        }
+    }
+    summary_targets.sort()
+
+    // Security invariant: never auto-approve aliases declared in manifest.package.aliases.
+    let preserved_aliases: Vec<vaelget.core.PackageAlias> = []
+    let replaced_idx: Option<u64> = .None
+    for i in 0..catalog_entries.len() {
+        if catalog_entries[i].id == id {
+            preserved_aliases = catalog_entries[i].aliases.clone()
+            replaced_idx = .Some(i)
+            break
+        }
+    }
+    let catalog_entry = CatalogEntry {
+        id: id.clone(),
+        name: prepared.manifest.package.name.clone(),
+        kind: prepared.manifest.package.kind,
+        latest: latest_ver,
+        targets: summary_targets,
+        summary: prepared.manifest.package.description.clone(),
+        tags: prepared.manifest.package.tags.clone(),
+        aliases: preserved_aliases,
+        highest_risk: highest_risk,
+        index_sha256: index_sha256,
+    }
+    match replaced_idx {
+        .Some(i) => {
+            catalog_entries[i] = catalog_entry
+        },
+        .None => {
+            catalog_entries.push(catalog_entry)
+            sort_catalog_entries(mut catalog_entries)
+        },
+    }
+
+    let new_catalog_bytes = encode_catalog_zst(catalog_entries.view_of())
+    let new_catalog_sha256 = bytes_sha256_hex(new_catalog_bytes.view_of())
+    let tag_index = build_tag_index(catalog_entries.view_of())
+    let tags_bytes = encode_tags_zst(tag_index.view_of())?
+    let new_tags_sha256 = bytes_sha256_hex(tags_bytes.view_of())
+
+    let updated_feed = FeedDescriptor {
+        schema_version: 2,
+        name: feed.name,
+        base_url: feed.base_url,
+        snapshot_version: sat_add_u64(feed.snapshot_version, 1),
+        generated_at: now_rfc3339_utc(),
+        expires_at: feed.expires_at,
+        api: feed.api,
+        flat: .Some(FlatProtocolSpec {
+            catalog: catalog_rel.clone(),
+            catalog_sha256: new_catalog_sha256,
+            index_template: flat.index_template,
+            shard_scheme: flat.shard_scheme,
+            manifest_format: flat.manifest_format,
+            aliases: flat.aliases,
+            aliases_sha256: flat.aliases_sha256,
+            tags: .Some(tags_rel.clone()),
+            tags_sha256: .Some(new_tags_sha256),
+        }),
+    }
+    let feed_json = updated_feed.to_json_bytes()?
+    let reg_idx = build_registry_index(updated_feed, catalog_entries.view_of(), alias_entries.view_of())
+    let idx_json = reg_idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: catalog_rel, label: "catalog", bytes: new_catalog_bytes },
+        FeedWrite { rel: tags_rel, label: "tags", bytes: tags_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    PublishStatus.Published { version: published_entry }
+}
+
+/// Explicitly sets or pins the catalog `latest` version for `id` in a v2 flat feed.
+pub fn set_package_latest(
+    root: str,
+    id: vaelget.core.PackageId,
+    version: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let catalog_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let alias_entries = read_approved_alias_entries_locked(root_norm, feed)?
+
+    let shard_rel = index_shard_rel_path(id)
+    let shard_bytes = match read_optional_nofollow(root_norm, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing package shard $shard_rel for ${id.as_str()}"),
+    }
+    let shard_raw = utf8_from_vec(shard_bytes, shard_rel)?
+    let versions = decode_ndjson_versions(shard_raw)?
+    let found_entry: Option<FlatIndexVersion> = .None
+    for v in versions {
+        if v.version == version {
+            found_entry = .Some(v.clone())
+            break
+        }
+    }
+    let version_entry = match found_entry {
+        .Some(e) => e,
+        .None => fail reg_err("version $version of ${id.as_str()} is not present in $shard_rel"),
+    }
+    if version_entry.yanked {
+        fail reg_err("version $version of ${id.as_str()} is yanked and cannot be selected as latest")
+    }
+
+    let catalog_bytes = match read_optional_nofollow(root_norm, catalog_rel, "catalog", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $catalog_rel"),
+    }
+    let actual_catalog_sha = bytes_sha256_hex(catalog_bytes.view_of())
+    if actual_catalog_sha != flat.catalog_sha256 {
+        fail reg_err("catalog sha256 mismatch: expected ${flat.catalog_sha256}, got $actual_catalog_sha")
+    }
+    let catalog_entries = decode_catalog_zst(catalog_bytes.view_of())?
+    let cat_pos: Option<u64> = .None
+    for i in 0..catalog_entries.len() {
+        if catalog_entries[i].id == id {
+            cat_pos = .Some(i)
+            break
+        }
+    }
+    let ci = match cat_pos {
+        .Some(i) => i,
+        .None => fail reg_err("missing catalog entry for ${id.as_str()} in $catalog_rel"),
+    }
+
+    let new_legacy_bytes: Option<Vec<u8>> = match read_optional_nofollow(root_norm, "registry.toml", "registry.toml", MAX_METADATA_FILE_BYTES)? {
+        .Some(legacy_bytes) => {
+            let legacy_raw = utf8_from_vec(legacy_bytes, "registry.toml")?
+            let legacy = parse_registry_metadata_toml(legacy_raw)?
+            let changed_legacy = false
+            for i in 0..legacy.packages.len() {
+                if legacy.packages[i].id == id && legacy.packages[i].latest_version != version {
+                    legacy.packages[i].latest_version = version.clone()
+                    changed_legacy = true
+                }
+            }
+            if changed_legacy {
+                .Some(std.bytes.of_str(encode_registry_metadata_toml(legacy)))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+
+    if catalog_entries[ci].latest == version && new_legacy_bytes.is_none() {
+        return false
+    }
+
+    catalog_entries[ci].latest = version.clone()
+    let new_catalog_bytes = encode_catalog_zst(catalog_entries.view_of())
+    let new_catalog_sha = bytes_sha256_hex(new_catalog_bytes.view_of())
+    let updated_feed = FeedDescriptor {
+        schema_version: 2,
+        name: feed.name,
+        base_url: feed.base_url,
+        snapshot_version: sat_add_u64(feed.snapshot_version, 1),
+        generated_at: now_rfc3339_utc(),
+        expires_at: feed.expires_at,
+        api: feed.api,
+        flat: .Some(FlatProtocolSpec {
+            catalog: catalog_rel.clone(),
+            catalog_sha256: new_catalog_sha,
+            index_template: flat.index_template,
+            shard_scheme: flat.shard_scheme,
+            manifest_format: flat.manifest_format,
+            aliases: flat.aliases,
+            aliases_sha256: flat.aliases_sha256,
+            tags: flat.tags,
+            tags_sha256: flat.tags_sha256,
+        }),
+    }
+    let feed_json = updated_feed.to_json_bytes()?
+    let reg_idx = build_registry_index(updated_feed, catalog_entries.view_of(), alias_entries.view_of())
+    let idx_json = reg_idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: catalog_rel, label: "catalog", bytes: new_catalog_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    if new_legacy_bytes is .Some(lb) {
+        writes.push(FeedWrite { rel: "registry.toml", label: "registry.toml", bytes: lb })
+    }
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    true
+}
+
+/// Replaces the approved alias index for a v2 flat feed.
+pub fn set_approved_aliases(
+    root: str,
+    aliases: Map<vaelget.core.PackageAlias, vaelget.core.PackageId>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+    set_approved_aliases_locked(root_norm, root, aliases)?
+}
+
+priv fn set_approved_aliases_locked(
+    root_norm: str,
+    root_display: str,
+    aliases: Map<vaelget.core.PackageAlias, vaelget.core.PackageId>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root_display"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let catalog_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let aliases_rel = match flat.aliases {
+        .Some(rel) => vaelget.core.validate_relative_path(rel)?,
+        .None => DEFAULT_ALIASES_REL,
+    }
+    let catalog_bytes = match read_optional_nofollow(root_norm, catalog_rel, "catalog", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $catalog_rel"),
+    }
+    let actual_cat_sha = bytes_sha256_hex(catalog_bytes.view_of())
+    if actual_cat_sha != flat.catalog_sha256 {
+        fail reg_err("catalog sha256 mismatch: expected ${flat.catalog_sha256}, got $actual_cat_sha")
+    }
+    let catalog_entries = decode_catalog_zst(catalog_bytes.view_of())?
+    let entries = alias_entries_from_map(aliases)
+    for item in entries {
+        let found = false
+        for ce in catalog_entries {
+            if ce.id == item.id {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail reg_err("alias \"${item.alias.as_str()}\" targets package \"${item.id.as_str()}\" missing from catalog")
+        }
+    }
+    for i in 0..catalog_entries.len() {
+        catalog_entries[i].aliases = []
+    }
+    for item in entries {
+        for i in 0..catalog_entries.len() {
+            if catalog_entries[i].id == item.id {
+                catalog_entries[i].aliases.push(item.alias.clone())
+                break
+            }
+        }
+    }
+    let new_aliases_bytes = encode_aliases_zst(entries.view_of())?
+    let new_aliases_sha = bytes_sha256_hex(new_aliases_bytes.view_of())
+    let new_catalog_bytes = encode_catalog_zst(catalog_entries.view_of())
+    let new_catalog_sha = bytes_sha256_hex(new_catalog_bytes.view_of())
+    let existing_alias_bytes = read_optional_nofollow(root_norm, aliases_rel, "aliases", MAX_METADATA_FILE_BYTES)?
+    let feed_aliases_match = match (flat.aliases, flat.aliases_sha256) {
+        (.Some(r), .Some(s)) => r == aliases_rel && s == new_aliases_sha,
+        _ => false,
+    }
+    let aliases_unchanged = match existing_alias_bytes {
+        .Some(old_b) => bytes_eq(old_b.view_of(), new_aliases_bytes.view_of()) && feed_aliases_match,
+        .None => false,
+    }
+    let catalog_unchanged = bytes_eq(new_catalog_bytes.view_of(), catalog_bytes.view_of())
+    if aliases_unchanged && catalog_unchanged {
+        return false
+    }
+    let updated_feed = FeedDescriptor {
+        schema_version: 2,
+        name: feed.name,
+        base_url: feed.base_url,
+        snapshot_version: sat_add_u64(feed.snapshot_version, 1),
+        generated_at: now_rfc3339_utc(),
+        expires_at: feed.expires_at,
+        api: feed.api,
+        flat: .Some(FlatProtocolSpec {
+            catalog: catalog_rel.clone(),
+            catalog_sha256: new_catalog_sha,
+            index_template: flat.index_template,
+            shard_scheme: flat.shard_scheme,
+            manifest_format: flat.manifest_format,
+            aliases: .Some(aliases_rel.clone()),
+            aliases_sha256: .Some(new_aliases_sha),
+            tags: flat.tags,
+            tags_sha256: flat.tags_sha256,
+        }),
+    }
+    let feed_json = updated_feed.to_json_bytes()?
+    let reg_idx = build_registry_index(updated_feed, catalog_entries.view_of(), entries.view_of())
+    let idx_json = reg_idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: aliases_rel, label: "aliases", bytes: new_aliases_bytes },
+        FeedWrite { rel: catalog_rel, label: "catalog", bytes: new_catalog_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    true
+}
+
+/// Approves `alias` for `id`, failing closed if already bound to another package without `force`.
+pub fn approve_alias(
+    root: str,
+    alias: vaelget.core.PackageAlias,
+    id: vaelget.core.PackageId,
+    force: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let aliases = read_approved_alias_map_locked(root_norm, feed)?
+    if aliases.lookup(alias) is .Some(existing) {
+        if existing != id && !force {
+            fail reg_err("alias \"${alias.as_str()}\" is already approved for \"${existing.as_str()}\" (pass --force to reassign)")
+        }
+    }
+    aliases.insert(alias.clone(), id.clone())
+    set_approved_aliases_locked(root_norm, root, aliases)?
+}
+
+/// Revokes an approved alias, returning `false` when it was not present.
+pub fn revoke_alias(
+    root: str,
+    alias: vaelget.core.PackageAlias,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let aliases = read_approved_alias_map_locked(root_norm, feed)?
+    if aliases.remove(alias).is_none() {
+        return false
+    }
+    set_approved_aliases_locked(root_norm, root, aliases)?
+}
+
+/// Marks or clears `yanked` on `(id, version)` inside a v2 flat feed atomically.
+pub fn yank_version(
+    root: str,
+    id: vaelget.core.PackageId,
+    version: str,
+    yanked: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let feed_bytes = match read_optional_nofollow(root_norm, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("not a v2 flat feed (missing feed.json): $root"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let catalog_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let tags_rel = match flat.tags {
+        .Some(r) => vaelget.core.validate_relative_path(r)?,
+        .None => DEFAULT_TAGS_REL,
+    }
+    let alias_entries = read_approved_alias_entries_locked(root_norm, feed)?
+
+    let shard_rel = index_shard_rel_path(id)
+    let shard_bytes = match read_optional_nofollow(root_norm, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing package shard $shard_rel for ${id.as_str()}"),
+    }
+    let shard_text = utf8_from_vec(shard_bytes, shard_rel)?
+    let versions = decode_ndjson_versions(shard_text)?
+    let found_pos: Option<u64> = .None
+    for i in 0..versions.len() {
+        if versions[i].version == version {
+            found_pos = .Some(i)
+            break
+        }
+    }
+    let pos = match found_pos {
+        .Some(i) => i,
+        .None => fail reg_err("version $version of ${id.as_str()} is not present in $shard_rel"),
+    }
+    if versions[pos].yanked == yanked {
+        return false
+    }
+    versions[pos].yanked = yanked
+    sort_flat_versions(mut versions)
+    let ndjson_bytes = encode_ndjson_versions(versions.view_of())
+    let new_shard_sha = bytes_sha256_hex(ndjson_bytes.view_of())
+
+    let latest_opt: Option<FlatIndexVersion> = .None
+    for rev in 0..versions.len() {
+        let idx = versions.len() - 1 - rev
+        if !versions[idx].yanked {
+            latest_opt = .Some(versions[idx].clone())
+            break
+        }
+    }
+    if latest_opt.is_none() {
+        for ae in alias_entries {
+            if ae.id == id {
+                fail reg_err("cannot yank the last non-yanked version of ${id.as_str()} while approved alias \"${ae.alias.as_str()}\" targets it")
+            }
+        }
+    }
+
+    let catalog_bytes = match read_optional_nofollow(root_norm, catalog_rel, "catalog", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $catalog_rel"),
+    }
+    if bytes_sha256_hex(catalog_bytes.view_of()) != flat.catalog_sha256 {
+        fail reg_err("catalog sha256 mismatch against feed.json")
+    }
+    let catalog_entries = decode_catalog_zst(catalog_bytes.view_of())?
+    let cat_pos: Option<u64> = .None
+    for i in 0..catalog_entries.len() {
+        if catalog_entries[i].id == id {
+            cat_pos = .Some(i)
+            break
+        }
+    }
+    match (latest_opt, cat_pos) {
+        (.Some(latest_ver), .Some(ci)) => {
+            catalog_entries[ci].latest = latest_ver.version.clone()
+            catalog_entries[ci].highest_risk = latest_ver.highest_risk.clone()
+            catalog_entries[ci].index_sha256 = new_shard_sha
+        },
+        (.Some(latest_ver), .None) => {
+            let m_bytes = match read_optional_nofollow(root_norm, latest_ver.manifest, "manifest", MAX_METADATA_FILE_BYTES)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing Tier-3 manifest ${latest_ver.manifest}"),
+            }
+            if bytes_sha256_hex(m_bytes.view_of()) != latest_ver.manifest_sha256 {
+                fail reg_err("manifest sha256 mismatch for ${latest_ver.manifest}")
+            }
+            let manifest = vaelget.manifest.VaelManifest.parse(utf8_from_vec(m_bytes, latest_ver.manifest)?, .Json)?
+            let t_set = Set.new<vaelget.core.TargetTriple>()
+            let targets: Vec<vaelget.core.TargetTriple> = []
+            for v in versions {
+                for t in v.targets {
+                    if t_set.insert(t.clone()) {
+                        targets.push(t.clone())
+                    }
+                }
+            }
+            targets.sort()
+            catalog_entries.push(CatalogEntry {
+                id: id.clone(),
+                name: manifest.package.name,
+                kind: manifest.package.kind,
+                latest: latest_ver.version.clone(),
+                targets: targets,
+                summary: manifest.package.description,
+                tags: manifest.package.tags,
+                aliases: [],
+                highest_risk: latest_ver.highest_risk.clone(),
+                index_sha256: new_shard_sha,
+            })
+            sort_catalog_entries(mut catalog_entries)
+        },
+        (.None, .Some(ci)) => {
+            let kept: Vec<CatalogEntry> = []
+            for i in 0..catalog_entries.len() {
+                if i != ci {
+                    kept.push(catalog_entries[i].clone())
+                }
+            }
+            catalog_entries = kept
+        },
+        (.None, .None) => {},
+    }
+
+    let new_catalog_bytes = encode_catalog_zst(catalog_entries.view_of())
+    let new_catalog_sha = bytes_sha256_hex(new_catalog_bytes.view_of())
+    let tag_index = build_tag_index(catalog_entries.view_of())
+    let tags_bytes = encode_tags_zst(tag_index.view_of())?
+    let new_tags_sha = bytes_sha256_hex(tags_bytes.view_of())
+
+    let updated_feed = FeedDescriptor {
+        schema_version: 2,
+        name: feed.name,
+        base_url: feed.base_url,
+        snapshot_version: sat_add_u64(feed.snapshot_version, 1),
+        generated_at: now_rfc3339_utc(),
+        expires_at: feed.expires_at,
+        api: feed.api,
+        flat: .Some(FlatProtocolSpec {
+            catalog: catalog_rel.clone(),
+            catalog_sha256: new_catalog_sha,
+            index_template: flat.index_template,
+            shard_scheme: flat.shard_scheme,
+            manifest_format: flat.manifest_format,
+            aliases: flat.aliases,
+            aliases_sha256: flat.aliases_sha256,
+            tags: .Some(tags_rel.clone()),
+            tags_sha256: .Some(new_tags_sha),
+        }),
+    }
+    let feed_json = updated_feed.to_json_bytes()?
+    let reg_idx = build_registry_index(updated_feed, catalog_entries.view_of(), alias_entries.view_of())
+    let idx_json = reg_idx.to_json_bytes()?
+    let idx_zst = std.compress.zstd.compress(idx_json.view_of())
+
+    let writes: Vec<FeedWrite> = [
+        FeedWrite { rel: shard_rel, label: "package shard", bytes: ndjson_bytes },
+        FeedWrite { rel: catalog_rel, label: "catalog", bytes: new_catalog_bytes },
+        FeedWrite { rel: tags_rel, label: "tags", bytes: tags_bytes },
+        FeedWrite { rel: DEFAULT_INDEX_JSON_REL, label: "index.json", bytes: idx_json },
+        FeedWrite { rel: DEFAULT_INDEX_ZST_REL, label: "index.json.zst", bytes: idx_zst },
+        FeedWrite { rel: FEED_JSON_REL, label: "feed.json", bytes: feed_json },
+    ]
+    commit_feed_files_wal(root_norm, writes.view_of())?
+    true
+}
+
+priv fn collect_files_nofollow(
+    dir_path: str,
+    rel_prefix: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let listing = std.sys.Fs.list(dir_path) catch {
+        err => {
+            if err.kind == .NotFound {
+                return
+            }
+            fail reg_err("cannot list directory: ${std.text.show(err.kind)}")
+        },
+    }
+    for entry in listing {
+        let child_full = join_root_rel(dir_path, entry.name)
+        let child_rel = if rel_prefix.is_empty() { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
+        let st = std.sys.Fs.lstat(child_full) catch {
+            err => fail reg_err("cannot inspect entry: ${std.text.show(err.kind)}"),
+        }
+        if st.kind == .Symlink {
+            fail reg_err("refusing symlink inside registry directory: $child_rel")
+        }
+        if st.kind == .Dir {
+            collect_files_nofollow(child_full, child_rel, mut out)?
+        } else if st.kind == .File {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Removes unreferenced files beneath `packages/` that are not named by any shard index entry.
+pub fn prune_registry(root: str) -> u64 needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let root_norm = check_root_dir_nofollow(root)?
+    let lock_fd = lock_feed_exclusive(root_norm)?
+    defer unlock_feed(move lock_fd)
+    recover_feed_txn(root_norm)?
+
+    let referenced = Set.new<str>()
+    let shard_rels: Vec<str> = []
+    collect_shard_files_nofollow(join_root_rel(root_norm, "index"), "index", mut shard_rels)?
+    for shard_rel in shard_rels {
+        let bytes = match read_optional_nofollow(root_norm, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? {
+            .Some(b) => b,
+            .None => continue,
+        }
+        let text = utf8_from_vec(bytes, shard_rel)?
+        let versions = decode_ndjson_versions(text)?
+        for ver in versions {
+            let _ = referenced.insert(vaelget.core.validate_relative_path(ver.artifact)?)
+            let _ = referenced.insert(vaelget.core.validate_relative_path(ver.manifest)?)
+            if ver.sig is .Some(s) {
+                let _ = referenced.insert(vaelget.core.validate_relative_path(s)?)
+            }
+        }
+    }
+
+    let pkg_files: Vec<str> = []
+    collect_files_nofollow(join_root_rel(root_norm, "packages"), "packages", mut pkg_files)?
+    let removed: u64 = 0
+    for rel in pkg_files {
+        if !referenced.contains(rel) {
+            remove_optional_nofollow(root_norm, rel, "unreferenced package file")?
+            removed += 1
+        }
+    }
+    removed
+}
+
+// ----- Legacy v1 TOML helpers -----
+
+priv fn legacy_index_rel_path(id: vaelget.core.PackageId) -> str {
+    let raw = id.as_str()
+    let prefix = if raw.is_empty() { "_" } else { raw[0..1].clone() }
+    "index/$prefix/$raw.toml"
+}
+
+priv fn toml_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch {
+        std.Malformed {} => "\"\"",
+    }
+}
+
+priv fn push_toml_str_array(mut out: str, key: str, items: [str]) {
+    out.push("$key = [")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml_escape_str(items[i]))
+    }
+    out.push("]\n")
+}
+
+priv fn parse_toml_target_list(arr: Vec<toml.Value>, label: str) -> Vec<vaelget.core.TargetTriple> fails { vaelget.core.CoreError } {
+    let out: Vec<vaelget.core.TargetTriple> = []
+    for item in arr {
+        match item {
+            .Table { .. } => {
+                let os_s = item.get_str("os") ?? ""
+                let arch_s = item.get_str("arch") ?? ""
+                if os_s.is_empty() || arch_s.is_empty() {
+                    fail reg_err("invalid target entry in $label")
+                }
+                let abi = item.get_str("abi")
+                out.push(vaelget.core.TargetTriple.new(
+                    vaelget.core.TargetOs.parse(os_s)?,
+                    vaelget.core.TargetArch.parse(arch_s)?,
+                    abi,
+                )?)
+            },
+            .Str { v: s } => {
+                let parts = s.split("-")
+                if parts.len() < 2 {
+                    fail reg_err("invalid target triple string \"$s\" in $label")
+                }
+                let abi: Option<str> = if parts.len() >= 3 { .Some(parts[2].clone()) } else { .None }
+                out.push(vaelget.core.TargetTriple.new(
+                    vaelget.core.TargetOs.parse(parts[0])?,
+                    vaelget.core.TargetArch.parse(parts[1])?,
+                    abi,
+                )?)
+            },
+            _ => fail reg_err("invalid target entry in $label"),
+        }
+    }
+    out
+}
+
+priv fn parse_toml_str_vec(v: toml.Value, key: str) -> Vec<str> fails { vaelget.core.CoreError } {
+    let out: Vec<str> = []
+    if v.get_array(key) is .Some(items) {
+        for item in items {
+            match item {
+                .Str { v: s } => out.push(s.clone()),
+                _ => fail reg_err("expected string array for \"$key\""),
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_registry_metadata_toml(raw: str) -> RegistryMetadata fails { vaelget.core.CoreError } {
+    let root = toml.parse(raw) catch {
+        err => fail reg_err("invalid registry.toml: ${err.msg}"),
+    }
+    let schema = root.get_int("schema_version") ?? 0i64
+    if schema != 1i64 {
+        fail reg_err("unsupported registry schema_version")
+    }
+    let name = match root.get_str("name") {
+        .Some(n) => n,
+        .None => fail reg_err("registry.toml missing name"),
+    }
+    let base_url = root.get_str("base_url")
+    let packages: Vec<RegistrySummary> = []
+    if root.get_array("packages") is .Some(items) {
+        for item in items {
+            let pkg_id_s = match item.get_str("id") {
+                .Some(s) => s,
+                .None => fail reg_err("registry.toml package entry missing id"),
+            }
+            let pkg_name = item.get_str("name") ?? pkg_id_s.clone()
+            let kind_s = item.get_str("kind") ?? "package"
+            let latest = match item.get_str("latest_version") {
+                .Some(s) => s,
+                .None => fail reg_err("registry.toml package entry missing latest_version"),
+            }
+            let desc = item.get_str("description")
+            let raw_tags = parse_toml_str_vec(item, "tags")?
+            let raw_aliases = parse_toml_str_vec(item, "aliases")?
+            packages.push(RegistrySummary {
+                id: vaelget.core.PackageId.new(pkg_id_s)?,
+                name: pkg_name,
+                kind: vaelget.manifest.PackageKind.parse(kind_s)?,
+                latest_version: latest,
+                description: desc,
+                tags: tags_from_strs(raw_tags.view_of())?,
+                aliases: aliases_from_strs(raw_aliases.view_of())?,
+            })
+        }
+    }
+    RegistryMetadata {
+        schema_version: 1,
+        name: name,
+        base_url: base_url,
+        packages: packages,
+    }
+}
+
+priv fn encode_registry_metadata_toml(meta: RegistryMetadata) -> str {
+    let out = ""
+    out.push("schema_version = ${meta.schema_version}\n")
+    out.push("name = ${toml_escape_str(meta.name)}\n")
+    if meta.base_url is .Some(u) {
+        out.push("base_url = ${toml_escape_str(u)}\n")
+    }
+    for p in meta.packages {
+        out.push("\n[[packages]]\n")
+        out.push("id = ${toml_escape_str(p.id.as_str())}\n")
+        out.push("name = ${toml_escape_str(p.name)}\n")
+        out.push("kind = ${toml_escape_str(p.kind.as_str())}\n")
+        out.push("latest_version = ${toml_escape_str(p.latest_version)}\n")
+        if p.description is .Some(d) {
+            out.push("description = ${toml_escape_str(d)}\n")
+        }
+        push_toml_str_array(mut out, "tags", tags_to_strs(p.tags.view_of()).view_of())
+        if !p.aliases.is_empty() {
+            push_toml_str_array(mut out, "aliases", aliases_to_strs(p.aliases.view_of()).view_of())
+        }
+    }
+    out
+}
+
+priv fn parse_package_index_toml(raw: str, label: str) -> PackageIndex fails { vaelget.core.CoreError } {
+    let root = toml.parse(raw) catch {
+        err => fail reg_err("invalid package index $label: ${err.msg}"),
+    }
+    let id_s = match root.get_str("id") {
+        .Some(s) => s,
+        .None => fail reg_err("package index $label missing id"),
+    }
+    let name = root.get_str("name") ?? id_s.clone()
+    let desc = root.get_str("description")
+    let raw_tags = parse_toml_str_vec(root, "tags")?
+    let versions: Vec<PublishedVersion> = []
+    if root.get_array("versions") is .Some(items) {
+        for item in items {
+            let ver = match item.get_str("version") {
+                .Some(s) => s,
+                .None => fail reg_err("package index $label version missing version"),
+            }
+            let kind_s = item.get_str("kind") ?? "package"
+            let sha = match item.get_str("sha256") {
+                .Some(s) => s,
+                .None => fail reg_err("package index $label version missing sha256"),
+            }
+            let art = match item.get_str("artifact") {
+                .Some(s) => s,
+                .None => fail reg_err("package index $label version missing artifact"),
+            }
+            let m_toml = item.get_str("manifest_toml") ?? ""
+            let targets: Vec<vaelget.core.TargetTriple> = match item.get_array("targets") {
+                .Some(arr) => parse_toml_target_list(arr, label)?,
+                .None => [],
+            }
+            let yanked = item.get_bool("yanked") ?? false
+            versions.push(PublishedVersion {
+                version: ver,
+                kind: vaelget.manifest.PackageKind.parse(kind_s)?,
+                sha256: sha,
+                artifact: art,
+                manifest_toml: m_toml,
+                targets: targets,
+                yanked: yanked,
+            })
+        }
+    }
+    PackageIndex {
+        id: vaelget.core.PackageId.new(id_s)?,
+        name: name,
+        description: desc,
+        tags: tags_from_strs(raw_tags.view_of())?,
+        versions: versions,
+    }
+}
+
+priv fn encode_package_index_toml(idx: PackageIndex) -> str {
+    let out = ""
+    out.push("id = ${toml_escape_str(idx.id.as_str())}\n")
+    out.push("name = ${toml_escape_str(idx.name)}\n")
+    if idx.description is .Some(d) {
+        out.push("description = ${toml_escape_str(d)}\n")
+    }
+    push_toml_str_array(mut out, "tags", tags_to_strs(idx.tags.view_of()).view_of())
+    for v in idx.versions {
+        out.push("\n[[versions]]\n")
+        out.push("version = ${toml_escape_str(v.version)}\n")
+        out.push("kind = ${toml_escape_str(v.kind.as_str())}\n")
+        out.push("sha256 = ${toml_escape_str(v.sha256)}\n")
+        out.push("artifact = ${toml_escape_str(v.artifact)}\n")
+        out.push("manifest_toml = ${toml_escape_str(v.manifest_toml)}\n")
+        if v.yanked {
+            out.push("yanked = true\n")
+        }
+        for t in v.targets {
+            out.push("[[versions.targets]]\n")
+            out.push("os = ${toml_escape_str(t.os.as_str())}\n")
+            out.push("arch = ${toml_escape_str(t.arch.as_str())}\n")
+            if t.abi is .Some(abi) {
+                out.push("abi = ${toml_escape_str(abi)}\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn upsert_v1_registry(
+    root_norm: str,
+    prepared: PreparedPublish,
+    force: bool,
+    idempotent: bool,
+) -> PublishStatus needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let reg_bytes = match read_optional_nofollow(root_norm, "registry.toml", "registry.toml", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing registry.toml"),
+    }
+    let reg = parse_registry_metadata_toml(utf8_from_vec(reg_bytes, "registry.toml")?)?
+    let id = prepared.manifest.package.id
+    let ver = prepared.manifest.package.version
+    let id_s = id.as_str()
+    let (rel_artifact, body_bytes, effective_sha): (str, Vec<u8>, str) = match prepared.vpkg_bytes {
+        .Some(bytes) => (
+            "packages/$id_s/$ver/$id_s-$ver.vpkg",
+            bytes.clone(),
+            prepared.artifact_sha256.clone(),
+        ),
+        .None => {
+            let toml_bytes = std.bytes.of_str(prepared.manifest_toml)
+            let toml_sha = bytes_sha256_hex(toml_bytes.view_of())
+            ("packages/$id_s/$ver/$id_s-$ver.toml", toml_bytes, toml_sha)
+        },
+    }
+    let idx_rel = legacy_index_rel_path(id)
+    let pkg_idx: PackageIndex = match read_optional_nofollow(root_norm, idx_rel, idx_rel, MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => parse_package_index_toml(utf8_from_vec(b, idx_rel)?, idx_rel)?,
+        .None => PackageIndex {
+            id: id.clone(),
+            name: prepared.manifest.package.name.clone(),
+            description: prepared.manifest.package.description.clone(),
+            tags: prepared.manifest.package.tags.clone(),
+            versions: [],
+        },
+    }
+    let entry = PublishedVersion {
+        version: ver.clone(),
+        kind: prepared.manifest.package.kind,
+        sha256: effective_sha.clone(),
+        artifact: rel_artifact.clone(),
+        manifest_toml: prepared.manifest_toml.clone(),
+        targets: prepared.targets.clone(),
+        yanked: false,
+    }
+    let found_pos: Option<u64> = .None
+    for i in 0..pkg_idx.versions.len() {
+        if pkg_idx.versions[i].version == ver {
+            found_pos = .Some(i)
+            break
+        }
+    }
+    match found_pos {
+        .Some(pos) => {
+            let same_content = pkg_idx.versions[pos].sha256 == effective_sha
+            if !force {
+                if idempotent && same_content {
+                    return PublishStatus.Unchanged { version: entry }
+                }
+                if idempotent {
+                    fail reg_err("version $ver of $id_s already exists with different sha256 (pass --force to overwrite)")
+                }
+                fail reg_err("version $ver of $id_s is already published")
+            }
+            pkg_idx.versions[pos] = entry.clone()
+        },
+        .None => pkg_idx.versions.push(entry.clone()),
+    }
+    if !force && regular_file_exists_nofollow(root_norm, rel_artifact, "artifact")? {
+        fail reg_err("artifact $rel_artifact already exists (pass --force to overwrite)")
+    }
+    ensure_parent_dir_nofollow(root_norm, rel_artifact, "artifact directory")?
+    write_atomic_nofollow(root_norm, rel_artifact, "artifact", body_bytes.view_of())?
+
+    sort_published_versions(mut pkg_idx.versions)
+    pkg_idx.name = prepared.manifest.package.name.clone()
+    pkg_idx.description = prepared.manifest.package.description.clone()
+    pkg_idx.tags = prepared.manifest.package.tags.clone()
+
+    ensure_parent_dir_nofollow(root_norm, idx_rel, "index directory")?
+    write_atomic_nofollow(root_norm, idx_rel, "package index", std.bytes.of_str(encode_package_index_toml(pkg_idx)).view_of())?
+
+    let latest = ver.clone()
+    let found_latest = false
+    for rev in 0..pkg_idx.versions.len() {
+        let i = pkg_idx.versions.len() - 1 - rev
+        if !pkg_idx.versions[i].yanked {
+            latest = pkg_idx.versions[i].version.clone()
+            found_latest = true
+            break
+        }
+    }
+    if !found_latest && !pkg_idx.versions.is_empty() {
+        latest = pkg_idx.versions[pkg_idx.versions.len() - 1].version.clone()
+    }
+    let summary = RegistrySummary {
+        id: id.clone(),
+        name: prepared.manifest.package.name.clone(),
+        kind: prepared.manifest.package.kind,
+        latest_version: latest,
+        description: prepared.manifest.package.description.clone(),
+        tags: prepared.manifest.package.tags.clone(),
+        aliases: [],
+    }
+    let replaced = false
+    for i in 0..reg.packages.len() {
+        if reg.packages[i].id == summary.id {
+            reg.packages[i] = summary.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        reg.packages.push(summary)
+        sort_summaries(mut reg.packages)
+    }
+    write_atomic_nofollow(root_norm, "registry.toml", "registry.toml", std.bytes.of_str(encode_registry_metadata_toml(reg)).view_of())?
+    PublishStatus.Published { version: entry }
+}
+
+// ----- HTTPS transport over `http` (with strict HTTPS-only redirects) -----
+
+priv fn encode_query_component(input: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits.byte(((b >> 4) & 0x0f).to_u64()))
+            out.push_byte(digits.byte((b & 0x0f).to_u64()))
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => input.clone(),
+    }
+}
+
+priv fn fetch_https_bytes_with_client(
+    url: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { http.Client } fails { vaelget.core.CoreError } {
+    if !url.starts_with("https://") {
+        fail reg_err("refusing non-HTTPS registry URL: $url")
+    }
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 15_000,
+            headers_ms: 30_000,
+            total_ms: 90_000,
+            idle_ms: 30_000,
+        })
+        .with_max_response_bytes(max_bytes)
+    let resp = http.Client.execute(req) catch {
+        err => fail reg_err("HTTPS fetch failed for $url: ${err.describe()}"),
+    }
+    if !resp.url.is_empty() && !resp.url.starts_with("https://") {
+        fail reg_err("refusing registry redirect away from HTTPS: ${resp.url}")
+    }
+    if resp.status == 404u16 {
+        return .None
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail reg_err("HTTPS fetch failed for $url: HTTP ${resp.status}")
+    }
+    if resp.body.len() > max_bytes {
+        fail reg_err("registry response exceeds size limit ($max_bytes bytes)")
+    }
+    .Some(resp.body)
+}
+
+priv fn fetch_https_bytes_optional(
+    url: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } fails { vaelget.core.CoreError } {
+    if !url.starts_with("https://") {
+        fail reg_err("refusing non-HTTPS registry URL: $url")
+    }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
+            provide {
+                http.Client.Redirects(http.RedirectConfig {
+                    max_redirects: 5u32,
+                    strip_sensitive_cross_origin: true,
+                    allow_https_downgrade: false,
+                })
+            } {
+                fetch_https_bytes_with_client(url, max_bytes)?
+            }
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApiSearchItemWire {
+    id: str,
+    name: str,
+    kind: str,
+    @std.Json(alias: "latest_version") latest: str,
+    @std.Json(omit_empty: true, alias: "description") summary: Option<str> = .None,
+    tags: Vec<str> = [],
+    aliases: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApiSearchWrappedWire {
+    packages: Vec<ApiSearchItemWire>,
+}
+
+priv fn parse_api_search_response(bytes: [u8]) -> Vec<RegistrySummary> fails { vaelget.core.CoreError } {
+    let text = utf8_from_slice(bytes, "API search response")?
+    let items: Vec<ApiSearchItemWire> = match try std.json.decode<ApiSearchWrappedWire>(text) {
+        .Ok(wrapped) => wrapped.packages,
+        .Err(_) => std.json.decode<Vec<ApiSearchItemWire>>(text) catch {
+            err => fail reg_err("invalid API search response: ${err.format()}"),
+        },
+    }
+    let out: Vec<RegistrySummary> = []
+    for item in items {
+        out.push(RegistrySummary {
+            id: vaelget.core.PackageId.new(item.id)?,
+            name: item.name.clone(),
+            kind: vaelget.manifest.PackageKind.parse(item.kind)?,
+            latest_version: item.latest.clone(),
+            description: item.summary.clone(),
+            tags: tags_from_strs(item.tags.view_of())?,
+            aliases: aliases_from_strs(item.aliases.view_of())?,
+        })
+    }
+    out
+}
+
+priv fn build_api_search_url(feed_base: str, api: ApiProtocolSpec, query: str, tags: [vaelget.core.PackageTag]) -> str {
+    let trimmed_base = api.base_url.trim()
+    let api_base = if trimmed_base.starts_with("https://") {
+        trim_trailing_slashes(trimmed_base)
+    } else if trimmed_base.is_empty() || trimmed_base == "." {
+        trim_trailing_slashes(feed_base)
+    } else {
+        let fb = trim_trailing_slashes(feed_base)
+        let sub = trim_trailing_slashes(trim_leading_slashes(trimmed_base))
+        "$fb/$sub"
+    }
+    let search_path = trim_leading_slashes(api.search)
+    let q = encode_query_component(query.trim())
+    let url = "$api_base/$search_path?q=$q"
+    for tag in tags {
+        url.push("&tag=")
+        url.push(encode_query_component(tag.as_str()))
+    }
+    url
+}
+
+// ----- Registry source, LocalRegistry, RemoteRegistry, and RegistryClient -----
+
+@derive(Eq, Show)
+priv enum RegistrySource {
+    Local { path: str },
+    Https { base_url: str },
+}
+
+/// Offline-only local directory registry reader (`needs { std.sys.Fs, std.sys.Clock }`).
+@derive(Eq, Show)
+pub struct LocalRegistry {
+    pub root: str,
+    pub pinned_feed: Option<FeedDescriptor> = .None,
+}
+
+/// Opens a local directory registry, validating it exists without following symlinks.
+pub fn LocalRegistry.open(path: str) -> LocalRegistry needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let clean = match strip_prefix_reg(path, "file://") {
+        .Some(rest) => rest,
+        .None => path.clone(),
+    }
+    let root_norm = check_root_dir_nofollow(clean)?
+    let has_feed = regular_file_exists_nofollow(root_norm, FEED_JSON_REL, "feed.json")?
+    let has_legacy = regular_file_exists_nofollow(root_norm, "registry.toml", "registry.toml")?
+    if !has_feed && !has_legacy {
+        fail reg_err("not a vaelget registry (missing feed.json or registry.toml): $path")
+    }
+    LocalRegistry { root: root_norm, pinned_feed: .None }
+}
+
+/// Converts this `LocalRegistry` into a unified `RegistryClient`.
+pub fn LocalRegistry.into_client(reg: LocalRegistry) -> RegistryClient {
+    RegistryClient {
+        source: RegistrySource.Local { path: reg.root.clone() },
+        pinned_feed: reg.pinned_feed.clone(),
+    }
+}
+
+/// Returns the derived `RegistryIndex` from `index.json`, `index.json.zst`, or `catalog.ndjson.zst`.
+pub fn LocalRegistry.index(reg: LocalRegistry) -> RegistryIndex needs { std.sys.Fs, std.sys.Clock } fails { vaelget.core.CoreError } {
+    let feed = match reg.pinned_feed {
+        .Some(f) => f,
+        .None => {
+            let b = match read_optional_nofollow(reg.root, FEED_JSON_REL, "feed.json", MAX_METADATA_FILE_BYTES)? {
+                .Some(bytes) => bytes,
+                .None => {
+                    let meta_bytes = match read_optional_nofollow(reg.root, "registry.toml", "registry.toml", MAX_METADATA_FILE_BYTES)? {
+                        .Some(mb) => mb,
+                        .None => fail reg_err("not a vaelget registry: ${reg.root}"),
+                    }
+                    let meta = parse_registry_metadata_toml(utf8_from_vec(meta_bytes, "registry.toml")?)?
+                    let pkgs: Vec<PackageIndexEntry> = []
+                    for p in meta.packages {
+                        pkgs.push(PackageIndexEntry {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            kind: p.kind,
+                            latest_version: p.latest_version.clone(),
+                            description: p.description.clone(),
+                            tags: p.tags.clone(),
+                            aliases: p.aliases.clone(),
+                            targets: [],
+                            highest_risk: "low",
+                            index_sha256: "",
+                        })
+                    }
+                    return RegistryIndex {
+                        schema_version: 1,
+                        name: meta.name,
+                        base_url: meta.base_url,
+                        snapshot_version: 0,
+                        generated_at: "",
+                        expires_at: .None,
+                        packages: pkgs,
+                        aliases: [],
+                    }
+                },
+            }
+            FeedDescriptor.from_json_bytes(b.view_of())?
+        },
+    }
+    check_feed_expiry(feed)?
+    let flat = match feed.flat {
+        .Some(f) => f.clone(),
+        .None => fail reg_err("feed.json missing [flat] section"),
+    }
+    let cat_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let cat_bytes = match read_optional_nofollow(reg.root, cat_rel, "catalog", MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $cat_rel"),
+    }
+    if bytes_sha256_hex(cat_bytes.view_of()) != flat.catalog_sha256 {
+        fail reg_err("catalog.ndjson.zst sha256 mismatch against feed.json")
+    }
+    let entries = decode_catalog_zst(cat_bytes.view_of())?
+    let alias_entries = read_approved_alias_entries_locked(reg.root, feed)?
+    build_registry_index(feed, entries.view_of(), alias_entries.view_of())
+}
+
+/// Reads the full `PackageIndex` for `id` directly from local storage without network capabilities.
+pub fn LocalRegistry.show(
+    reg: LocalRegistry,
+    id: vaelget.core.PackageId,
+) -> PackageIndex needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let shard_rel = index_shard_rel_path(id)
+    if read_optional_nofollow(reg.root, shard_rel, "package shard", MAX_METADATA_FILE_BYTES)? is .Some(raw_bytes) {
+        let entries = decode_ndjson_versions(utf8_from_vec(raw_bytes, shard_rel)?)?
+        let versions: Vec<PublishedVersion> = []
+        let latest_manifest: Option<vaelget.manifest.VaelManifest> = .None
+        for entry in entries {
+            let valid_art = vaelget.core.validate_relative_path(entry.artifact)?
+            let valid_man = vaelget.core.validate_relative_path(entry.manifest)?
+            let man_bytes = match read_optional_nofollow(reg.root, valid_man, "manifest", MAX_METADATA_FILE_BYTES)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing registry path ${join_root_rel(reg.root, valid_man)}"),
+            }
+            if bytes_sha256_hex(man_bytes.view_of()) != entry.manifest_sha256 {
+                fail reg_err("manifest sha256 mismatch for $valid_man ${entry.version}")
+            }
+            let manifest = vaelget.manifest.VaelManifest.parse(utf8_from_vec(man_bytes, valid_man)?, .Json)?
+            let manifest_toml = manifest.to_toml_string()?
+            if latest_manifest.is_none() || !entry.yanked {
+                latest_manifest = .Some(manifest)
+            }
+            versions.push(PublishedVersion {
+                version: entry.version.clone(),
+                kind: entry.kind,
+                sha256: entry.sha256.clone(),
+                artifact: valid_art,
+                manifest_toml: manifest_toml,
+                targets: entry.targets.clone(),
+                yanked: entry.yanked,
+            })
+        }
+        let (name, desc, tags): (str, Option<str>, Vec<vaelget.core.PackageTag>) = match latest_manifest {
+            .Some(m) => (m.package.name, m.package.description, m.package.tags),
+            .None => (id.as_str(), .None, []),
+        }
+        return PackageIndex {
+            id: id.clone(),
+            name: name,
+            description: desc,
+            tags: tags,
+            versions: versions,
+        }
+    }
+    let rel = legacy_index_rel_path(id)
+    let raw_bytes = match read_optional_nofollow(reg.root, rel, rel, MAX_METADATA_FILE_BYTES)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing package index for ${id.as_str()}"),
+    }
+    parse_package_index_toml(utf8_from_vec(raw_bytes, rel)?, rel)?
+}
+
+/// HTTPS-only remote registry client backed by `http` (`ClientFetch` + `Redirects` + TLS verification).
+@derive(Eq, Show)
+pub struct RemoteRegistry {
+    pub base_url: str,
+    pub pinned_feed: Option<FeedDescriptor> = .None,
+}
+
+/// Opens an HTTPS-only remote registry, failing closed on any non-HTTPS URL.
+pub fn RemoteRegistry.open(url: str) -> RemoteRegistry fails { vaelget.core.CoreError } {
+    if !url.starts_with("https://") {
+        fail reg_err("remote registry URL must use https://: $url")
+    }
+    RemoteRegistry {
+        base_url: trim_trailing_slashes(url),
+        pinned_feed: .None,
+    }
+}
+
+/// Converts this `RemoteRegistry` into a unified `RegistryClient`.
+pub fn RemoteRegistry.into_client(reg: RemoteRegistry) -> RegistryClient {
+    RegistryClient {
+        source: RegistrySource.Https { base_url: reg.base_url.clone() },
+        pinned_feed: reg.pinned_feed.clone(),
+    }
+}
+
+/// Fetches a relative path from this remote HTTPS registry (enforcing `MAX_FETCH_BYTES`).
+pub fn RemoteRegistry.fetch_bytes_optional(
+    reg: RemoteRegistry,
+    rel: str,
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let valid_rel = vaelget.core.validate_relative_path(rel)?
+    let url = "${reg.base_url}/$valid_rel"
+    fetch_https_bytes_optional(url, MAX_FETCH_BYTES)?
+}
+
+/// Unified client for querying, verifying, and resolving packages from a local path,
+/// `file://` URI, or `https://` registry URL.
+@derive(Eq, Show)
+pub struct RegistryClient {
+    priv source: RegistrySource,
+    priv pinned_feed: Option<FeedDescriptor> = .None,
+}
+
+/// Opens a registry from a local path, `file://...` URI, or `https://...` URL.
+pub fn RegistryClient.open(location: str) -> RegistryClient needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let src = FeedSource.parse(location)?
+    match src {
+        .Https { url } => RegistryClient {
+            source: RegistrySource.Https { base_url: url },
+            pinned_feed: .None,
+        },
+        .Local { path } | .File { path } => {
+            let root_norm = check_root_dir_nofollow(path)?
+            let has_feed = regular_file_exists_nofollow(root_norm, FEED_JSON_REL, "feed.json")?
+            let has_legacy = regular_file_exists_nofollow(root_norm, "registry.toml", "registry.toml")?
+            if !has_feed && !has_legacy {
+                fail reg_err("not a vaelget registry (missing feed.json or registry.toml): $path")
+            }
+            RegistryClient {
+                source: RegistrySource.Local { path: root_norm },
+                pinned_feed: .None,
+            }
+        },
+    }
+}
+
+/// Consumes and returns this client with `feed` pinned for subsequent lookups.
+pub fn RegistryClient.with_pinned_feed(c: RegistryClient, feed: FeedDescriptor) -> RegistryClient {
+    RegistryClient {
+        source: c.source.clone(),
+        pinned_feed: .Some(feed.clone()),
+    }
+}
+
+/// Pins an already-verified `FeedDescriptor` on this client.
+pub fn RegistryClient.pin_verified_feed(mut c: RegistryClient, feed: FeedDescriptor) {
+    c.pinned_feed = .Some(feed.clone())
+}
+
+/// Returns the pinned `FeedDescriptor` if set, otherwise fetches and parses `feed.json`.
+pub fn RegistryClient.feed_descriptor_optional(
+    c: RegistryClient,
+) -> Option<FeedDescriptor> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if c.pinned_feed is .Some(feed) {
+        return .Some(feed.clone())
+    }
+    c.fetch_feed_descriptor_optional()?
+}
+
+priv fn RegistryClient.fetch_feed_descriptor_optional(
+    c: RegistryClient,
+) -> Option<FeedDescriptor> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let bytes = match c.fetch_bytes_optional(FEED_JSON_REL)? {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    .Some(FeedDescriptor.from_json_bytes(bytes.view_of())?)
+}
+
+/// Performs lightweight client trust verification on `feed.json` (`feed.json.sig`, `expires_at`,
+/// and flat index SHA-256 digests) and pins the verified descriptor on `c`.
+pub fn RegistryClient.verify_client_trust(
+    mut c: RegistryClient,
+    trusted_keys: Vec<vaelget.core.VerifyingKey>,
+    require_signature: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let policy = FeedVerificationPolicy {
+        require_signature: require_signature,
+        trusted_keys: trusted_keys.clone(),
+        enforce_expiry: true,
+        allow_legacy_v1: true,
+    }
+    let _ = verify_client_trust_with_policy(mut c, policy)?
+}
+
+priv fn verify_client_trust_with_policy(
+    mut c: RegistryClient,
+    policy: FeedVerificationPolicy,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if !policy.require_signature && policy.trusted_keys.is_empty() {
+        if c.fetch_feed_descriptor_optional()? is .Some(feed) {
+            if policy.enforce_expiry {
+                check_feed_expiry(feed)?
+            }
+            c.pin_verified_feed(feed)
+        } else if !policy.allow_legacy_v1 {
+            fail reg_err("v2 feed.json required")
+        }
+        return .None
+    }
+    let feed_bytes = match c.fetch_bytes_optional(FEED_JSON_REL)? {
+        .Some(b) => b,
+        .None => fail reg_err("signed feed required, but registry has no v2 feed.json"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    if policy.enforce_expiry {
+        check_feed_expiry(feed)?
+    }
+    if policy.trusted_keys.is_empty() {
+        fail reg_err("signed feed verification requires at least one trusted public key")
+    }
+    let sig_bytes = match c.fetch_bytes_optional(FEED_SIG_REL)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing required feed.json.sig"),
+    }
+    let sig_file = vaelget.core.FeedSignatureFile.from_json(utf8_from_vec(sig_bytes, "feed.json.sig")?)?
+    let verified_key = vaelget.core.verify_feed_signatures(feed_bytes.view_of(), sig_file, policy.trusted_keys)?
+
+    if feed.flat is .Some(flat) {
+        if flat.aliases.is_some() != flat.aliases_sha256.is_some() {
+            fail reg_err("feed.json has incomplete alias index configuration")
+        }
+        if flat.tags.is_some() != flat.tags_sha256.is_some() {
+            fail reg_err("feed.json has incomplete tag index configuration")
+        }
+        let cat_rel = vaelget.core.validate_relative_path(flat.catalog)?
+        let cat_bytes = match c.fetch_bytes_optional(cat_rel)? {
+            .Some(b) => b,
+            .None => fail reg_err("missing catalog $cat_rel referenced by feed.json"),
+        }
+        if bytes_sha256_hex(cat_bytes.view_of()) != flat.catalog_sha256 {
+            fail reg_err("catalog.ndjson.zst sha256 mismatch against signed feed.json")
+        }
+        match (flat.aliases, flat.aliases_sha256) {
+            (.Some(arel), .Some(asha)) => {
+                let valid_arel = vaelget.core.validate_relative_path(arel)?
+                let ab = match c.fetch_bytes_optional(valid_arel)? {
+                    .Some(b) => b,
+                    .None => fail reg_err("missing alias index $valid_arel referenced by feed.json"),
+                }
+                if bytes_sha256_hex(ab.view_of()) != asha {
+                    fail reg_err("alias index sha256 mismatch against signed feed.json")
+                }
+            },
+            _ => {},
+        }
+        match (flat.tags, flat.tags_sha256) {
+            (.Some(trel), .Some(tsha)) => {
+                let valid_trel = vaelget.core.validate_relative_path(trel)?
+                let tb = match c.fetch_bytes_optional(valid_trel)? {
+                    .Some(b) => b,
+                    .None => fail reg_err("missing tag index $valid_trel referenced by feed.json"),
+                }
+                if bytes_sha256_hex(tb.view_of()) != tsha {
+                    fail reg_err("tag index sha256 mismatch against signed feed.json")
+                }
+            },
+            _ => {},
+        }
+    }
+    c.pin_verified_feed(feed)
+    .Some(verified_key.key_id())
+}
+
+/// Performs full cryptographic and Merkle verification across `feed.json`, `feed.json.sig`,
+/// `catalog.ndjson.zst`, every shard's `index_sha256`, `aliases.ndjson.zst`, and `tags.ndjson.zst`.
+pub fn RegistryClient.verify_feed(
+    mut c: RegistryClient,
+    trusted_keys: Vec<vaelget.core.VerifyingKey>,
+    require_signature: bool,
+) -> FeedVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let policy = FeedVerificationPolicy {
+        require_signature: require_signature,
+        trusted_keys: trusted_keys.clone(),
+        enforce_expiry: true,
+        allow_legacy_v1: false,
+    }
+    verify_feed_with_policy(mut c, policy)?
+}
+
+priv fn verify_feed_with_policy(
+    mut c: RegistryClient,
+    policy: FeedVerificationPolicy,
+) -> FeedVerifyReport needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if c.source is .Local { path } {
+        check_no_pending_txn_local(path)?
+    }
+    let feed_bytes = match c.fetch_bytes_optional(FEED_JSON_REL)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing feed.json"),
+    }
+    let feed = FeedDescriptor.from_json_bytes(feed_bytes.view_of())?
+    if policy.enforce_expiry {
+        check_feed_expiry(feed)?
+    }
+
+    let (signature_verified, verified_key_id): (bool, Option<str>) = match c.fetch_bytes_optional(FEED_SIG_REL)? {
+        .Some(sig_bytes) => {
+            let sig_file = vaelget.core.FeedSignatureFile.from_json(utf8_from_vec(sig_bytes, "feed.json.sig")?)?
+            if !policy.trusted_keys.is_empty() {
+                let key = vaelget.core.verify_feed_signatures(feed_bytes.view_of(), sig_file, policy.trusted_keys)?
+                (true, .Some(key.key_id()))
+            } else if policy.require_signature {
+                fail reg_err("cannot verify feed.json.sig without a trusted public key")
+            } else {
+                (false, .None)
+            }
+        },
+        .None => {
+            if policy.require_signature || !policy.trusted_keys.is_empty() {
+                fail reg_err("missing required feed.json.sig")
+            }
+            (false, .None)
+        },
+    }
+
+    let flat = match feed.flat {
+        .Some(f) => f,
+        .None => fail reg_err("feed.json has no [flat] section"),
+    }
+    if flat.aliases.is_some() != flat.aliases_sha256.is_some() {
+        fail reg_err("feed.json has incomplete alias index configuration")
+    }
+    if flat.tags.is_some() != flat.tags_sha256.is_some() {
+        fail reg_err("feed.json has incomplete tag index configuration")
+    }
+
+    let cat_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let cat_bytes = match c.fetch_bytes_optional(cat_rel)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $cat_rel"),
+    }
+    let actual_cat_sha = bytes_sha256_hex(cat_bytes.view_of())
+    if actual_cat_sha != flat.catalog_sha256 {
+        fail reg_err("catalog sha256 mismatch: expected ${flat.catalog_sha256}, got $actual_cat_sha")
+    }
+    let entries = decode_catalog_zst(cat_bytes.view_of())?
+    for entry in entries {
+        let shard_rel = index_shard_rel_path(entry.id)
+        let shard_bytes = match c.fetch_bytes_optional(shard_rel)? {
+            .Some(b) => b,
+            .None => fail reg_err("missing package shard $shard_rel"),
+        }
+        let actual_shard_sha = bytes_sha256_hex(shard_bytes.view_of())
+        if actual_shard_sha != entry.index_sha256 {
+            fail reg_err("shard $shard_rel index_sha256 mismatch: expected ${entry.index_sha256}, got $actual_shard_sha")
+        }
+        let shard_text = utf8_from_vec(shard_bytes, shard_rel)?
+        let shard_versions = decode_ndjson_versions(shard_text)?
+        let found_latest: Option<FlatIndexVersion> = .None
+        for ver in shard_versions {
+            let _ = vaelget.core.validate_relative_path(ver.artifact)?
+            let _ = vaelget.core.validate_relative_path(ver.manifest)?
+            if ver.version == entry.latest {
+                found_latest = .Some(ver.clone())
+            }
+        }
+        match found_latest {
+            .None => fail reg_err("catalog latest version ${entry.latest} for ${entry.id.as_str()} is missing from shard $shard_rel"),
+            .Some(ver) => {
+                if ver.yanked {
+                    fail reg_err("catalog latest version ${entry.latest} for ${entry.id.as_str()} is yanked in shard $shard_rel")
+                }
+            },
+        }
+    }
+
+    let alias_count: u64 = 0
+    match (flat.aliases, flat.aliases_sha256) {
+        (.Some(alias_rel), .Some(alias_sha)) => {
+            let valid_alias_rel = vaelget.core.validate_relative_path(alias_rel)?
+            let alias_bytes = match c.fetch_bytes_optional(valid_alias_rel)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing approved alias index $valid_alias_rel referenced by feed.json"),
+            }
+            let actual_alias_sha = bytes_sha256_hex(alias_bytes.view_of())
+            if actual_alias_sha != alias_sha {
+                fail reg_err("alias index sha256 mismatch: expected $alias_sha, got $actual_alias_sha")
+            }
+            let alias_entries = decode_aliases_zst(alias_bytes.view_of())?
+            for i in 1..alias_entries.len() {
+                if alias_entries[i - 1].alias >= alias_entries[i].alias {
+                    fail reg_err("aliases.ndjson.zst entries must be unique and sorted by alias")
+                }
+            }
+            for item in alias_entries {
+                let exists_in_cat = false
+                for ce in entries {
+                    if ce.id == item.id {
+                        exists_in_cat = true
+                        break
+                    }
+                }
+                if !exists_in_cat {
+                    fail reg_err("approved alias \"${item.alias.as_str()}\" targets package \"${item.id.as_str()}\" missing from catalog")
+                }
+            }
+            for ce in entries {
+                let expected: Vec<vaelget.core.PackageAlias> = []
+                for item in alias_entries {
+                    if item.id == ce.id {
+                        expected.push(item.alias.clone())
+                    }
+                }
+                if ce.aliases != expected {
+                    fail reg_err("catalog aliases for \"${ce.id.as_str()}\" do not match approved alias index")
+                }
+            }
+            alias_count = alias_entries.len()
+        },
+        _ => {
+            for ce in entries {
+                if !ce.aliases.is_empty() {
+                    fail reg_err("catalog declares approved aliases but feed.json has no alias index")
+                }
+            }
+        },
+    }
+
+    let tag_count: u64 = 0
+    match (flat.tags, flat.tags_sha256) {
+        (.Some(tags_rel), .Some(tags_sha)) => {
+            let valid_tags_rel = vaelget.core.validate_relative_path(tags_rel)?
+            let tag_bytes = match c.fetch_bytes_optional(valid_tags_rel)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing tag index $valid_tags_rel referenced by feed.json"),
+            }
+            let actual_tag_sha = bytes_sha256_hex(tag_bytes.view_of())
+            if actual_tag_sha != tags_sha {
+                fail reg_err("tag index sha256 mismatch: expected $tags_sha, got $actual_tag_sha")
+            }
+            let tag_entries = decode_tags_zst(tag_bytes.view_of())?
+            for i in 1..tag_entries.len() {
+                if tag_entries[i - 1].tag >= tag_entries[i].tag {
+                    fail reg_err("tags.ndjson.zst entries must be unique and sorted by tag")
+                }
+            }
+            for item in tag_entries {
+                for j in 1..item.packages.len() {
+                    if item.packages[j - 1] >= item.packages[j] {
+                        fail reg_err("tags.ndjson.zst packages for \"${item.tag.as_str()}\" must be unique and sorted")
+                    }
+                }
+            }
+            let expected_tags = build_tag_index(entries.view_of())
+            if tag_entries != expected_tags {
+                fail reg_err("tags.ndjson.zst does not match catalog tag index")
+            }
+            tag_count = tag_entries.len()
+        },
+        _ => {},
+    }
+
+    c.pin_verified_feed(feed.clone())
+    FeedVerifyReport {
+        name: feed.name,
+        schema_version: feed.schema_version,
+        snapshot_version: feed.snapshot_version,
+        generated_at: feed.generated_at,
+        expires_at: feed.expires_at,
+        signature_verified: signature_verified,
+        verified_key_id: verified_key_id,
+        package_count: entries.len(),
+        catalog_sha256: actual_cat_sha,
+        alias_count: alias_count,
+        tag_count: tag_count,
+    }
+}
+
+priv fn RegistryClient.flat_catalog_entries(
+    c: RegistryClient,
+    flat: FlatProtocolSpec,
+) -> Vec<CatalogEntry> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let cat_rel = vaelget.core.validate_relative_path(flat.catalog)?
+    let cat_bytes = match c.fetch_bytes_optional(cat_rel)? {
+        .Some(b) => b,
+        .None => fail reg_err("missing catalog $cat_rel"),
+    }
+    let actual = bytes_sha256_hex(cat_bytes.view_of())
+    if actual != flat.catalog_sha256 {
+        fail reg_err("catalog sha256 mismatch: expected ${flat.catalog_sha256}, got $actual")
+    }
+    decode_catalog_zst(cat_bytes.view_of())?
+}
+
+/// Reads registry catalog metadata (`feed.json` + `catalog.ndjson.zst` on v2, or legacy `registry.toml`).
+pub fn RegistryClient.metadata(
+    c: RegistryClient,
+) -> RegistryMetadata needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if c.feed_descriptor_optional()? is .Some(feed) {
+        check_feed_expiry(feed)?
+        let flat = match feed.flat {
+            .Some(f) => f,
+            .None => fail reg_err("feed.json missing [flat] catalog"),
+        }
+        let entries = c.flat_catalog_entries(flat)?
+        let packages: Vec<RegistrySummary> = []
+        for entry in entries {
+            packages.push(RegistrySummary {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                kind: entry.kind,
+                latest_version: entry.latest.clone(),
+                description: entry.summary.clone(),
+                tags: entry.tags.clone(),
+                aliases: entry.aliases.clone(),
+            })
+        }
+        return RegistryMetadata {
+            schema_version: feed.schema_version,
+            name: feed.name,
+            base_url: feed.base_url,
+            packages: packages,
+        }
+    }
+    let text = c.fetch_text("registry.toml")?
+    parse_registry_metadata_toml(text)?
+}
+
+/// Returns the verified approved alias index from `aliases.ndjson.zst`.
+pub fn RegistryClient.aliases(
+    c: RegistryClient,
+) -> Vec<ApprovedAliasEntry> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let feed = match c.feed_descriptor_optional()? {
+        .Some(f) => f,
+        .None => return [],
+    }
+    let flat = match feed.flat {
+        .Some(f) => f,
+        .None => return [],
+    }
+    match (flat.aliases, flat.aliases_sha256) {
+        (.None, .None) => [],
+        (.Some(rel), .Some(expected_sha)) => {
+            let valid_rel = vaelget.core.validate_relative_path(rel)?
+            let bytes = match c.fetch_bytes_optional(valid_rel)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing approved alias index $valid_rel referenced by feed.json"),
+            }
+            let actual = bytes_sha256_hex(bytes.view_of())
+            if actual != expected_sha {
+                fail reg_err("alias index sha256 mismatch: expected $expected_sha, got $actual")
+            }
+            decode_aliases_zst(bytes.view_of())?
+        },
+        _ => fail reg_err("feed.json has incomplete alias index configuration"),
+    }
+}
+
+/// Resolves an approved package alias to its `PackageId`.
+pub fn RegistryClient.resolve_alias(
+    c: RegistryClient,
+    alias: vaelget.core.PackageAlias,
+) -> Option<vaelget.core.PackageId> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    for entry in c.aliases()? {
+        if entry.alias == alias {
+            return .Some(entry.id.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves a package reference: scoped `<scope>/<name>` IDs pass through directly;
+/// bare names must match an approved alias in this feed.
+pub fn RegistryClient.resolve_ref(
+    c: RegistryClient,
+    spec: str,
+) -> vaelget.core.PackageId needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if spec.contains("/") {
+        return vaelget.core.PackageId.new(spec)?
+    }
+    let alias = vaelget.core.PackageAlias.new(spec)?
+    match c.resolve_alias(alias)? {
+        .Some(id) => id,
+        .None => fail reg_err("package alias \"$spec\" is not approved in this feed; use `<scope>/<name>` or approve the alias"),
+    }
+}
+
+priv fn build_tag_index_from_summaries(packages: [RegistrySummary]) -> Vec<TagIndexEntry> {
+    let entries: Vec<CatalogEntry> = []
+    for p in packages {
+        entries.push(CatalogEntry {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            kind: p.kind,
+            latest: p.latest_version.clone(),
+            targets: [],
+            summary: p.description.clone(),
+            tags: p.tags.clone(),
+            aliases: p.aliases.clone(),
+            highest_risk: "low",
+            index_sha256: "",
+        })
+    }
+    build_tag_index(entries.view_of())
+}
+
+/// Returns the verified tag index from `tags.ndjson.zst`, or derives it on legacy feeds.
+pub fn RegistryClient.tags(
+    c: RegistryClient,
+) -> Vec<TagIndexEntry> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let feed = match c.feed_descriptor_optional()? {
+        .Some(f) => f,
+        .None => {
+            let meta = c.metadata()?
+            return build_tag_index_from_summaries(meta.packages.view_of())
+        },
+    }
+    check_feed_expiry(feed)?
+    let flat = match feed.flat {
+        .Some(f) => f,
+        .None => {
+            let meta = c.metadata()?
+            return build_tag_index_from_summaries(meta.packages.view_of())
+        },
+    }
+    match (flat.tags, flat.tags_sha256) {
+        (.None, .None) => {
+            let entries = c.flat_catalog_entries(flat)?
+            build_tag_index(entries.view_of())
+        },
+        (.Some(rel), .Some(expected_sha)) => {
+            let valid_rel = vaelget.core.validate_relative_path(rel)?
+            let bytes = match c.fetch_bytes_optional(valid_rel)? {
+                .Some(b) => b,
+                .None => fail reg_err("missing tag index $valid_rel referenced by feed.json"),
+            }
+            let actual = bytes_sha256_hex(bytes.view_of())
+            if actual != expected_sha {
+                fail reg_err("tag index sha256 mismatch: expected $expected_sha, got $actual")
+            }
+            decode_tags_zst(bytes.view_of())?
+        },
+        _ => fail reg_err("feed.json has incomplete tag index configuration"),
+    }
+}
+
+/// Searches packages in the registry catalog (empty query returns all).
+pub fn RegistryClient.search(
+    c: RegistryClient,
+    query: str,
+) -> Vec<RegistrySummary> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.search_with_tags(query, [])?
+}
+
+/// Searches packages requiring every requested tag (AND) and matching `query` against IDs,
+/// names, summaries, tags, and approved aliases.
+pub fn RegistryClient.search_with_tags(
+    c: RegistryClient,
+    query: str,
+    tags: [vaelget.core.PackageTag],
+) -> Vec<RegistrySummary> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if c.source is .Https { base_url } {
+        if c.feed_descriptor_optional()? is .Some(feed) {
+            if feed.api is .Some(api) {
+                let api_url = build_api_search_url(base_url, api, query, tags)
+                if fetch_https_bytes_optional(api_url, MAX_FETCH_BYTES)? is .Some(bytes) {
+                    return parse_api_search_response(bytes.view_of())?
+                }
+            }
+        }
+    }
+    let meta = c.metadata()?
+    let alias_entries = c.aliases()?
+    let q = ascii_lower_reg(query.trim())
+    let out: Vec<RegistrySummary> = []
+    for p in meta.packages {
+        let tags_ok = for tag in tags {
+            if !p.tags.contains(tag) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !tags_ok {
+            continue
+        }
+        if q.is_empty() {
+            out.push(p.clone())
+            continue
+        }
+        let id_match = p.id.as_str().contains(q)
+        let name_match = ascii_lower_reg(p.name).contains(q)
+        let desc_match = match p.description {
+            .Some(d) => ascii_lower_reg(d).contains(q),
+            .None => false,
+        }
+        let tag_match = for t in p.tags {
+            if t.as_str().contains(q) {
+                break true
+            }
+        } else {
+            false
+        }
+        let alias_match = for ae in alias_entries {
+            if ae.id == p.id && ae.alias.as_str().contains(q) {
+                break true
+            }
+        } else {
+            false
+        }
+        if id_match || name_match || desc_match || tag_match || alias_match {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn RegistryClient.hydrate_flat_version(
+    c: RegistryClient,
+    entry: FlatIndexVersion,
+) -> PublishedVersion needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let valid_art = vaelget.core.validate_relative_path(entry.artifact)?
+    let valid_man = vaelget.core.validate_relative_path(entry.manifest)?
+    let raw_manifest = c.fetch_text(valid_man)?
+    let actual_sha = bytes_sha256_hex(std.bytes.of_str(raw_manifest).view_of())
+    if actual_sha != entry.manifest_sha256 {
+        fail reg_err("manifest sha256 mismatch for $valid_man ${entry.version}")
+    }
+    let manifest = vaelget.manifest.VaelManifest.parse(raw_manifest, .Json)?
+    let manifest_toml = manifest.to_toml_string()?
+    PublishedVersion {
+        version: entry.version.clone(),
+        kind: entry.kind,
+        sha256: entry.sha256.clone(),
+        artifact: valid_art,
+        manifest_toml: manifest_toml,
+        targets: entry.targets.clone(),
+        yanked: entry.yanked,
+    }
+}
+
+/// Reads the full version index for `id`.
+pub fn RegistryClient.show(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+) -> PackageIndex needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    match c.show_optional(id)? {
+        .Some(idx) => idx,
+        .None => fail reg_err("missing package index for ${id.as_str()}"),
+    }
+}
+
+/// Reads the full version index for `id`, returning `.None` when absent.
+pub fn RegistryClient.show_optional(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+) -> Option<PackageIndex> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let shard_rel = index_shard_rel_path(id)
+    if c.fetch_text_optional(shard_rel)? is .Some(raw_ndjson) {
+        let entries = decode_ndjson_versions(raw_ndjson)?
+        let versions: Vec<PublishedVersion> = []
+        let latest_manifest: Option<vaelget.manifest.VaelManifest> = .None
+        for entry in entries {
+            let published = c.hydrate_flat_version(entry)?
+            if latest_manifest.is_none() || !entry.yanked {
+                latest_manifest = .Some(vaelget.manifest.VaelManifest.parse(published.manifest_toml, .Toml)?)
+            }
+            versions.push(published)
+        }
+        let (name, desc, tags): (str, Option<str>, Vec<vaelget.core.PackageTag>) = match latest_manifest {
+            .Some(m) => (m.package.name, m.package.description, m.package.tags),
+            .None => (id.as_str(), .None, []),
+        }
+        return .Some(PackageIndex {
+            id: id.clone(),
+            name: name,
+            description: desc,
+            tags: tags,
+            versions: versions,
+        })
+    }
+    let rel = legacy_index_rel_path(id)
+    let text = match c.fetch_text_optional(rel)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    .Some(parse_package_index_toml(text, rel)?)
+}
+
+/// Returns the newest newer, non-yanked version permitted by the upgrade policy.
+pub fn RegistryClient.latest_compatible_version(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+    current_version: str,
+    allow_major: bool,
+) -> Option<PublishedVersion> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    match c.latest_compatible_version_optional(id, current_version, allow_major)? {
+        .Some(ver) => .Some(ver),
+        .None => {
+            if c.show_optional(id)?.is_some() {
+                .None
+            } else {
+                fail reg_err("missing package index for ${id.as_str()}")
+            }
+        },
+    }
+}
+
+/// Returns the newest newer, non-yanked version if `id` exists in this registry.
+pub fn RegistryClient.latest_compatible_version_optional(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+    current_version: str,
+    allow_major: bool,
+) -> Option<PublishedVersion> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let current = semver.Version.parse(current_version) catch {
+        err => fail reg_err("invalid current version \"$current_version\": ${std.text.show(err)}"),
+    }
+    let shard_rel = index_shard_rel_path(id)
+    if c.fetch_text_optional(shard_rel)? is .Some(raw_ndjson) {
+        let entries = decode_ndjson_versions(raw_ndjson)?
+        let best_ver: Option<semver.Version> = .None
+        let best_entry: Option<FlatIndexVersion> = .None
+        for entry in entries {
+            if entry.yanked {
+                continue
+            }
+            if (try semver.Version.parse(entry.version)) is .Ok(v) {
+                if is_compatible_upgrade(v, current, allow_major) {
+                    let is_newer = match best_ver {
+                        .None => true,
+                        .Some(prev) => v > prev,
+                    }
+                    if is_newer {
+                        best_ver = .Some(v)
+                        best_entry = .Some(entry.clone())
+                    }
+                }
+            }
+        }
+        return match best_entry {
+            .Some(entry) => .Some(c.hydrate_flat_version(entry)?),
+            .None => .None,
+        }
+    }
+    let rel = legacy_index_rel_path(id)
+    let text = match c.fetch_text_optional(rel)? {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let index = parse_package_index_toml(text, rel)?
+    if index.id != id {
+        fail reg_err("index id mismatch: expected ${id.as_str()}, got ${index.id.as_str()}")
+    }
+    let best_ver: Option<semver.Version> = .None
+    let best_entry: Option<PublishedVersion> = .None
+    for entry in index.versions {
+        if entry.yanked {
+            continue
+        }
+        if (try semver.Version.parse(entry.version)) is .Ok(v) {
+            if is_compatible_upgrade(v, current, allow_major) {
+                let is_newer = match best_ver {
+                    .None => true,
+                    .Some(prev) => v > prev,
+                }
+                if is_newer {
+                    best_ver = .Some(v)
+                    best_entry = .Some(entry.clone())
+                }
+            }
+        }
+    }
+    best_entry
+}
+
+priv fn RegistryClient.catalog_entry_latest_optional(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let feed = match c.feed_descriptor_optional()? {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let flat = match feed.flat {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let entries = c.flat_catalog_entries(flat)?
+    for entry in entries {
+        if entry.id == id {
+            return .Some(entry.latest.clone())
+        }
+    }
+    fail reg_err("missing catalog entry for ${id.as_str()} in ${flat.catalog}")
+}
+
+/// Resolves `id` (optionally constrained by `version_req`) for `target` using `NativeFirst`.
+pub fn RegistryClient.resolve(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+) -> ResolvedArtifact needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.resolve_with_preference(id, version_req, target, .NativeFirst)?
+}
+
+/// Resolves `id` for `target`, recursively following `meta` packages with cycle protection.
+pub fn RegistryClient.resolve_with_preference(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> ResolvedArtifact needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let visited = Set.new<str>()
+    c.resolve_inner(id, version_req, target, mut visited, 0, preference)?
+}
+
+priv fn RegistryClient.resolve_inner(
+    c: RegistryClient,
+    id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    mut visited: Set<str>,
+    depth: u64,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> ResolvedArtifact needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    if depth >= MAX_META_DEPTH {
+        fail reg_err("metapackage resolution exceeded maximum depth")
+    }
+    if !visited.insert(id.as_str()) {
+        fail reg_err("cycle detected while resolving metapackage ${id.as_str()}")
+    }
+    let idx = c.show(id)?
+    if idx.id != id {
+        fail reg_err("index id mismatch: expected ${id.as_str()}, got ${idx.id.as_str()}")
+    }
+    let req: Option<semver.VersionReq> = match version_req {
+        .Some(r) => .Some(semver.VersionReq.parse(r) catch {
+            err => fail reg_err("invalid version req \"$r\": ${std.text.show(err)}"),
+        }),
+        .None => .None,
+    }
+    let catalog_latest: Option<str> = match req {
+        .None => c.catalog_entry_latest_optional(id)?,
+        .Some(_) => .None,
+    }
+    let selected: PublishedVersion = match catalog_latest {
+        .Some(latest) => {
+            let found: Option<PublishedVersion> = .None
+            for v in idx.versions {
+                if v.version == latest {
+                    found = .Some(v.clone())
+                    break
+                }
+            }
+            let entry = match found {
+                .Some(e) => e,
+                .None => fail reg_err("catalog latest version $latest for ${id.as_str()} is missing from package index"),
+            }
+            if entry.yanked {
+                fail reg_err("catalog latest version $latest for ${id.as_str()} is yanked")
+            }
+            let _ = semver.Version.parse(entry.version) catch {
+                err => fail reg_err("catalog latest version $latest for ${id.as_str()} is not valid SemVer: ${std.text.show(err)}"),
+            }
+            entry
+        },
+        .None => {
+            let chosen: Option<PublishedVersion> = .None
+            for rev in 0..idx.versions.len() {
+                let v = idx.versions[idx.versions.len() - 1 - rev]
+                if v.yanked {
+                    continue
+                }
+                if (try semver.Version.parse(v.version)) is .Ok(ver) {
+                    let matches_req = match req {
+                        .None => true,
+                        .Some(r) => r.matches(ver),
+                    }
+                    if matches_req {
+                        chosen = .Some(v.clone())
+                        break
+                    }
+                }
+            }
+            match chosen {
+                .Some(e) => e,
+                .None => {
+                    let req_s = version_req ?? "*"
+                    fail reg_err("no matching non-yanked version found for ${id.as_str()} ($req_s)")
+                },
+            }
+        },
+    }
+    let valid_art = vaelget.core.validate_relative_path(selected.artifact)?
+    let manifest = vaelget.manifest.VaelManifest.parse(selected.manifest_toml, .Toml)?
+    if manifest.package.id != id || manifest.package.version != selected.version {
+        fail reg_err("manifest identity mismatch in registry index for ${id.as_str()}")
+    }
+    if manifest.package.kind == .Meta || manifest.package.kind == .External {
+        let valid_sha = if valid_art.ends_with(".json") {
+            match c.fetch_bytes_optional(valid_art)? {
+                .Some(b) => bytes_sha256_hex(b.view_of()) == selected.sha256,
+                .None => false,
+            }
+        } else {
+            bytes_sha256_hex(std.bytes.of_str(selected.manifest_toml).view_of()) == selected.sha256
+        }
+        if !valid_sha {
+            fail reg_err("manifest sha256 mismatch in registry index for ${id.as_str()} ${selected.version}")
+        }
+    }
+    match manifest.package.kind {
+        .Package => ResolvedArtifact.Vpkg {
+            id: manifest.package.id.clone(),
+            version: selected.version,
+            location: c.artifact_location(valid_art),
+            sha256: selected.sha256,
+            manifest: manifest,
+        },
+        .External => {
+            let source = manifest.resolve_external_source(target)?
+            ResolvedArtifact.External {
+                id: manifest.package.id.clone(),
+                version: selected.version,
+                manifest: manifest,
+                source: source,
+            }
+        },
+        .Meta => {
+            let meta_target = manifest.resolve_meta_target_with_preference(target, preference)?
+            if meta_target.package is .Some(child_id) {
+                c.resolve_inner(child_id, meta_target.version, target, mut visited, depth + 1, preference)?
+            } else if meta_target.url is .Some(url) {
+                let sha256 = match meta_target.sha256 {
+                    .Some(s) => s,
+                    .None => fail reg_err("metapackage URL target missing sha256"),
+                }
+                ResolvedArtifact.VpkgUrl {
+                    id: manifest.package.id.clone(),
+                    version: selected.version,
+                    url: url,
+                    sha256: sha256,
+                }
+            } else if meta_target.ospm is .Some(ospm) {
+                ResolvedArtifact.Ospm {
+                    id: manifest.package.id.clone(),
+                    version: selected.version,
+                    ospm: ospm,
+                }
+            } else {
+                fail reg_err("metapackage target had no destination")
+            }
+        },
+    }
+}
+
+// ----- Dependency graph solver -----
+
+priv struct PendingDependency {
+    id: vaelget.core.PackageId,
+    requirement: str,
+    optional: bool,
+    path: Vec<vaelget.core.PackageId>,
+}
+
+priv struct SolverState {
+    requirements: Map<vaelget.core.PackageId, Vec<str>>,
+    nodes: Map<vaelget.core.PackageId, ResolvedGraphNode>,
+    pending: Vec<PendingDependency>,
+}
+
+priv struct GraphSolver {
+    client: RegistryClient,
+    target: vaelget.core.TargetTriple,
+    preference: vaelget.manifest.MetaTargetPreference,
+    installed: Map<vaelget.core.PackageId, str>,
+    index_cache: Map<vaelget.core.PackageId, Option<PackageIndex>>,
+    root: Option<vaelget.core.PackageId>,
+    root_version_unspecified: bool,
+    root_catalog_latest: Option<str>,
+    local_root: Option<vaelget.core.PackageId>,
+    steps: u64,
+}
+
+priv fn clone_solver_state(s: SolverState) -> SolverState {
+    let reqs: Map<vaelget.core.PackageId, Vec<str>> = Map.new()
+    for k in s.requirements.keys_view() {
+        if s.requirements.lookup(k) is .Some(list) {
+            reqs.insert(k.clone(), list)
+        }
+    }
+    let nodes: Map<vaelget.core.PackageId, ResolvedGraphNode> = Map.new()
+    for k in s.nodes.keys_view() {
+        if s.nodes.lookup(k) is .Some(n) {
+            nodes.insert(k.clone(), n)
+        }
+    }
+    SolverState {
+        requirements: reqs,
+        nodes: nodes,
+        pending: s.pending.clone(),
+    }
+}
+
+priv fn add_requirement(mut reqs: Map<vaelget.core.PackageId, Vec<str>>, id: vaelget.core.PackageId, req: str) -> Vec<str> {
+    let list: Vec<str> = reqs.remove(id) ?? []
+    list.push(req.clone())
+    reqs.insert(id.clone(), list.clone())
+    list
+}
+
+priv fn solve_graph_step(
+    mut solver: GraphSolver,
+    move state: SolverState,
+) -> SolverState needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    solver.steps += 1
+    if solver.steps > MAX_SOLVER_STEPS {
+        fail reg_err("dependency resolution exceeded search limit")
+    }
+    let item = state.pending.pop() catch {
+        NotFound {} => return state,
+    }
+    let req = semver.VersionReq.parse(item.requirement) catch {
+        err => fail reg_err("invalid version req \"${item.requirement}\": ${std.text.show(err)}"),
+    }
+    let cycle_pos: Option<u64> = .None
+    for i in 0..item.path.len() {
+        if item.path[i] == item.id {
+            cycle_pos = .Some(i)
+            break
+        }
+    }
+    if cycle_pos is .Some(pos) {
+        let cycle: Vec<str> = []
+        for i in pos..item.path.len() {
+            cycle.push(item.path[i].as_str())
+        }
+        cycle.push(item.id.as_str())
+        let joined = std.text.join(cycle, " -> ")
+        fail reg_err("dependency cycle: $joined")
+    }
+    let req_history = add_requirement(mut state.requirements, item.id, item.requirement)
+    if state.nodes.lookup(item.id) is .Some(node) {
+        if (try semver.Version.parse(node.version)) is .Ok(v) {
+            if req.matches(v) {
+                return solve_graph_step(mut solver, move state)?
+            }
+        }
+        let joined = std.text.join(req_history, ", ")
+        fail reg_err("version conflict for ${item.id.as_str()}: $joined")
+    }
+    let cached_index: Option<PackageIndex> = match solver.index_cache.lookup(item.id) {
+        .Some(opt) => opt,
+        .None => {
+            let loaded = solver.client.show_optional(item.id)?
+            solver.index_cache.insert(item.id.clone(), loaded.clone())
+            loaded
+        },
+    }
+    let index = match cached_index {
+        .Some(idx) => idx,
+        .None => {
+            if item.optional && solver.local_root != .Some(item.id.clone()) {
+                return solve_graph_step(mut solver, move state)?
+            }
+            fail reg_err("missing package ${item.id.as_str()} in registry")
+        },
+    }
+    if index.id != item.id {
+        fail reg_err("index id mismatch for ${item.id.as_str()}")
+    }
+    let candidates: Vec<(semver.Version, PublishedVersion)> = []
+    for v in index.versions {
+        if v.yanked {
+            continue
+        }
+        if (try semver.Version.parse(v.version)) is .Ok(ver) {
+            if req.matches(ver) {
+                candidates.push((ver, v.clone()))
+            }
+        }
+    }
+    candidates.sort_by(|a: (semver.Version, PublishedVersion), b: (semver.Version, PublishedVersion)| -> Ordering {
+        if b.0 < a.0 {
+            .Less
+        } else if b.0 > a.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    if solver.root_version_unspecified && solver.root == .Some(item.id.clone()) {
+        if solver.root_catalog_latest is .Some(latest) {
+            let found_latest: Option<PublishedVersion> = .None
+            for v in index.versions {
+                if v.version == latest {
+                    found_latest = .Some(v.clone())
+                    break
+                }
+            }
+            let latest_entry = match found_latest {
+                .Some(e) => e,
+                .None => fail reg_err("catalog latest version $latest for ${item.id.as_str()} is missing from package index"),
+            }
+            if latest_entry.yanked {
+                fail reg_err("catalog latest version $latest for ${item.id.as_str()} is yanked")
+            }
+            let _ = semver.Version.parse(latest_entry.version) catch {
+                err => fail reg_err("catalog latest version $latest for ${item.id.as_str()} is not valid SemVer: ${std.text.show(err)}"),
+            }
+            let moved: Vec<(semver.Version, PublishedVersion)> = []
+            for c in candidates {
+                if c.1.version == latest {
+                    moved.push(c.clone())
+                }
+            }
+            for c in candidates {
+                if c.1.version != latest {
+                    moved.push(c.clone())
+                }
+            }
+            candidates = moved
+        }
+    }
+    if solver.root != .Some(item.id.clone()) {
+        if solver.installed.lookup(item.id) is .Some(inst_ver) {
+            let moved: Vec<(semver.Version, PublishedVersion)> = []
+            for c in candidates {
+                if c.1.version == inst_ver {
+                    moved.push(c.clone())
+                }
+            }
+            for c in candidates {
+                if c.1.version != inst_ver {
+                    moved.push(c.clone())
+                }
+            }
+            candidates = moved
+        }
+    }
+    let failure: Option<vaelget.core.CoreError> = .None
+    for (_, selected) in candidates {
+        let manifest = vaelget.manifest.VaelManifest.parse(selected.manifest_toml, .Toml)?
+        if manifest.package.id != item.id || manifest.package.version != selected.version {
+            fail reg_err("manifest identity mismatch for ${item.id.as_str()}")
+        }
+        let art_res = try solver.client.resolve_with_preference(
+            item.id,
+            .Some("=${selected.version}"),
+            solver.target,
+            solver.preference,
+        )
+        let artifact = match art_res {
+            .Ok(a) => a,
+            .Err(err) => {
+                failure = .Some(err)
+                continue
+            },
+        }
+        let dependencies = manifest.active_dependencies(solver.target)
+        let (resolved_id, concrete_manifest): (vaelget.core.PackageId, Option<vaelget.manifest.VaelManifest>) = match artifact {
+            .Vpkg { id: cid, manifest: concrete, .. } | .External { id: cid, manifest: concrete, .. } => {
+                if cid != item.id {
+                    for d in concrete.active_dependencies(solver.target) {
+                        dependencies.push(d.clone())
+                    }
+                }
+                (cid.clone(), .Some(concrete.clone()))
+            },
+            .VpkgUrl { id: cid, .. } | .Ospm { id: cid, .. } => (cid.clone(), .None),
+        }
+        let next = clone_solver_state(state)
+        let next_path = item.path.clone()
+        next_path.push(item.id.clone())
+        for rev in 0..dependencies.len() {
+            let dep = dependencies[dependencies.len() - 1 - rev].clone()
+            let dep_req = match dep.version_req {
+                .Some(r) => r,
+                .None => "*",
+            }
+            next.pending.push(PendingDependency {
+                id: dep.id,
+                requirement: dep_req,
+                optional: dep.optional,
+                path: next_path.clone(),
+            })
+        }
+        let is_root = solver.root == .Some(item.id.clone())
+        let already_installed: Option<str> = if !is_root && solver.installed.lookup(item.id) == .Some(selected.version.clone()) {
+            .Some(selected.version.clone())
+        } else {
+            .None
+        }
+        next.nodes.insert(
+            item.id.clone(),
+            ResolvedGraphNode {
+                id: item.id.clone(),
+                resolved_id: resolved_id,
+                version: selected.version.clone(),
+                artifact: artifact,
+                manifest: .Some(manifest),
+                concrete_manifest: concrete_manifest,
+                dependencies: dependencies,
+                is_root: is_root,
+                already_installed_version: already_installed,
+            },
+        )
+        let step_res = try solve_graph_step(mut solver, move next)
+        match step_res {
+            .Ok(sol) => return sol,
+            .Err(err) => {
+                if solver.steps > MAX_SOLVER_STEPS {
+                    fail err
+                }
+                if failure.is_none() {
+                    failure = .Some(err)
+                }
+            },
+        }
+    }
+    match failure {
+        .Some(err) => fail err,
+        .None => {
+            let joined = std.text.join(req_history, ", ")
+            fail reg_err("version conflict for ${item.id.as_str()}: $joined")
+        },
+    }
+}
+
+/// Resolves a registry package and its transitive dependencies using `NativeFirst`.
+pub fn RegistryClient.resolve_dependency_graph(
+    c: RegistryClient,
+    root_id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    installed: Map<vaelget.core.PackageId, str>,
+) -> DependencyResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.resolve_dependency_graph_with_preference(root_id, version_req, target, installed, .NativeFirst)?
+}
+
+/// Resolves a registry package and its transitive dependencies using `preference`.
+pub fn RegistryClient.resolve_dependency_graph_with_preference(
+    c: RegistryClient,
+    root_id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    installed: Map<vaelget.core.PackageId, str>,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> DependencyResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.solve_graph(.Some((root_id.clone(), version_req.clone())), .None, target, installed, preference)?
+}
+
+/// Resolves the dependencies of a local manifest, excluding the local root.
+pub fn RegistryClient.resolve_manifest_dependencies(
+    c: RegistryClient,
+    root_manifest: vaelget.manifest.VaelManifest,
+    target: vaelget.core.TargetTriple,
+    installed: Map<vaelget.core.PackageId, str>,
+) -> DependencyResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.resolve_manifest_dependencies_with_preference(root_manifest, target, installed, .NativeFirst)?
+}
+
+/// Resolves the dependencies of a local manifest using `preference`.
+pub fn RegistryClient.resolve_manifest_dependencies_with_preference(
+    c: RegistryClient,
+    root_manifest: vaelget.manifest.VaelManifest,
+    target: vaelget.core.TargetTriple,
+    installed: Map<vaelget.core.PackageId, str>,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> DependencyResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    c.solve_graph(.None, .Some(root_manifest.clone()), target, installed, preference)?
+}
+
+priv fn RegistryClient.solve_graph(
+    c: RegistryClient,
+    root: Option<(vaelget.core.PackageId, Option<str>)>,
+    local: Option<vaelget.manifest.VaelManifest>,
+    target: vaelget.core.TargetTriple,
+    installed: Map<vaelget.core.PackageId, str>,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> DependencyResolution needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let state = SolverState {
+        requirements: Map.new(),
+        nodes: Map.new(),
+        pending: [],
+    }
+    let root_id_opt: Option<vaelget.core.PackageId> = .None
+    let root_version_unspecified = false
+    let root_catalog_latest: Option<str> = .None
+    if root is .Some((rid, req_opt)) {
+        root_id_opt = .Some(rid.clone())
+        if req_opt.is_none() {
+            root_version_unspecified = true
+            root_catalog_latest = c.catalog_entry_latest_optional(rid)?
+        }
+        let root_req = match req_opt {
+            .Some(r) => r.clone(),
+            .None => "*",
+        }
+        state.pending.push(PendingDependency {
+            id: rid.clone(),
+            requirement: root_req,
+            optional: false,
+            path: [],
+        })
+    }
+    let local_root: Option<vaelget.core.PackageId> = .None
+    if local is .Some(m) {
+        local_root = .Some(m.package.id.clone())
+        let deps = m.active_dependencies(target)
+        for rev in 0..deps.len() {
+            let dep = deps[deps.len() - 1 - rev].clone()
+            let dep_req = match dep.version_req {
+                .Some(r) => r,
+                .None => "*",
+            }
+            state.pending.push(PendingDependency {
+                id: dep.id,
+                requirement: dep_req,
+                optional: dep.optional,
+                path: [m.package.id.clone()],
+            })
+        }
+    }
+    let solver = GraphSolver {
+        client: c.clone(),
+        target: target.clone(),
+        preference: preference.clone(),
+        installed: installed.clone(),
+        index_cache: Map.new(),
+        root: root_id_opt,
+        root_version_unspecified: root_version_unspecified,
+        root_catalog_latest: root_catalog_latest,
+        local_root: local_root,
+        steps: 0,
+    }
+    let solved = solve_graph_step(mut solver, move state)?
+    let remaining = solved.nodes
+    let ordered: Vec<ResolvedGraphNode> = []
+    while remaining.len() > 0 {
+        let ready_keys: Vec<vaelget.core.PackageId> = []
+        for k in remaining.keys_view() {
+            if remaining.lookup(k) is .Some(node) {
+                let all_done = for dep in node.dependencies {
+                    if remaining.contains(dep.id) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_done {
+                    ready_keys.push(k.clone())
+                }
+            }
+        }
+        if ready_keys.is_empty() {
+            fail reg_err("dependency cycle")
+        }
+        ready_keys.sort()
+        let next_id = ready_keys[0]
+        if remaining.remove(next_id) is .Some(node) {
+            ordered.push(node)
+        }
+    }
+    DependencyResolution { install_order: ordered }
+}
+
+// ----- Transport helpers on RegistryClient -----
+
+priv fn RegistryClient.artifact_location(c: RegistryClient, rel: str) -> str {
+    let clean = trim_leading_slashes(rel)
+    match c.source {
+        .Local { path } => join_root_rel(path, clean),
+        .Https { base_url } => "$base_url/$clean",
+    }
+}
+
+priv fn RegistryClient.fetch_bytes_optional(
+    c: RegistryClient,
+    rel: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let valid_rel = vaelget.core.validate_relative_path(rel)?
+    match c.source {
+        .Local { path } => read_optional_nofollow(path, valid_rel, valid_rel, MAX_METADATA_FILE_BYTES)?,
+        .Https { base_url } => fetch_https_bytes_optional("$base_url/$valid_rel", MAX_FETCH_BYTES)?,
+    }
+}
+
+priv fn RegistryClient.fetch_text_optional(
+    c: RegistryClient,
+    rel: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let bytes = match c.fetch_bytes_optional(rel)? {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    .Some(utf8_from_vec(bytes, "registry document")?)
+}
+
+priv fn RegistryClient.fetch_text(
+    c: RegistryClient,
+    rel: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    match c.fetch_text_optional(rel)? {
+        .Some(text) => text,
+        .None => match c.source {
+            .Local { path } => fail reg_err("missing registry path ${join_root_rel(path, rel)}"),
+            .Https { base_url } => fail reg_err("missing registry URL $base_url/${trim_leading_slashes(rel)}"),
+        },
+    }
+}
+
+// ----- Prompt-aligned top-level free functions -----
+
+/// Resolves a package reference (approved alias or `<scope>/<name>`) for `target`.
+pub fn resolve_package(
+    client: RegistryClient,
+    spec: str,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+) -> ResolvedPackage needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let id = client.resolve_ref(spec)?
+    let artifact = client.resolve(id, version_req, target)?
+    match artifact {
+        .Vpkg { id: rid, version: ver, manifest: m, .. } => ResolvedPackage {
+            id: rid.clone(),
+            version: ver.clone(),
+            artifact: artifact,
+            manifest: .Some(m.clone()),
+        },
+        .External { id: rid, version: ver, manifest: m, .. } => ResolvedPackage {
+            id: rid.clone(),
+            version: ver.clone(),
+            artifact: artifact,
+            manifest: .Some(m.clone()),
+        },
+        .VpkgUrl { id: rid, version: ver, .. } => ResolvedPackage {
+            id: rid.clone(),
+            version: ver.clone(),
+            artifact: artifact,
+            manifest: .None,
+        },
+        .Ospm { id: rid, version: ver, .. } => ResolvedPackage {
+            id: rid.clone(),
+            version: ver.clone(),
+            artifact: artifact,
+            manifest: .None,
+        },
+    }
+}
+
+/// Resolves `id` for a specific `target` and `preference`.
+pub fn resolve_package_for_target(
+    client: RegistryClient,
+    id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> ResolvedArtifact needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    client.resolve_with_preference(id, version_req, target, preference)?
+}
+
+/// Resolves a metapackage `id` for `target` and `preference`, requiring `kind = "meta"`.
+pub fn resolve_metapackage(
+    client: RegistryClient,
+    id: vaelget.core.PackageId,
+    version_req: Option<str>,
+    target: vaelget.core.TargetTriple,
+    preference: vaelget.manifest.MetaTargetPreference,
+) -> ResolvedArtifact needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let idx = client.show(id)?
+    let has_meta = for v in idx.versions {
+        if v.kind == .Meta {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_meta {
+        fail reg_err("package ${id.as_str()} is not a metapackage")
+    }
+    client.resolve_with_preference(id, version_req, target, preference)?
+}
+
+/// Searches packages with tags and returns scored `SearchMatch` entries ordered by relevance.
+pub fn search_packages(
+    client: RegistryClient,
+    query: str,
+    tags: [vaelget.core.PackageTag],
+) -> Vec<SearchMatch> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let hits = client.search_with_tags(query, tags)?
+    let aliases = client.aliases()?
+    let q = ascii_lower_reg(query.trim())
+    let matches: Vec<SearchMatch> = []
+    for entry in hits {
+        let score: u32 = 10u32
+        let matched_alias: Option<vaelget.core.PackageAlias> = .None
+        if !q.is_empty() {
+            if entry.id.as_str() == q || entry.id.name() == q {
+                score = 100u32
+            } else if ascii_lower_reg(entry.name) == q {
+                score = 90u32
+            } else if entry.id.as_str().contains(q) {
+                score = 70u32
+            } else if ascii_lower_reg(entry.name).contains(q) {
+                score = 60u32
+            } else {
+                score = 30u32
+            }
+            for ae in aliases {
+                if ae.id == entry.id {
+                    if ae.alias.as_str() == q {
+                        score = 95u32
+                        matched_alias = .Some(ae.alias.clone())
+                        break
+                    } else if ae.alias.as_str().contains(q) && matched_alias.is_none() {
+                        matched_alias = .Some(ae.alias.clone())
+                    }
+                }
+            }
+        }
+        matches.push(SearchMatch {
+            entry: entry.clone(),
+            score: score,
+            matched_alias: matched_alias,
+        })
+    }
+    matches.sort_by(|a: SearchMatch, b: SearchMatch| -> Ordering {
+        if b.score < a.score {
+            .Less
+        } else if b.score > a.score {
+            .Greater
+        } else {
+            let sa = a.entry.id.as_str()
+            let sb = b.entry.id.as_str()
+            if sa < sb {
+                .Less
+            } else if sa > sb {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    })
+    matches
+}
+
+/// Lists all packages in the registry catalog.
+pub fn list_packages(
+    client: RegistryClient,
+) -> Vec<RegistrySummary> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    client.metadata()?.packages
+}
+
+/// Returns the full `PackageIndex` for a scoped ID or approved alias.
+pub fn get_package_info(
+    client: RegistryClient,
+    spec: str,
+) -> PackageIndex needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let id = client.resolve_ref(spec)?
+    client.show(id)?
+}
+
+/// Verifies exact file bytes at `path` against `expected_sha256` (nofollow) and optionally
+/// verifies a detached Ed25519 signature against `trusted_keys`.
+pub fn verify_downloaded_artifact(
+    path: str,
+    expected_sha256: str,
+    trusted_keys: [vaelget.core.VerifyingKey],
+    sig_path: Option<str>,
+) -> Option<vaelget.core.VerifyingKey> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let normalized = vaelget.core.normalize_hex_64(expected_sha256, "sha256")?
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if st.kind == .Symlink {
+        fail reg_err("refusing to follow symlink at downloaded artifact: $path")
+    }
+    if st.kind != .File {
+        fail reg_err("downloaded artifact is not a regular file: $path")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ARTIFACT_FETCH_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let actual = bytes_sha256_hex(bytes.view_of())
+    if actual != normalized {
+        fail vaelget.core.CoreError.ChecksumMismatch { expected: normalized, actual: actual }
+    }
+    if sig_path.is_none() && trusted_keys.is_empty() {
+        return .None
+    }
+    if trusted_keys.is_empty() {
+        fail reg_err("artifact signature verification requires at least one trusted public key")
+    }
+    let resolved_sig = sig_path ?? "$path.sig"
+    let key_vec: Vec<vaelget.core.VerifyingKey> = []
+    for k in trusted_keys {
+        key_vec.push(k.clone())
+    }
+    let verified = vaelget.vpkg.verify_bytes_signature(bytes.view_of(), resolved_sig, key_vec)?
+    .Some(verified)
+}
+
+priv fn split_parent_leaf(path: str) -> Option<(str, str)> {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .None => .None,
+        .Some(pos) => {
+            let parent = if pos == 0 {
+                "/"
+            } else {
+                let p = trim_trailing_slashes(path[0..pos].clone())
+                if p.is_empty() { "/" } else { p }
+            }
+            let leaf = path[pos + 1..path.len()].clone()
+            .Some((parent, leaf))
+        },
+    }
+}
+
+/// Fetches a resolved `.vpkg` / URL / external artifact to `dest_path` atomically, verifying
+/// the exact downloaded bytes against the expected SHA-256 before writing.
+pub fn fetch_artifact(
+    client: RegistryClient,
+    artifact: ResolvedArtifact,
+    dest_path: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let _ = client
+    let (location, expected_raw): (str, str) = match artifact {
+        .Vpkg { location: loc, sha256: sha, .. } => (loc.clone(), sha.clone()),
+        .VpkgUrl { url: loc, sha256: sha, .. } => (loc.clone(), sha.clone()),
+        .External { source: src, .. } => {
+            let loc = match src.url {
+                .Some(u) => u.clone(),
+                .None => fail reg_err("external source has no direct download URL"),
+            }
+            (loc, src.sha256.clone())
+        },
+        .Ospm { .. } => fail reg_err("cannot fetch OSPM target as a registry artifact"),
+    }
+    let expected = vaelget.core.normalize_hex_64(expected_raw, "sha256")?
+    let bytes: Vec<u8> = if location.starts_with("https://") {
+        match fetch_https_bytes_optional(location, MAX_ARTIFACT_FETCH_BYTES)? {
+            .Some(b) => b,
+            .None => fail reg_err("artifact not found at $location"),
+        }
+    } else if location.starts_with("http://") {
+        fail reg_err("refusing insecure http:// artifact download: $location")
+    } else {
+        let local_path = match strip_prefix_reg(location, "file://") {
+            .Some(p) => p,
+            .None => location.clone(),
+        }
+        let st = std.sys.Fs.lstat(local_path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if st.kind == .Symlink {
+            fail reg_err("refusing to follow symlink at artifact source: $local_path")
+        }
+        if st.kind != .File {
+            fail reg_err("artifact source is not a regular file: $local_path")
+        }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(local_path, MAX_ARTIFACT_FETCH_BYTES) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        std.bytes.Bytes.into_vec(move raw)
+    }
+    let actual = bytes_sha256_hex(bytes.view_of())
+    if actual != expected {
+        fail vaelget.core.CoreError.ChecksumMismatch { expected: expected, actual: actual }
+    }
+    let (dest_root, dest_leaf): (str, str) = match split_parent_leaf(dest_path) {
+        .Some((parent, leaf)) => (ensure_root_dir_nofollow(parent)?, leaf),
+        .None => (".", dest_path.clone()),
+    }
+    let valid_leaf = vaelget.core.validate_filename(dest_leaf)?
+    write_atomic_nofollow(dest_root, valid_leaf, "downloaded artifact", bytes.view_of())?
+    actual
+}

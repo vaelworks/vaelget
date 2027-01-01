@@ -1,0 +1,15 @@
+/// Universal OS package manager CLI powered by neotales.ospm and Vaelget config/state foundations (vpm).
+Package {
+    name: "vaelget.vpm"
+    version: "0.0.0-alpha.0"
+    entry: "vaelget.vpm.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.config", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.ospm", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "vaelget.state", caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/args" } }
+    ]
+}

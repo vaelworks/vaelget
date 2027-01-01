@@ -1,0 +1,1871 @@
+namespace vaelget.manifest;
+
+/// Supported manifest serialization formats.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ManifestFormat {
+    Toml,
+    Yaml,
+    Json,
+}
+
+/// Infers format strictly from a path's extension.
+pub fn ManifestFormat.from_path(path: str) -> ManifestFormat fails { vaelget.core.CoreError } {
+    let lower = ascii_lower(path)
+    if lower.ends_with(".toml") {
+        .Toml
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        .Yaml
+    } else if lower.ends_with(".json") {
+        .Json
+    } else {
+        fail manifest_err("unsupported manifest extension on $path")
+    }
+}
+
+/// Package classification in a `VaelManifest`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum PackageKind {
+    Package,
+    Meta,
+    External,
+}
+
+/// Returns canonical lowercase string representation.
+pub fn PackageKind.as_str(k: PackageKind) -> str {
+    match k {
+        .Package => "package",
+        .Meta => "meta",
+        .External => "external",
+    }
+}
+
+/// Parses a `PackageKind` from string.
+pub fn PackageKind.parse(s: str) -> PackageKind fails { vaelget.core.CoreError } {
+    match s {
+        "package" => .Package,
+        "meta" => .Meta,
+        "external" => .External,
+        _ => fail manifest_err("invalid package kind \"$s\""),
+    }
+}
+
+/// One demanded package-private folder and its granted operations.
+@derive(Eq, Show)
+pub struct FolderDemand {
+    pub root: vaelget.core.SafeRoot,
+    pub path: str,
+    pub allow_chmod: bool = false,
+    pub allow_acl: bool = false,
+    pub allow_extract: bool = false,
+}
+
+/// Explicit capability demands declared upfront in `vpkg.toml`.
+@derive(Eq, Show)
+pub struct ManifestDemands {
+    pub tmp: bool = false,
+    pub services: bool = false,
+    pub scheduled_tasks: bool = false,
+    pub kill_processes: Vec<str> = [],
+    pub win_registry: Vec<str> = [],
+    pub env: bool = false,
+    pub file_extensions: bool = false,
+    pub desktop_shortcuts: bool = false,
+    pub menu_entries: bool = false,
+    pub script: bool = false,
+    pub script_modules: Vec<str> = [],
+    pub network: bool = false,
+    pub machine: bool = false,
+    pub folders: Vec<FolderDemand> = [],
+}
+
+/// Returns an empty `ManifestDemands`.
+pub fn ManifestDemands.empty() -> ManifestDemands {
+    ManifestDemands {}
+}
+
+/// Returns `true` if no capability demands are declared.
+pub fn ManifestDemands.is_empty(d: ManifestDemands) -> bool {
+    !d.tmp
+        && !d.services
+        && !d.scheduled_tasks
+        && d.kill_processes.is_empty()
+        && d.win_registry.is_empty()
+        && !d.env
+        && !d.file_extensions
+        && !d.desktop_shortcuts
+        && !d.menu_entries
+        && !d.script
+        && d.script_modules.is_empty()
+        && !d.network
+        && !d.machine
+        && d.folders.is_empty()
+}
+
+/// Archive format for external upstream software downloads and nested extraction.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ArchiveFormat {
+    Raw,
+    Tar,
+    TarGz,
+    TarZst,
+    TarXz,
+    Zip,
+}
+
+/// Returns canonical lowercase archive format string.
+pub fn ArchiveFormat.as_str(f: ArchiveFormat) -> str {
+    match f {
+        .Raw => "raw",
+        .Tar => "tar",
+        .TarGz => "tar.gz",
+        .TarZst => "tar.zst",
+        .TarXz => "tar.xz",
+        .Zip => "zip",
+    }
+}
+
+/// Parses an `ArchiveFormat` including `tgz` and `tzst` aliases.
+pub fn ArchiveFormat.parse(s: str) -> ArchiveFormat fails { vaelget.core.CoreError } {
+    match s {
+        "raw" => .Raw,
+        "tar" => .Tar,
+        "tar.gz" | "tgz" => .TarGz,
+        "tar.zst" | "tzst" => .TarZst,
+        "tar.xz" => .TarXz,
+        "zip" => .Zip,
+        _ => fail manifest_err("invalid archive format \"$s\""),
+    }
+}
+
+/// Package identity and descriptive metadata.
+@derive(Eq, Show)
+pub struct PackageMetadata {
+    pub id: vaelget.core.PackageId,
+    pub name: str = "",
+    pub version: str,
+    pub kind: PackageKind = .Package,
+    pub description: Option<str> = .None,
+    pub homepage: Option<str> = .None,
+    pub license: Option<str> = .None,
+    pub authors: Vec<str> = [],
+    pub aliases: Vec<vaelget.core.PackageAlias> = [],
+    pub tags: Vec<vaelget.core.PackageTag> = [],
+}
+
+/// Conditional cross-platform dependency declaration.
+@derive(Eq, Show)
+pub struct DependencySpec {
+    pub id: vaelget.core.PackageId,
+    pub version_req: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+    pub optional: bool = false,
+}
+
+/// OS package manager package mapping used inside a metapackage target.
+@derive(Eq, Show)
+pub struct OspmTarget {
+    pub provider: vaelget.core.ProviderId,
+    pub package: str,
+    pub version: Option<str> = .None,
+}
+
+/// Metapackage platform/architecture mapping target.
+@derive(Eq, Show)
+pub struct MetaTarget {
+    pub os: vaelget.core.TargetOs,
+    pub arch: vaelget.core.TargetArch,
+    pub abi: Option<str> = .None,
+    pub package: Option<vaelget.core.PackageId> = .None,
+    pub version: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub sha256: Option<str> = .None,
+    pub ospm: Option<OspmTarget> = .None,
+}
+
+/// Explicit GitHub release download reference for external software manifests.
+@derive(Eq, Show)
+pub struct GithubReleaseRef {
+    pub repo: str,
+    pub tag: str,
+    pub asset: str,
+}
+
+/// External upstream software download + mandatory checksum verification source.
+@derive(Eq, Show)
+pub struct ExternalSource {
+    pub os: vaelget.core.TargetOs,
+    pub arch: vaelget.core.TargetArch,
+    pub abi: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub sha256: str,
+    pub blake3: Option<str> = .None,
+    pub format: ArchiveFormat = .Raw,
+    pub strip_components: u32 = 0,
+    pub members: Vec<str> = [],
+    pub verify_bin: Option<str> = .None,
+    pub allow_relative_symlinks: bool = false,
+    pub github: Option<GithubReleaseRef> = .None,
+}
+
+/// Declarative binary install item.
+@derive(Eq, Show)
+pub struct BinSpec {
+    pub src: str,
+    pub name: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Binary install entry supporting both shorthand path and full `BinSpec`.
+@derive(Eq, Show)
+pub enum BinEntry {
+    Path { src: str },
+    Spec { spec: BinSpec },
+}
+
+/// Converts this entry into a canonical `BinSpec`.
+pub fn BinEntry.to_spec(entry: BinEntry) -> BinSpec {
+    match entry {
+        .Path { src } => BinSpec { src: src.clone() },
+        .Spec { spec } => spec.clone(),
+    }
+}
+
+/// Declarative directory creation item.
+@derive(Eq, Show)
+pub struct DirSpec {
+    pub root: vaelget.core.SafeRoot,
+    pub path: str,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative file copy item.
+@derive(Eq, Show)
+pub struct FileCopySpec {
+    pub src: str,
+    pub root: vaelget.core.SafeRoot,
+    pub dest: str,
+    pub executable: bool = false,
+    pub overwrite: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative recursive directory copy item.
+@derive(Eq, Show)
+pub struct DirCopySpec {
+    pub src: str,
+    pub root: vaelget.core.SafeRoot,
+    pub dest: str,
+    pub overwrite: bool = false,
+    pub allow_relative_symlinks: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative font install item.
+@derive(Eq, Show)
+pub struct FontSpec {
+    pub src: str,
+    pub name: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative icon install item.
+@derive(Eq, Show)
+pub struct IconSpec {
+    pub src: str,
+    pub name: str,
+    pub size: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative desktop shortcut item.
+@derive(Eq, Show)
+pub struct DesktopEntrySpec {
+    pub name: str,
+    pub exec: str,
+    pub icon: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub categories: Vec<str> = [],
+    pub terminal: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative OS menu entry item.
+@derive(Eq, Show)
+pub struct MenuEntrySpec {
+    pub name: str,
+    pub exec: str,
+    pub icon: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub categories: Vec<str> = [],
+    pub terminal: bool = false,
+    pub mime_types: Vec<str> = [],
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative file extension registration item.
+@derive(Eq, Show)
+pub struct FileExtensionSpec {
+    pub extension: str,
+    pub mime_type: str,
+    pub app_name: str,
+    pub exec: str,
+    pub icon: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative shell completion script item.
+@derive(Eq, Show)
+pub struct CompletionSpec {
+    pub src: str,
+    pub shell: CompletionShell,
+    pub name: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative manual page install item.
+@derive(Eq, Show)
+pub struct ManPageSpec {
+    pub src: str,
+    pub section: u8,
+    pub name: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative managed environment variable item (`demands.env = true`).
+@derive(Eq, Show)
+pub struct EnvVarSpec {
+    pub key: str,
+    pub value: Option<str> = .None,
+    pub root: Option<vaelget.core.EnvPathRoot> = .None,
+    pub path: Option<str> = .None,
+    pub op: vaelget.core.EnvVarOp = .Set,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative managed PATH entry item (`demands.env = true`).
+@derive(Eq, Show)
+pub struct PathEntrySpec {
+    pub root: vaelget.core.SafeRoot = .Bin,
+    pub path: Option<str> = .None,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative generated config file item.
+@derive(Eq, Show)
+pub struct ConfigFileSpec {
+    pub path: str,
+    pub content: str,
+    pub template: bool = false,
+    pub overwrite: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative nested archive extraction item.
+@derive(Eq, Show)
+pub struct ExtractArchiveSpec {
+    pub src: str,
+    pub format: ArchiveFormat,
+    pub root: vaelget.core.SafeRoot,
+    pub dest: str,
+    pub strip_components: u32 = 0,
+    pub members: Vec<str> = [],
+    pub sha256: Option<str> = .None,
+    pub overwrite: bool = false,
+    pub allow_relative_symlinks: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative permission update item.
+@derive(Eq, Show)
+pub struct PermissionSpec {
+    pub root: vaelget.core.SafeRoot,
+    pub path: str,
+    pub preset: Option<PermissionPreset> = .None,
+    pub unix_mode: Option<u32> = .None,
+    pub recursive: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+    pub windows_acl: Option<WindowsAclSpec> = .None,
+}
+
+/// Declarative process termination item (`demands.kill_processes`).
+@derive(Eq, Show)
+pub struct KillProcessSpec {
+    pub name: str,
+    pub graceful_timeout_ms: u64 = 5000,
+    pub force: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+}
+
+/// Declarative Windows Registry value item.
+@derive(Eq, Show)
+pub struct WinRegistrySpec {
+    pub hive: RegistryHive,
+    pub subkey: str,
+    pub name: str,
+    pub overwrite: bool = false,
+    pub os: Option<Vec<vaelget.core.TargetOs>> = .None,
+    pub arch: Option<Vec<vaelget.core.TargetArch>> = .None,
+    pub value: RegistryValueData,
+}
+
+/// Declarative installer actions and optional constrained script.
+@derive(Eq, Show)
+pub struct InstallSpec {
+    pub reboot_required: bool = false,
+    pub reboot_reason: Option<str> = .None,
+    pub script: Option<str> = .None,
+    pub uninstall_script: Option<str> = .None,
+    pub bin: Option<BinEntry> = .None,
+    pub dirs: Vec<DirSpec> = [],
+    pub files: Vec<FileCopySpec> = [],
+    pub copy_dirs: Vec<DirCopySpec> = [],
+    pub bins: Vec<BinEntry> = [],
+    pub fonts: Vec<FontSpec> = [],
+    pub icons: Vec<IconSpec> = [],
+    pub desktop_icons: Vec<DesktopEntrySpec> = [],
+    pub menu_entries: Vec<MenuEntrySpec> = [],
+    pub file_extensions: Vec<FileExtensionSpec> = [],
+    pub completions: Vec<CompletionSpec> = [],
+    pub man_pages: Vec<ManPageSpec> = [],
+    pub env: Vec<EnvVarSpec> = [],
+    pub add_to_path: Vec<PathEntrySpec> = [],
+    pub configs: Vec<ConfigFileSpec> = [],
+    pub extract_archives: Vec<ExtractArchiveSpec> = [],
+    pub permissions: Vec<PermissionSpec> = [],
+    pub services: Vec<ServiceSpec> = [],
+    pub scheduled_tasks: Vec<ServiceSpec> = [],
+    pub kill_processes: Vec<KillProcessSpec> = [],
+    pub win_registry: Vec<WinRegistrySpec> = [],
+}
+
+/// Returns an empty `InstallSpec`.
+pub fn InstallSpec.empty() -> InstallSpec {
+    InstallSpec {}
+}
+
+/// Returns true if no declarative items and no scripts are configured.
+pub fn InstallSpec.is_empty(s: InstallSpec) -> bool {
+    !s.reboot_required
+        && s.reboot_reason.is_none()
+        && s.script.is_none()
+        && s.uninstall_script.is_none()
+        && s.bin.is_none()
+        && s.dirs.is_empty()
+        && s.files.is_empty()
+        && s.copy_dirs.is_empty()
+        && s.bins.is_empty()
+        && s.fonts.is_empty()
+        && s.icons.is_empty()
+        && s.desktop_icons.is_empty()
+        && s.menu_entries.is_empty()
+        && s.file_extensions.is_empty()
+        && s.completions.is_empty()
+        && s.man_pages.is_empty()
+        && s.env.is_empty()
+        && s.add_to_path.is_empty()
+        && s.configs.is_empty()
+        && s.extract_archives.is_empty()
+        && s.permissions.is_empty()
+        && s.services.is_empty()
+        && s.scheduled_tasks.is_empty()
+        && s.kill_processes.is_empty()
+        && s.win_registry.is_empty()
+}
+
+/// Top-level cross-platform Vaelget manifest (`schema_version = 1`).
+@derive(Eq, Show)
+pub struct VaelManifest {
+    pub schema_version: u32 = 1,
+    pub package: PackageMetadata,
+    pub demands: ManifestDemands = ManifestDemands.empty(),
+    pub dependencies: Vec<DependencySpec> = [],
+    pub targets: Vec<MetaTarget> = [],
+    pub sources: Vec<ExternalSource> = [],
+    pub install: InstallSpec = InstallSpec.empty(),
+}
+
+/// Parses and validates a `VaelManifest` from text in `format`.
+pub fn VaelManifest.parse(input: str, format: ManifestFormat) -> VaelManifest fails { vaelget.core.CoreError } {
+    if input.len() > MAX_MANIFEST_BYTES {
+        fail manifest_err("manifest exceeds 1 MiB size limit")
+    }
+    let dv = parse_dyn(input, format, "manifest")?
+    let m = manifest_from_dyn(dv)?
+    if m.package.name.trim().is_empty() {
+        m.package.name = m.package.id.as_str()
+    }
+    m.validate()?
+    m
+}
+
+/// Reads, parses, and validates a manifest file based on its extension.
+pub fn VaelManifest.from_file(path: str) -> VaelManifest needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let format = ManifestFormat.from_path(path)?
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail manifest_err("failed to read manifest \"$path\": I/O error"),
+        std.Malformed { .. } => fail manifest_err("failed to read manifest \"$path\": invalid UTF-8"),
+    }
+    VaelManifest.parse(content, format)?
+}
+
+/// Validates this manifest and serializes it to canonical TOML text.
+pub fn VaelManifest.to_toml_string(m: VaelManifest) -> str fails { vaelget.core.CoreError } {
+    m.validate()?
+    dyn_to_toml_string(manifest_to_dyn(m))?
+}
+
+/// Validates this manifest and serializes it to canonical YAML text.
+pub fn VaelManifest.to_yaml_string(m: VaelManifest) -> str fails { vaelget.core.CoreError } {
+    m.validate()?
+    dyn_to_yaml_string(manifest_to_dyn(m))
+}
+
+/// Validates this manifest and serializes it to pretty JSON text.
+pub fn VaelManifest.to_json_string(m: VaelManifest) -> str fails { vaelget.core.CoreError } {
+    m.validate()?
+    dyn_to_json_pretty(manifest_to_dyn(m))?
+}
+
+/// Validates this manifest and serializes it in the requested `ManifestFormat`.
+pub fn VaelManifest.to_format_string(m: VaelManifest, format: ManifestFormat) -> str fails { vaelget.core.CoreError } {
+    match format {
+        .Toml => m.to_toml_string()?,
+        .Yaml => m.to_yaml_string()?,
+        .Json => m.to_json_string()?,
+    }
+}
+
+/// Validates all fields, SemVer version, `[demands]`, kind invariants, and actions.
+pub fn VaelManifest.validate(m: VaelManifest) fails { vaelget.core.CoreError } {
+    if m.install.reboot_reason is .Some(reason) {
+        let _ = vaelget.core.validate_safe_label(reason, "install.reboot_reason", 256)?
+        if !m.install.reboot_required {
+            fail manifest_err("install.reboot_reason requires install.reboot_required = true")
+        }
+    }
+    if m.schema_version != 1u32 {
+        fail manifest_err("unsupported schema_version ${m.schema_version}; expected 1")
+    }
+    let _ = vaelget.core.validate_safe_label(m.package.name, "package.name", 128)?
+    let _ = semver.Version.parse(m.package.version) catch {
+        err => fail manifest_err("invalid SemVer package.version \"${m.package.version}\": ${std.text.show(err)}"),
+    }
+    if m.package.description is .Some(desc) {
+        let _ = vaelget.core.validate_safe_label(desc, "package.description", 512)?
+    }
+    if m.package.homepage is .Some(hp) {
+        validate_https_url(hp, "package.homepage")?
+    }
+    if m.package.license is .Some(lic) {
+        let _ = vaelget.core.validate_safe_label(lic, "package.license", 128)?
+    }
+    if m.package.aliases.len() > 16 {
+        fail manifest_err("package.aliases must contain at most 16 entries")
+    }
+    let seen_aliases = Set.new<str>()
+    for alias in m.package.aliases {
+        let s = alias.as_str()
+        if !seen_aliases.insert(s.clone()) {
+            fail manifest_err("duplicate package alias `$s`")
+        }
+    }
+    if m.package.tags.len() > 16 {
+        fail manifest_err("package.tags must contain at most 16 entries")
+    }
+    let seen_tags = Set.new<str>()
+    for tag in m.package.tags {
+        let s = tag.as_str()
+        if !seen_tags.insert(s.clone()) {
+            fail manifest_err("duplicate package tag `$s`")
+        }
+    }
+
+    validate_demands(m.demands)?
+
+    for dep in m.dependencies {
+        if dep.version_req is .Some(req) {
+            let _ = semver.VersionReq.parse(req) catch {
+                err => fail manifest_err("invalid dependency version_req \"$req\": ${std.text.show(err)}"),
+            }
+        }
+    }
+
+    match m.package.kind {
+        .Package => {
+            if !m.targets.is_empty() {
+                fail manifest_err("kind = \"package\" cannot declare metapackage [[targets]]")
+            }
+            if !m.sources.is_empty() {
+                fail manifest_err("kind = \"package\" cannot declare external [[sources]]")
+            }
+        },
+        .Meta => {
+            if m.targets.is_empty() {
+                fail manifest_err("kind = \"meta\" requires at least one [[targets]] entry")
+            }
+            if !m.sources.is_empty() || !m.install.is_empty() {
+                fail manifest_err("kind = \"meta\" cannot declare [[sources]] or [install] actions")
+            }
+        },
+        .External => {
+            if m.sources.is_empty() {
+                fail manifest_err("kind = \"external\" requires at least one [[sources]] entry")
+            }
+            if !m.targets.is_empty() {
+                fail manifest_err("kind = \"external\" cannot declare metapackage [[targets]]")
+            }
+        },
+    }
+
+    for target in m.targets {
+        validate_meta_target(target)?
+    }
+    for source in m.sources {
+        validate_external_source(source)?
+    }
+
+    if m.install.script is .Some(script) {
+        validate_script_path(script, "install.script")?
+    }
+    if m.install.uninstall_script is .Some(script) {
+        validate_script_path(script, "install.uninstall_script")?
+    }
+
+    if !m.demands.script_modules.is_empty()
+        && !m.demands.script
+        && m.install.script.is_none()
+        && m.install.uninstall_script.is_none()
+    {
+        fail manifest_err("demands.script_modules requires a script or demands.script = true")
+    }
+
+    let empty_vars = Map.new<str, str>()
+    let actions = compile_declarative_actions(m.install, empty_vars)?
+    for action in actions {
+        let check_scope: vaelget.core.InstallScope = if m.demands.machine {
+            .Global
+        } else {
+            match action {
+                .SetRegistryValue { hive: .Hklm, .. } => .Global,
+                _ => .User,
+            }
+        }
+        validate_action_with_demands(action, check_scope, m.demands)?
+    }
+}
+
+priv fn validate_demands(demands: ManifestDemands) fails { vaelget.core.CoreError } {
+    for f in demands.folders {
+        if !f.root.is_package_private() {
+            fail manifest_err("demands.folders root `${f.root.as_str()}` must be a package-private root (app, data, config, or cache)")
+        }
+        if f.path != "." {
+            let _ = vaelget.core.validate_relative_path(f.path)?
+        }
+        if !f.allow_chmod && !f.allow_acl && !f.allow_extract {
+            fail manifest_err("demands.folders entry `${f.root.as_str()}/${f.path}` must enable at least one of allow_chmod, allow_acl, or allow_extract")
+        }
+    }
+    if demands.kill_processes.len() > 64 {
+        fail manifest_err("demands.kill_processes exceeds 64 entries")
+    }
+    for proc_name in demands.kill_processes {
+        let _ = vaelget.core.validate_process_name(proc_name)?
+    }
+    if demands.script_modules.len() > 64 {
+        fail manifest_err("demands.script_modules exceeds 64 entries")
+    }
+    for spec in demands.script_modules {
+        let _ = validate_script_module(spec)?
+    }
+    for prefix in demands.win_registry {
+        let _ = vaelget.core.validate_registry_subkey(prefix)?
+    }
+}
+
+priv fn validate_meta_target(target: MetaTarget) fails { vaelget.core.CoreError } {
+    let ref_count: u8 = 0
+    if target.package.is_some() {
+        ref_count += 1
+    }
+    if target.url.is_some() {
+        ref_count += 1
+    }
+    if target.ospm.is_some() {
+        ref_count += 1
+    }
+    if ref_count != 1 {
+        fail manifest_err("metapackage target must specify exactly one of `package`, `url`, or `ospm`")
+    }
+    if target.version is .Some(ver) {
+        if target.package.is_none() {
+            fail manifest_err("metapackage `version` requires `package`")
+        }
+        let _ = semver.VersionReq.parse(ver) catch {
+            err => fail manifest_err("invalid metapackage version \"$ver\": ${std.text.show(err)}"),
+        }
+    }
+    if target.url is .Some(url) {
+        validate_download_url(url, "targets[].url")?
+        let sha = match target.sha256 {
+            .Some(s) => s,
+            .None => fail manifest_err("metapackage `url` target requires `sha256` checksum"),
+        }
+        let _ = vaelget.core.normalize_hex_64(sha, "targets[].sha256")?
+    } else if target.sha256.is_some() {
+        fail manifest_err("metapackage `sha256` is only valid with `url`")
+    }
+    if target.ospm is .Some(ospm) {
+        let _ = vaelget.core.validate_safe_label(ospm.package, "ospm.package", 256)?
+    }
+}
+
+priv fn validate_external_source(source: ExternalSource) fails { vaelget.core.CoreError } {
+    if source.url is .Some(url) && source.github.is_none() {
+        validate_download_url(url, "sources[].url")?
+    } else if source.url.is_none() && source.github is .Some(gh) {
+        let parts = gh.repo.split("/")
+        if parts.len() != 2 {
+            fail manifest_err("github.repo must be `owner/repo`")
+        }
+        for p in parts {
+            if p.is_empty() || p.contains("..") {
+                fail manifest_err("github.repo must be `owner/repo`")
+            }
+        }
+        let _ = vaelget.core.validate_safe_label(gh.tag, "github.tag", 128)?
+        let _ = vaelget.core.validate_filename(gh.asset)?
+    } else {
+        fail manifest_err("external source requires exactly one of `url` or `github`")
+    }
+    let _ = vaelget.core.normalize_hex_64(source.sha256, "sources[].sha256")?
+    if source.blake3 is .Some(b3) {
+        let _ = vaelget.core.normalize_hex_64(b3, "sources[].blake3")?
+    }
+    for member in source.members {
+        let _ = vaelget.core.validate_relative_path(member)?
+    }
+    if source.verify_bin is .Some(vb) {
+        let _ = vaelget.core.validate_relative_path(vb)?
+    }
+}
+
+priv fn validate_script_path(path: str, field: str) fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_relative_path(path)?
+    let lower = ascii_lower(path)
+    if !(lower.ends_with(".js")
+        || lower.ends_with(".vjs")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".vts")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".vsh")
+        || lower.ends_with(".vash"))
+    {
+        fail manifest_err("$field must point to a .vsh, .vash, .vts, .ts, .mts, .vjs, .js, or .mjs file")
+    }
+}
+
+priv fn validate_https_url(url: str, field: str) fails { vaelget.core.CoreError } {
+    if !url.starts_with("https://") || url.len() <= 8 || has_ws_or_control(url) {
+        fail manifest_err("$field must be a valid https:// URL")
+    }
+}
+
+priv fn validate_download_url(url: str, field: str) fails { vaelget.core.CoreError } {
+    let valid_scheme = url.starts_with("https://") || url.starts_with("file://")
+    if !valid_scheme || url.len() <= 8 || has_ws_or_control(url) {
+        fail manifest_err("$field must be a valid https:// (or file:// for local testing) URL")
+    }
+}
+
+// ----- Strict DynVal codecs for VaelManifest -----
+
+priv fn manifest_from_dyn(dv: DynVal) -> VaelManifest fails { vaelget.core.CoreError } {
+    let ctx = "manifest"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        ["schema_version", "package", "demands", "dependencies", "targets", "sources", "install"],
+        ctx,
+    )?
+    let schema_version = dyn_u32_or(e.view_of(), "schema_version", 1u32, ctx)?
+    let pkg_dv = match dyn_get(e.view_of(), "package") {
+        .Some(v) => v,
+        .None => fail manifest_err("missing required field \"package\" in manifest"),
+    }
+    let package = package_from_dyn(pkg_dv)?
+    let demands = match dyn_get(e.view_of(), "demands") {
+        .Some(v) => demands_from_dyn(v)?,
+        .None => ManifestDemands.empty(),
+    }
+    let dependencies: Vec<DependencySpec> = []
+    if dyn_get(e.view_of(), "dependencies") is .Some(dv_deps) {
+        for item in dyn_as_array(dv_deps, "dependencies")? {
+            dependencies.push(dependency_from_dyn(item)?)
+        }
+    }
+    let targets: Vec<MetaTarget> = []
+    if dyn_get(e.view_of(), "targets") is .Some(dv_tgts) {
+        for item in dyn_as_array(dv_tgts, "targets")? {
+            targets.push(meta_target_from_dyn(item)?)
+        }
+    }
+    let sources: Vec<ExternalSource> = []
+    if dyn_get(e.view_of(), "sources") is .Some(dv_srcs) {
+        for item in dyn_as_array(dv_srcs, "sources")? {
+            sources.push(external_source_from_dyn(item)?)
+        }
+    }
+    let install = match dyn_get(e.view_of(), "install") {
+        .Some(v) => install_from_dyn(v)?,
+        .None => InstallSpec.empty(),
+    }
+    VaelManifest {
+        schema_version: schema_version,
+        package: package,
+        demands: demands,
+        dependencies: dependencies,
+        targets: targets,
+        sources: sources,
+        install: install,
+    }
+}
+
+priv fn manifest_to_dyn(m: VaelManifest) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put(mut e, "schema_version", DynVal.Uint { v: m.schema_version.to_u64() })
+    dyn_put(mut e, "package", package_to_dyn(m.package))
+    if !m.demands.is_empty() {
+        dyn_put(mut e, "demands", demands_to_dyn(m.demands))
+    }
+    if !m.dependencies.is_empty() {
+        let arr: Vec<DynVal> = []
+        for dep in m.dependencies {
+            arr.push(dependency_to_dyn(dep))
+        }
+        dyn_put(mut e, "dependencies", DynVal.Array { items: arr })
+    }
+    if !m.targets.is_empty() {
+        let arr: Vec<DynVal> = []
+        for tgt in m.targets {
+            arr.push(meta_target_to_dyn(tgt))
+        }
+        dyn_put(mut e, "targets", DynVal.Array { items: arr })
+    }
+    if !m.sources.is_empty() {
+        let arr: Vec<DynVal> = []
+        for src in m.sources {
+            arr.push(external_source_to_dyn(src))
+        }
+        dyn_put(mut e, "sources", DynVal.Array { items: arr })
+    }
+    if !m.install.is_empty() {
+        dyn_put(mut e, "install", install_to_dyn(m.install))
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn package_from_dyn(dv: DynVal) -> PackageMetadata fails { vaelget.core.CoreError } {
+    let ctx = "package"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        ["id", "name", "version", "kind", "description", "homepage", "license", "authors", "aliases", "tags"],
+        ctx,
+    )?
+    let id = vaelget.core.PackageId.new(dyn_req_str(e.view_of(), "id", ctx)?)?
+    let name = match dyn_opt_str(e.view_of(), "name", ctx)? {
+        .Some(s) => s,
+        .None => "",
+    }
+    let version = dyn_req_str(e.view_of(), "version", ctx)?
+    let kind: PackageKind = match dyn_opt_str(e.view_of(), "kind", ctx)? {
+        .Some(s) => PackageKind.parse(s)?,
+        .None => .Package,
+    }
+    let aliases: Vec<vaelget.core.PackageAlias> = []
+    for raw in dyn_str_vec_or_empty(e.view_of(), "aliases", ctx)? {
+        aliases.push(vaelget.core.PackageAlias.new(raw)?)
+    }
+    let tags: Vec<vaelget.core.PackageTag> = []
+    for raw in dyn_str_vec_or_empty(e.view_of(), "tags", ctx)? {
+        tags.push(vaelget.core.PackageTag.new(raw)?)
+    }
+    PackageMetadata {
+        id: id,
+        name: name,
+        version: version,
+        kind: kind,
+        description: dyn_opt_str(e.view_of(), "description", ctx)?,
+        homepage: dyn_opt_str(e.view_of(), "homepage", ctx)?,
+        license: dyn_opt_str(e.view_of(), "license", ctx)?,
+        authors: dyn_str_vec_or_empty(e.view_of(), "authors", ctx)?,
+        aliases: aliases,
+        tags: tags,
+    }
+}
+
+priv fn package_to_dyn(p: PackageMetadata) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_str(mut e, "id", p.id.as_str())
+    dyn_put_str(mut e, "name", p.name)
+    dyn_put_str(mut e, "version", p.version)
+    dyn_put_str(mut e, "kind", p.kind.as_str())
+    dyn_put_opt_str(mut e, "description", p.description)
+    dyn_put_opt_str(mut e, "homepage", p.homepage)
+    dyn_put_opt_str(mut e, "license", p.license)
+    dyn_put_str_vec_if_nonempty(mut e, "authors", p.authors.view_of())
+    if !p.aliases.is_empty() {
+        let arr: Vec<DynVal> = []
+        for a in p.aliases {
+            arr.push(DynVal.Str { v: a.as_str() })
+        }
+        dyn_put(mut e, "aliases", DynVal.Array { items: arr })
+    }
+    if !p.tags.is_empty() {
+        let arr: Vec<DynVal> = []
+        for t in p.tags {
+            arr.push(DynVal.Str { v: t.as_str() })
+        }
+        dyn_put(mut e, "tags", DynVal.Array { items: arr })
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn demands_from_dyn(dv: DynVal) -> ManifestDemands fails { vaelget.core.CoreError } {
+    let ctx = "demands"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        [
+            "tmp", "services", "scheduled_tasks", "kill_processes", "win_registry",
+            "env", "file_extensions", "desktop_shortcuts", "menu_entries", "script",
+            "script_modules", "network", "machine", "folders",
+        ],
+        ctx,
+    )?
+    let folders: Vec<FolderDemand> = []
+    if dyn_get(e.view_of(), "folders") is .Some(fv) {
+        for item in dyn_as_array(fv, "demands.folders")? {
+            let fe = dyn_obj_entries(item, "demands.folders[]")?
+            dyn_check_allowed_keys(
+                fe.view_of(),
+                ["root", "path", "allow_chmod", "allow_acl", "allow_extract"],
+                "demands.folders[]",
+            )?
+            folders.push(FolderDemand {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(fe.view_of(), "root", "demands.folders[]")?)?,
+                path: dyn_req_str(fe.view_of(), "path", "demands.folders[]")?,
+                allow_chmod: dyn_bool_or(fe.view_of(), "allow_chmod", false, "demands.folders[]")?,
+                allow_acl: dyn_bool_or(fe.view_of(), "allow_acl", false, "demands.folders[]")?,
+                allow_extract: dyn_bool_or(fe.view_of(), "allow_extract", false, "demands.folders[]")?,
+            })
+        }
+    }
+    ManifestDemands {
+        tmp: dyn_bool_or(e.view_of(), "tmp", false, ctx)?,
+        services: dyn_bool_or(e.view_of(), "services", false, ctx)?,
+        scheduled_tasks: dyn_bool_or(e.view_of(), "scheduled_tasks", false, ctx)?,
+        kill_processes: dyn_str_vec_or_empty(e.view_of(), "kill_processes", ctx)?,
+        win_registry: dyn_str_vec_or_empty(e.view_of(), "win_registry", ctx)?,
+        env: dyn_bool_or(e.view_of(), "env", false, ctx)?,
+        file_extensions: dyn_bool_or(e.view_of(), "file_extensions", false, ctx)?,
+        desktop_shortcuts: dyn_bool_or(e.view_of(), "desktop_shortcuts", false, ctx)?,
+        menu_entries: dyn_bool_or(e.view_of(), "menu_entries", false, ctx)?,
+        script: dyn_bool_or(e.view_of(), "script", false, ctx)?,
+        script_modules: dyn_str_vec_or_empty(e.view_of(), "script_modules", ctx)?,
+        network: dyn_bool_or(e.view_of(), "network", false, ctx)?,
+        machine: dyn_bool_or(e.view_of(), "machine", false, ctx)?,
+        folders: folders,
+    }
+}
+
+priv fn demands_to_dyn(d: ManifestDemands) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_bool_if_true(mut e, "tmp", d.tmp)
+    dyn_put_bool_if_true(mut e, "services", d.services)
+    dyn_put_bool_if_true(mut e, "scheduled_tasks", d.scheduled_tasks)
+    dyn_put_str_vec_if_nonempty(mut e, "kill_processes", d.kill_processes.view_of())
+    dyn_put_str_vec_if_nonempty(mut e, "win_registry", d.win_registry.view_of())
+    dyn_put_bool_if_true(mut e, "env", d.env)
+    dyn_put_bool_if_true(mut e, "file_extensions", d.file_extensions)
+    dyn_put_bool_if_true(mut e, "desktop_shortcuts", d.desktop_shortcuts)
+    dyn_put_bool_if_true(mut e, "menu_entries", d.menu_entries)
+    dyn_put_bool_if_true(mut e, "script", d.script)
+    dyn_put_str_vec_if_nonempty(mut e, "script_modules", d.script_modules.view_of())
+    dyn_put_bool_if_true(mut e, "network", d.network)
+    dyn_put_bool_if_true(mut e, "machine", d.machine)
+    if !d.folders.is_empty() {
+        let arr: Vec<DynVal> = []
+        for f in d.folders {
+            let fe = dyn_obj_new()
+            dyn_put_str(mut fe, "root", f.root.as_str())
+            dyn_put_str(mut fe, "path", f.path)
+            dyn_put_bool_if_true(mut fe, "allow_chmod", f.allow_chmod)
+            dyn_put_bool_if_true(mut fe, "allow_acl", f.allow_acl)
+            dyn_put_bool_if_true(mut fe, "allow_extract", f.allow_extract)
+            arr.push(DynVal.Object { entries: fe })
+        }
+        dyn_put(mut e, "folders", DynVal.Array { items: arr })
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn dependency_from_dyn(dv: DynVal) -> DependencySpec fails { vaelget.core.CoreError } {
+    let ctx = "dependencies[]"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(e.view_of(), ["id", "version_req", "os", "arch", "optional"], ctx)?
+    DependencySpec {
+        id: vaelget.core.PackageId.new(dyn_req_str(e.view_of(), "id", ctx)?)?,
+        version_req: dyn_opt_str(e.view_of(), "version_req", ctx)?,
+        os: dyn_opt_os_vec(e.view_of(), "os", ctx)?,
+        arch: dyn_opt_arch_vec(e.view_of(), "arch", ctx)?,
+        optional: dyn_bool_or(e.view_of(), "optional", false, ctx)?,
+    }
+}
+
+priv fn dependency_to_dyn(d: DependencySpec) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_str(mut e, "id", d.id.as_str())
+    dyn_put_opt_str(mut e, "version_req", d.version_req)
+    dyn_put_opt_os_vec(mut e, "os", d.os)
+    dyn_put_opt_arch_vec(mut e, "arch", d.arch)
+    dyn_put_bool_if_true(mut e, "optional", d.optional)
+    DynVal.Object { entries: e }
+}
+
+priv fn meta_target_from_dyn(dv: DynVal) -> MetaTarget fails { vaelget.core.CoreError } {
+    let ctx = "targets[]"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        ["os", "arch", "abi", "package", "version", "url", "sha256", "ospm"],
+        ctx,
+    )?
+    let package: Option<vaelget.core.PackageId> = match dyn_opt_str(e.view_of(), "package", ctx)? {
+        .Some(s) => .Some(vaelget.core.PackageId.new(s)?),
+        .None => .None,
+    }
+    let ospm: Option<OspmTarget> = match dyn_get(e.view_of(), "ospm") {
+        .None | .Some(.Null) => .None,
+        .Some(ov) => {
+            let oe = dyn_obj_entries(ov, "targets[].ospm")?
+            dyn_check_allowed_keys(oe.view_of(), ["provider", "package", "version"], "targets[].ospm")?
+            .Some(OspmTarget {
+                provider: vaelget.core.ProviderId.new(dyn_req_str(oe.view_of(), "provider", "targets[].ospm")?)?,
+                package: dyn_req_str(oe.view_of(), "package", "targets[].ospm")?,
+                version: dyn_opt_str(oe.view_of(), "version", "targets[].ospm")?,
+            })
+        },
+    }
+    MetaTarget {
+        os: vaelget.core.TargetOs.parse(dyn_req_str(e.view_of(), "os", ctx)?)?,
+        arch: vaelget.core.TargetArch.parse(dyn_req_str(e.view_of(), "arch", ctx)?)?,
+        abi: dyn_opt_str(e.view_of(), "abi", ctx)?,
+        package: package,
+        version: dyn_opt_str(e.view_of(), "version", ctx)?,
+        url: dyn_opt_str(e.view_of(), "url", ctx)?,
+        sha256: dyn_opt_str(e.view_of(), "sha256", ctx)?,
+        ospm: ospm,
+    }
+}
+
+priv fn meta_target_to_dyn(t: MetaTarget) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_str(mut e, "os", t.os.as_str())
+    dyn_put_str(mut e, "arch", t.arch.as_str())
+    dyn_put_opt_str(mut e, "abi", t.abi)
+    if t.package is .Some(pkg) {
+        dyn_put_str(mut e, "package", pkg.as_str())
+    }
+    dyn_put_opt_str(mut e, "version", t.version)
+    dyn_put_opt_str(mut e, "url", t.url)
+    dyn_put_opt_str(mut e, "sha256", t.sha256)
+    if t.ospm is .Some(ospm) {
+        let oe = dyn_obj_new()
+        dyn_put_str(mut oe, "provider", ospm.provider.as_str())
+        dyn_put_str(mut oe, "package", ospm.package)
+        dyn_put_opt_str(mut oe, "version", ospm.version)
+        dyn_put(mut e, "ospm", DynVal.Object { entries: oe })
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn external_source_from_dyn(dv: DynVal) -> ExternalSource fails { vaelget.core.CoreError } {
+    let ctx = "sources[]"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        [
+            "os", "arch", "abi", "url", "sha256", "blake3", "format",
+            "strip_components", "members", "verify_bin", "allow_relative_symlinks", "github",
+        ],
+        ctx,
+    )?
+    let format: ArchiveFormat = match dyn_opt_str(e.view_of(), "format", ctx)? {
+        .Some(s) => ArchiveFormat.parse(s)?,
+        .None => .Raw,
+    }
+    let github: Option<GithubReleaseRef> = match dyn_get(e.view_of(), "github") {
+        .None | .Some(.Null) => .None,
+        .Some(gv) => {
+            let ge = dyn_obj_entries(gv, "sources[].github")?
+            dyn_check_allowed_keys(ge.view_of(), ["repo", "tag", "asset"], "sources[].github")?
+            .Some(GithubReleaseRef {
+                repo: dyn_req_str(ge.view_of(), "repo", "sources[].github")?,
+                tag: dyn_req_str(ge.view_of(), "tag", "sources[].github")?,
+                asset: dyn_req_str(ge.view_of(), "asset", "sources[].github")?,
+            })
+        },
+    }
+    ExternalSource {
+        os: vaelget.core.TargetOs.parse(dyn_req_str(e.view_of(), "os", ctx)?)?,
+        arch: vaelget.core.TargetArch.parse(dyn_req_str(e.view_of(), "arch", ctx)?)?,
+        abi: dyn_opt_str(e.view_of(), "abi", ctx)?,
+        url: dyn_opt_str(e.view_of(), "url", ctx)?,
+        sha256: dyn_req_str(e.view_of(), "sha256", ctx)?,
+        blake3: dyn_opt_str(e.view_of(), "blake3", ctx)?,
+        format: format,
+        strip_components: dyn_u32_or(e.view_of(), "strip_components", 0u32, ctx)?,
+        members: dyn_str_vec_or_empty(e.view_of(), "members", ctx)?,
+        verify_bin: dyn_opt_str(e.view_of(), "verify_bin", ctx)?,
+        allow_relative_symlinks: dyn_bool_or(e.view_of(), "allow_relative_symlinks", false, ctx)?,
+        github: github,
+    }
+}
+
+priv fn external_source_to_dyn(s: ExternalSource) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_str(mut e, "os", s.os.as_str())
+    dyn_put_str(mut e, "arch", s.arch.as_str())
+    dyn_put_opt_str(mut e, "abi", s.abi)
+    dyn_put_opt_str(mut e, "url", s.url)
+    dyn_put_str(mut e, "sha256", s.sha256)
+    dyn_put_opt_str(mut e, "blake3", s.blake3)
+    dyn_put_str(mut e, "format", s.format.as_str())
+    if s.strip_components != 0u32 {
+        dyn_put(mut e, "strip_components", DynVal.Uint { v: s.strip_components.to_u64() })
+    }
+    dyn_put_str_vec_if_nonempty(mut e, "members", s.members.view_of())
+    dyn_put_opt_str(mut e, "verify_bin", s.verify_bin)
+    dyn_put_bool_if_true(mut e, "allow_relative_symlinks", s.allow_relative_symlinks)
+    if s.github is .Some(gh) {
+        let ge = dyn_obj_new()
+        dyn_put_str(mut ge, "repo", gh.repo)
+        dyn_put_str(mut ge, "tag", gh.tag)
+        dyn_put_str(mut ge, "asset", gh.asset)
+        dyn_put(mut e, "github", DynVal.Object { entries: ge })
+    }
+    DynVal.Object { entries: e }
+}
+
+priv fn bin_entry_from_dyn(dv: DynVal, ctx: str) -> BinEntry fails { vaelget.core.CoreError } {
+    match dv {
+        .Str { v } => BinEntry.Path { src: v.clone() },
+        .Object { entries } => {
+            dyn_check_allowed_keys(entries.view_of(), ["src", "name", "os", "arch"], ctx)?
+            BinEntry.Spec {
+                spec: BinSpec {
+                    src: dyn_req_str(entries.view_of(), "src", ctx)?,
+                    name: dyn_opt_str(entries.view_of(), "name", ctx)?,
+                    os: dyn_opt_os_vec(entries.view_of(), "os", ctx)?,
+                    arch: dyn_opt_arch_vec(entries.view_of(), "arch", ctx)?,
+                },
+            }
+        },
+        _ => fail manifest_err("expected string or object for $ctx"),
+    }
+}
+
+priv fn bin_entry_to_dyn(entry: BinEntry) -> DynVal {
+    match entry {
+        .Path { src } => DynVal.Str { v: src.clone() },
+        .Spec { spec } => {
+            let e = dyn_obj_new()
+            dyn_put_str(mut e, "src", spec.src)
+            dyn_put_opt_str(mut e, "name", spec.name)
+            dyn_put_opt_os_vec(mut e, "os", spec.os)
+            dyn_put_opt_arch_vec(mut e, "arch", spec.arch)
+            DynVal.Object { entries: e }
+        },
+    }
+}
+
+priv fn install_from_dyn(dv: DynVal) -> InstallSpec fails { vaelget.core.CoreError } {
+    let ctx = "install"
+    let e = dyn_obj_entries(dv, ctx)?
+    dyn_check_allowed_keys(
+        e.view_of(),
+        [
+            "reboot_required", "reboot_reason", "script", "uninstall_script", "bin",
+            "dirs", "files", "copy_dirs", "bins", "fonts", "icons", "desktop_icons",
+            "menu_entries", "file_extensions", "completions", "man_pages", "env",
+            "add_to_path", "configs", "extract_archives", "permissions", "services",
+            "scheduled_tasks", "kill_processes", "win_registry",
+        ],
+        ctx,
+    )?
+    let bin: Option<BinEntry> = match dyn_get(e.view_of(), "bin") {
+        .None | .Some(.Null) => .None,
+        .Some(v) => .Some(bin_entry_from_dyn(v, "install.bin")?),
+    }
+    let dirs: Vec<DirSpec> = []
+    if dyn_get(e.view_of(), "dirs") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.dirs")? {
+            let ie = dyn_obj_entries(item, "install.dirs[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["root", "path", "os", "arch"], "install.dirs[]")?
+            dirs.push(DirSpec {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(ie.view_of(), "root", "install.dirs[]")?)?,
+                path: dyn_req_str(ie.view_of(), "path", "install.dirs[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.dirs[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.dirs[]")?,
+            })
+        }
+    }
+    let files: Vec<FileCopySpec> = []
+    if dyn_get(e.view_of(), "files") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.files")? {
+            let ie = dyn_obj_entries(item, "install.files[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "root", "dest", "executable", "overwrite", "os", "arch"], "install.files[]")?
+            files.push(FileCopySpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.files[]")?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(ie.view_of(), "root", "install.files[]")?)?,
+                dest: dyn_req_str(ie.view_of(), "dest", "install.files[]")?,
+                executable: dyn_bool_or(ie.view_of(), "executable", false, "install.files[]")?,
+                overwrite: dyn_bool_or(ie.view_of(), "overwrite", false, "install.files[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.files[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.files[]")?,
+            })
+        }
+    }
+    let copy_dirs: Vec<DirCopySpec> = []
+    if dyn_get(e.view_of(), "copy_dirs") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.copy_dirs")? {
+            let ie = dyn_obj_entries(item, "install.copy_dirs[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "root", "dest", "overwrite", "allow_relative_symlinks", "os", "arch"], "install.copy_dirs[]")?
+            copy_dirs.push(DirCopySpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.copy_dirs[]")?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(ie.view_of(), "root", "install.copy_dirs[]")?)?,
+                dest: dyn_req_str(ie.view_of(), "dest", "install.copy_dirs[]")?,
+                overwrite: dyn_bool_or(ie.view_of(), "overwrite", false, "install.copy_dirs[]")?,
+                allow_relative_symlinks: dyn_bool_or(ie.view_of(), "allow_relative_symlinks", false, "install.copy_dirs[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.copy_dirs[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.copy_dirs[]")?,
+            })
+        }
+    }
+    let bins: Vec<BinEntry> = []
+    if dyn_get(e.view_of(), "bins") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.bins")? {
+            bins.push(bin_entry_from_dyn(item, "install.bins[]")?)
+        }
+    }
+    let fonts: Vec<FontSpec> = []
+    if dyn_get(e.view_of(), "fonts") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.fonts")? {
+            let ie = dyn_obj_entries(item, "install.fonts[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "name", "os", "arch"], "install.fonts[]")?
+            fonts.push(FontSpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.fonts[]")?,
+                name: dyn_opt_str(ie.view_of(), "name", "install.fonts[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.fonts[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.fonts[]")?,
+            })
+        }
+    }
+    let icons: Vec<IconSpec> = []
+    if dyn_get(e.view_of(), "icons") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.icons")? {
+            let ie = dyn_obj_entries(item, "install.icons[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "name", "size", "os", "arch"], "install.icons[]")?
+            icons.push(IconSpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.icons[]")?,
+                name: dyn_req_str(ie.view_of(), "name", "install.icons[]")?,
+                size: dyn_opt_str(ie.view_of(), "size", "install.icons[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.icons[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.icons[]")?,
+            })
+        }
+    }
+    let desktop_icons: Vec<DesktopEntrySpec> = []
+    if dyn_get(e.view_of(), "desktop_icons") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.desktop_icons")? {
+            let ie = dyn_obj_entries(item, "install.desktop_icons[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["name", "exec", "icon", "comment", "categories", "terminal", "os", "arch"], "install.desktop_icons[]")?
+            desktop_icons.push(DesktopEntrySpec {
+                name: dyn_req_str(ie.view_of(), "name", "install.desktop_icons[]")?,
+                exec: dyn_req_str(ie.view_of(), "exec", "install.desktop_icons[]")?,
+                icon: dyn_opt_str(ie.view_of(), "icon", "install.desktop_icons[]")?,
+                comment: dyn_opt_str(ie.view_of(), "comment", "install.desktop_icons[]")?,
+                categories: dyn_str_vec_or_empty(ie.view_of(), "categories", "install.desktop_icons[]")?,
+                terminal: dyn_bool_or(ie.view_of(), "terminal", false, "install.desktop_icons[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.desktop_icons[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.desktop_icons[]")?,
+            })
+        }
+    }
+    let menu_entries: Vec<MenuEntrySpec> = []
+    if dyn_get(e.view_of(), "menu_entries") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.menu_entries")? {
+            let ie = dyn_obj_entries(item, "install.menu_entries[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["name", "exec", "icon", "comment", "categories", "terminal", "mime_types", "os", "arch"], "install.menu_entries[]")?
+            menu_entries.push(MenuEntrySpec {
+                name: dyn_req_str(ie.view_of(), "name", "install.menu_entries[]")?,
+                exec: dyn_req_str(ie.view_of(), "exec", "install.menu_entries[]")?,
+                icon: dyn_opt_str(ie.view_of(), "icon", "install.menu_entries[]")?,
+                comment: dyn_opt_str(ie.view_of(), "comment", "install.menu_entries[]")?,
+                categories: dyn_str_vec_or_empty(ie.view_of(), "categories", "install.menu_entries[]")?,
+                terminal: dyn_bool_or(ie.view_of(), "terminal", false, "install.menu_entries[]")?,
+                mime_types: dyn_str_vec_or_empty(ie.view_of(), "mime_types", "install.menu_entries[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.menu_entries[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.menu_entries[]")?,
+            })
+        }
+    }
+    let file_extensions: Vec<FileExtensionSpec> = []
+    if dyn_get(e.view_of(), "file_extensions") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.file_extensions")? {
+            let ie = dyn_obj_entries(item, "install.file_extensions[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["extension", "mime_type", "app_name", "exec", "icon", "description", "os", "arch"], "install.file_extensions[]")?
+            file_extensions.push(FileExtensionSpec {
+                extension: dyn_req_str(ie.view_of(), "extension", "install.file_extensions[]")?,
+                mime_type: dyn_req_str(ie.view_of(), "mime_type", "install.file_extensions[]")?,
+                app_name: dyn_req_str(ie.view_of(), "app_name", "install.file_extensions[]")?,
+                exec: dyn_req_str(ie.view_of(), "exec", "install.file_extensions[]")?,
+                icon: dyn_opt_str(ie.view_of(), "icon", "install.file_extensions[]")?,
+                description: dyn_opt_str(ie.view_of(), "description", "install.file_extensions[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.file_extensions[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.file_extensions[]")?,
+            })
+        }
+    }
+    let completions: Vec<CompletionSpec> = []
+    if dyn_get(e.view_of(), "completions") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.completions")? {
+            let ie = dyn_obj_entries(item, "install.completions[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "shell", "name", "os", "arch"], "install.completions[]")?
+            completions.push(CompletionSpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.completions[]")?,
+                shell: CompletionShell.parse(dyn_req_str(ie.view_of(), "shell", "install.completions[]")?)?,
+                name: dyn_opt_str(ie.view_of(), "name", "install.completions[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.completions[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.completions[]")?,
+            })
+        }
+    }
+    let man_pages: Vec<ManPageSpec> = []
+    if dyn_get(e.view_of(), "man_pages") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.man_pages")? {
+            let ie = dyn_obj_entries(item, "install.man_pages[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["src", "section", "name", "os", "arch"], "install.man_pages[]")?
+            let sec_dv = match dyn_get(ie.view_of(), "section") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"section\" in install.man_pages[]"),
+            }
+            man_pages.push(ManPageSpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.man_pages[]")?,
+                section: dyn_as_u8(sec_dv, "install.man_pages[].section")?,
+                name: dyn_opt_str(ie.view_of(), "name", "install.man_pages[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.man_pages[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.man_pages[]")?,
+            })
+        }
+    }
+    let env: Vec<EnvVarSpec> = []
+    if dyn_get(e.view_of(), "env") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.env")? {
+            let ie = dyn_obj_entries(item, "install.env[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["key", "value", "root", "path", "op", "os", "arch"], "install.env[]")?
+            let root: Option<vaelget.core.EnvPathRoot> = match dyn_opt_str(ie.view_of(), "root", "install.env[]")? {
+                .Some(s) => .Some(vaelget.core.EnvPathRoot.parse(s)?),
+                .None => .None,
+            }
+            let op: vaelget.core.EnvVarOp = match dyn_opt_str(ie.view_of(), "op", "install.env[]")? {
+                .Some(s) => vaelget.core.EnvVarOp.parse(s)?,
+                .None => .Set,
+            }
+            env.push(EnvVarSpec {
+                key: dyn_req_str(ie.view_of(), "key", "install.env[]")?,
+                value: dyn_opt_str(ie.view_of(), "value", "install.env[]")?,
+                root: root,
+                path: dyn_opt_str(ie.view_of(), "path", "install.env[]")?,
+                op: op,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.env[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.env[]")?,
+            })
+        }
+    }
+    let add_to_path: Vec<PathEntrySpec> = []
+    if dyn_get(e.view_of(), "add_to_path") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.add_to_path")? {
+            let ie = dyn_obj_entries(item, "install.add_to_path[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["root", "path", "os", "arch"], "install.add_to_path[]")?
+            let root: vaelget.core.SafeRoot = match dyn_opt_str(ie.view_of(), "root", "install.add_to_path[]")? {
+                .Some(s) => vaelget.core.SafeRoot.parse(s)?,
+                .None => .Bin,
+            }
+            add_to_path.push(PathEntrySpec {
+                root: root,
+                path: dyn_opt_str(ie.view_of(), "path", "install.add_to_path[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.add_to_path[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.add_to_path[]")?,
+            })
+        }
+    }
+    let configs: Vec<ConfigFileSpec> = []
+    if dyn_get(e.view_of(), "configs") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.configs")? {
+            let ie = dyn_obj_entries(item, "install.configs[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["path", "content", "template", "overwrite", "os", "arch"], "install.configs[]")?
+            configs.push(ConfigFileSpec {
+                path: dyn_req_str(ie.view_of(), "path", "install.configs[]")?,
+                content: dyn_req_str(ie.view_of(), "content", "install.configs[]")?,
+                template: dyn_bool_or(ie.view_of(), "template", false, "install.configs[]")?,
+                overwrite: dyn_bool_or(ie.view_of(), "overwrite", false, "install.configs[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.configs[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.configs[]")?,
+            })
+        }
+    }
+    let extract_archives: Vec<ExtractArchiveSpec> = []
+    if dyn_get(e.view_of(), "extract_archives") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.extract_archives")? {
+            let ie = dyn_obj_entries(item, "install.extract_archives[]")?
+            dyn_check_allowed_keys(
+                ie.view_of(),
+                ["src", "format", "root", "dest", "strip_components", "members", "sha256", "overwrite", "allow_relative_symlinks", "os", "arch"],
+                "install.extract_archives[]",
+            )?
+            extract_archives.push(ExtractArchiveSpec {
+                src: dyn_req_str(ie.view_of(), "src", "install.extract_archives[]")?,
+                format: ArchiveFormat.parse(dyn_req_str(ie.view_of(), "format", "install.extract_archives[]")?)?,
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(ie.view_of(), "root", "install.extract_archives[]")?)?,
+                dest: dyn_req_str(ie.view_of(), "dest", "install.extract_archives[]")?,
+                strip_components: dyn_u32_or(ie.view_of(), "strip_components", 0u32, "install.extract_archives[]")?,
+                members: dyn_str_vec_or_empty(ie.view_of(), "members", "install.extract_archives[]")?,
+                sha256: dyn_opt_str(ie.view_of(), "sha256", "install.extract_archives[]")?,
+                overwrite: dyn_bool_or(ie.view_of(), "overwrite", false, "install.extract_archives[]")?,
+                allow_relative_symlinks: dyn_bool_or(ie.view_of(), "allow_relative_symlinks", false, "install.extract_archives[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.extract_archives[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.extract_archives[]")?,
+            })
+        }
+    }
+    let permissions: Vec<PermissionSpec> = []
+    if dyn_get(e.view_of(), "permissions") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.permissions")? {
+            let ie = dyn_obj_entries(item, "install.permissions[]")?
+            dyn_check_allowed_keys(
+                ie.view_of(),
+                ["root", "path", "preset", "unix_mode", "recursive", "os", "arch", "windows_acl"],
+                "install.permissions[]",
+            )?
+            let preset: Option<PermissionPreset> = match dyn_opt_str(ie.view_of(), "preset", "install.permissions[]")? {
+                .Some(s) => .Some(PermissionPreset.parse(s)?),
+                .None => .None,
+            }
+            let unix_mode: Option<u32> = match dyn_get(ie.view_of(), "unix_mode") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(dyn_as_u32(v, "install.permissions[].unix_mode")?),
+            }
+            let windows_acl: Option<WindowsAclSpec> = match dyn_get(ie.view_of(), "windows_acl") {
+                .None | .Some(.Null) => .None,
+                .Some(v) => .Some(windows_acl_from_dyn(v, "install.permissions[].windows_acl")?),
+            }
+            permissions.push(PermissionSpec {
+                root: vaelget.core.SafeRoot.parse(dyn_req_str(ie.view_of(), "root", "install.permissions[]")?)?,
+                path: dyn_req_str(ie.view_of(), "path", "install.permissions[]")?,
+                preset: preset,
+                unix_mode: unix_mode,
+                recursive: dyn_bool_or(ie.view_of(), "recursive", false, "install.permissions[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.permissions[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.permissions[]")?,
+                windows_acl: windows_acl,
+            })
+        }
+    }
+    let services: Vec<ServiceSpec> = []
+    if dyn_get(e.view_of(), "services") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.services")? {
+            services.push(service_spec_from_dyn(item, "install.services[]")?)
+        }
+    }
+    let scheduled_tasks: Vec<ServiceSpec> = []
+    if dyn_get(e.view_of(), "scheduled_tasks") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.scheduled_tasks")? {
+            scheduled_tasks.push(service_spec_from_dyn(item, "install.scheduled_tasks[]")?)
+        }
+    }
+    let kill_processes: Vec<KillProcessSpec> = []
+    if dyn_get(e.view_of(), "kill_processes") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.kill_processes")? {
+            let ie = dyn_obj_entries(item, "install.kill_processes[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["name", "graceful_timeout_ms", "force", "os", "arch"], "install.kill_processes[]")?
+            kill_processes.push(KillProcessSpec {
+                name: dyn_req_str(ie.view_of(), "name", "install.kill_processes[]")?,
+                graceful_timeout_ms: dyn_u64_or(ie.view_of(), "graceful_timeout_ms", 5000u64, "install.kill_processes[]")?,
+                force: dyn_bool_or(ie.view_of(), "force", false, "install.kill_processes[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.kill_processes[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.kill_processes[]")?,
+            })
+        }
+    }
+    let win_registry: Vec<WinRegistrySpec> = []
+    if dyn_get(e.view_of(), "win_registry") is .Some(arr) {
+        for item in dyn_as_array(arr, "install.win_registry")? {
+            let ie = dyn_obj_entries(item, "install.win_registry[]")?
+            dyn_check_allowed_keys(ie.view_of(), ["hive", "subkey", "name", "overwrite", "os", "arch", "value"], "install.win_registry[]")?
+            let val_dv = match dyn_get(ie.view_of(), "value") {
+                .Some(v) => v,
+                .None => fail manifest_err("missing required field \"value\" in install.win_registry[]"),
+            }
+            win_registry.push(WinRegistrySpec {
+                hive: RegistryHive.parse(dyn_req_str(ie.view_of(), "hive", "install.win_registry[]")?)?,
+                subkey: dyn_req_str(ie.view_of(), "subkey", "install.win_registry[]")?,
+                name: dyn_req_str(ie.view_of(), "name", "install.win_registry[]")?,
+                overwrite: dyn_bool_or(ie.view_of(), "overwrite", false, "install.win_registry[]")?,
+                os: dyn_opt_os_vec(ie.view_of(), "os", "install.win_registry[]")?,
+                arch: dyn_opt_arch_vec(ie.view_of(), "arch", "install.win_registry[]")?,
+                value: reg_value_from_dyn(val_dv, "install.win_registry[].value")?,
+            })
+        }
+    }
+    InstallSpec {
+        reboot_required: dyn_bool_or(e.view_of(), "reboot_required", false, ctx)?,
+        reboot_reason: dyn_opt_str(e.view_of(), "reboot_reason", ctx)?,
+        script: dyn_opt_str(e.view_of(), "script", ctx)?,
+        uninstall_script: dyn_opt_str(e.view_of(), "uninstall_script", ctx)?,
+        bin: bin,
+        dirs: dirs,
+        files: files,
+        copy_dirs: copy_dirs,
+        bins: bins,
+        fonts: fonts,
+        icons: icons,
+        desktop_icons: desktop_icons,
+        menu_entries: menu_entries,
+        file_extensions: file_extensions,
+        completions: completions,
+        man_pages: man_pages,
+        env: env,
+        add_to_path: add_to_path,
+        configs: configs,
+        extract_archives: extract_archives,
+        permissions: permissions,
+        services: services,
+        scheduled_tasks: scheduled_tasks,
+        kill_processes: kill_processes,
+        win_registry: win_registry,
+    }
+}
+
+priv fn install_to_dyn(s: InstallSpec) -> DynVal {
+    let e = dyn_obj_new()
+    dyn_put_bool_if_true(mut e, "reboot_required", s.reboot_required)
+    dyn_put_opt_str(mut e, "reboot_reason", s.reboot_reason)
+    dyn_put_opt_str(mut e, "script", s.script)
+    dyn_put_opt_str(mut e, "uninstall_script", s.uninstall_script)
+    if s.bin is .Some(b) {
+        dyn_put(mut e, "bin", bin_entry_to_dyn(b))
+    }
+    if !s.dirs.is_empty() {
+        let arr: Vec<DynVal> = []
+        for d in s.dirs {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "root", d.root.as_str())
+            dyn_put_str(mut ie, "path", d.path)
+            dyn_put_opt_os_vec(mut ie, "os", d.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", d.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "dirs", DynVal.Array { items: arr })
+    }
+    if !s.files.is_empty() {
+        let arr: Vec<DynVal> = []
+        for f in s.files {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", f.src)
+            dyn_put_str(mut ie, "root", f.root.as_str())
+            dyn_put_str(mut ie, "dest", f.dest)
+            dyn_put_bool_if_true(mut ie, "executable", f.executable)
+            dyn_put_bool_if_true(mut ie, "overwrite", f.overwrite)
+            dyn_put_opt_os_vec(mut ie, "os", f.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", f.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "files", DynVal.Array { items: arr })
+    }
+    if !s.copy_dirs.is_empty() {
+        let arr: Vec<DynVal> = []
+        for d in s.copy_dirs {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", d.src)
+            dyn_put_str(mut ie, "root", d.root.as_str())
+            dyn_put_str(mut ie, "dest", d.dest)
+            dyn_put_bool_if_true(mut ie, "overwrite", d.overwrite)
+            dyn_put_bool_if_true(mut ie, "allow_relative_symlinks", d.allow_relative_symlinks)
+            dyn_put_opt_os_vec(mut ie, "os", d.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", d.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "copy_dirs", DynVal.Array { items: arr })
+    }
+    if !s.bins.is_empty() {
+        let arr: Vec<DynVal> = []
+        for b in s.bins {
+            arr.push(bin_entry_to_dyn(b))
+        }
+        dyn_put(mut e, "bins", DynVal.Array { items: arr })
+    }
+    if !s.fonts.is_empty() {
+        let arr: Vec<DynVal> = []
+        for f in s.fonts {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", f.src)
+            dyn_put_opt_str(mut ie, "name", f.name)
+            dyn_put_opt_os_vec(mut ie, "os", f.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", f.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "fonts", DynVal.Array { items: arr })
+    }
+    if !s.icons.is_empty() {
+        let arr: Vec<DynVal> = []
+        for i in s.icons {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", i.src)
+            dyn_put_str(mut ie, "name", i.name)
+            dyn_put_opt_str(mut ie, "size", i.size)
+            dyn_put_opt_os_vec(mut ie, "os", i.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", i.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "icons", DynVal.Array { items: arr })
+    }
+    if !s.desktop_icons.is_empty() {
+        let arr: Vec<DynVal> = []
+        for d in s.desktop_icons {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "name", d.name)
+            dyn_put_str(mut ie, "exec", d.exec)
+            dyn_put_opt_str(mut ie, "icon", d.icon)
+            dyn_put_opt_str(mut ie, "comment", d.comment)
+            dyn_put_str_vec_if_nonempty(mut ie, "categories", d.categories.view_of())
+            dyn_put_bool_if_true(mut ie, "terminal", d.terminal)
+            dyn_put_opt_os_vec(mut ie, "os", d.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", d.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "desktop_icons", DynVal.Array { items: arr })
+    }
+    if !s.menu_entries.is_empty() {
+        let arr: Vec<DynVal> = []
+        for m in s.menu_entries {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "name", m.name)
+            dyn_put_str(mut ie, "exec", m.exec)
+            dyn_put_opt_str(mut ie, "icon", m.icon)
+            dyn_put_opt_str(mut ie, "comment", m.comment)
+            dyn_put_str_vec_if_nonempty(mut ie, "categories", m.categories.view_of())
+            dyn_put_bool_if_true(mut ie, "terminal", m.terminal)
+            dyn_put_str_vec_if_nonempty(mut ie, "mime_types", m.mime_types.view_of())
+            dyn_put_opt_os_vec(mut ie, "os", m.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", m.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "menu_entries", DynVal.Array { items: arr })
+    }
+    if !s.file_extensions.is_empty() {
+        let arr: Vec<DynVal> = []
+        for f in s.file_extensions {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "extension", f.extension)
+            dyn_put_str(mut ie, "mime_type", f.mime_type)
+            dyn_put_str(mut ie, "app_name", f.app_name)
+            dyn_put_str(mut ie, "exec", f.exec)
+            dyn_put_opt_str(mut ie, "icon", f.icon)
+            dyn_put_opt_str(mut ie, "description", f.description)
+            dyn_put_opt_os_vec(mut ie, "os", f.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", f.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "file_extensions", DynVal.Array { items: arr })
+    }
+    if !s.completions.is_empty() {
+        let arr: Vec<DynVal> = []
+        for c in s.completions {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", c.src)
+            dyn_put_str(mut ie, "shell", c.shell.as_str())
+            dyn_put_opt_str(mut ie, "name", c.name)
+            dyn_put_opt_os_vec(mut ie, "os", c.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", c.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "completions", DynVal.Array { items: arr })
+    }
+    if !s.man_pages.is_empty() {
+        let arr: Vec<DynVal> = []
+        for m in s.man_pages {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", m.src)
+            dyn_put(mut ie, "section", DynVal.Uint { v: m.section.to_u64() })
+            dyn_put_opt_str(mut ie, "name", m.name)
+            dyn_put_opt_os_vec(mut ie, "os", m.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", m.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "man_pages", DynVal.Array { items: arr })
+    }
+    if !s.env.is_empty() {
+        let arr: Vec<DynVal> = []
+        for ev in s.env {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "key", ev.key)
+            dyn_put_opt_str(mut ie, "value", ev.value)
+            if ev.root is .Some(r) {
+                dyn_put_str(mut ie, "root", r.to_str())
+            }
+            dyn_put_opt_str(mut ie, "path", ev.path)
+            if ev.op != .Set {
+                dyn_put_str(mut ie, "op", ev.op.as_str())
+            }
+            dyn_put_opt_os_vec(mut ie, "os", ev.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", ev.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "env", DynVal.Array { items: arr })
+    }
+    if !s.add_to_path.is_empty() {
+        let arr: Vec<DynVal> = []
+        for p in s.add_to_path {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "root", p.root.as_str())
+            dyn_put_opt_str(mut ie, "path", p.path)
+            dyn_put_opt_os_vec(mut ie, "os", p.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", p.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "add_to_path", DynVal.Array { items: arr })
+    }
+    if !s.configs.is_empty() {
+        let arr: Vec<DynVal> = []
+        for c in s.configs {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "path", c.path)
+            dyn_put_str(mut ie, "content", c.content)
+            dyn_put_bool_if_true(mut ie, "template", c.template)
+            dyn_put_bool_if_true(mut ie, "overwrite", c.overwrite)
+            dyn_put_opt_os_vec(mut ie, "os", c.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", c.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "configs", DynVal.Array { items: arr })
+    }
+    if !s.extract_archives.is_empty() {
+        let arr: Vec<DynVal> = []
+        for ex in s.extract_archives {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "src", ex.src)
+            dyn_put_str(mut ie, "format", ex.format.as_str())
+            dyn_put_str(mut ie, "root", ex.root.as_str())
+            dyn_put_str(mut ie, "dest", ex.dest)
+            if ex.strip_components != 0u32 {
+                dyn_put(mut ie, "strip_components", DynVal.Uint { v: ex.strip_components.to_u64() })
+            }
+            dyn_put_str_vec_if_nonempty(mut ie, "members", ex.members.view_of())
+            dyn_put_opt_str(mut ie, "sha256", ex.sha256)
+            dyn_put_bool_if_true(mut ie, "overwrite", ex.overwrite)
+            dyn_put_bool_if_true(mut ie, "allow_relative_symlinks", ex.allow_relative_symlinks)
+            dyn_put_opt_os_vec(mut ie, "os", ex.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", ex.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "extract_archives", DynVal.Array { items: arr })
+    }
+    if !s.permissions.is_empty() {
+        let arr: Vec<DynVal> = []
+        for p in s.permissions {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "root", p.root.as_str())
+            dyn_put_str(mut ie, "path", p.path)
+            if p.preset is .Some(pr) {
+                dyn_put_str(mut ie, "preset", pr.as_str())
+            }
+            if p.unix_mode is .Some(um) {
+                dyn_put(mut ie, "unix_mode", DynVal.Uint { v: um.to_u64() })
+            }
+            dyn_put_bool_if_true(mut ie, "recursive", p.recursive)
+            dyn_put_opt_os_vec(mut ie, "os", p.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", p.arch)
+            if p.windows_acl is .Some(acl) {
+                dyn_put(mut ie, "windows_acl", windows_acl_to_dyn(acl))
+            }
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "permissions", DynVal.Array { items: arr })
+    }
+    if !s.services.is_empty() {
+        let arr: Vec<DynVal> = []
+        for svc in s.services {
+            arr.push(service_spec_to_dyn(svc))
+        }
+        dyn_put(mut e, "services", DynVal.Array { items: arr })
+    }
+    if !s.scheduled_tasks.is_empty() {
+        let arr: Vec<DynVal> = []
+        for task in s.scheduled_tasks {
+            arr.push(service_spec_to_dyn(task))
+        }
+        dyn_put(mut e, "scheduled_tasks", DynVal.Array { items: arr })
+    }
+    if !s.kill_processes.is_empty() {
+        let arr: Vec<DynVal> = []
+        for kp in s.kill_processes {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "name", kp.name)
+            dyn_put(mut ie, "graceful_timeout_ms", DynVal.Uint { v: kp.graceful_timeout_ms })
+            dyn_put_bool_if_true(mut ie, "force", kp.force)
+            dyn_put_opt_os_vec(mut ie, "os", kp.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", kp.arch)
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "kill_processes", DynVal.Array { items: arr })
+    }
+    if !s.win_registry.is_empty() {
+        let arr: Vec<DynVal> = []
+        for reg in s.win_registry {
+            let ie = dyn_obj_new()
+            dyn_put_str(mut ie, "hive", ascii_lower(reg.hive.as_str()))
+            dyn_put_str(mut ie, "subkey", reg.subkey)
+            dyn_put_str(mut ie, "name", reg.name)
+            dyn_put_bool_if_true(mut ie, "overwrite", reg.overwrite)
+            dyn_put_opt_os_vec(mut ie, "os", reg.os)
+            dyn_put_opt_arch_vec(mut ie, "arch", reg.arch)
+            dyn_put(mut ie, "value", reg_value_to_dyn(reg.value))
+            arr.push(DynVal.Object { entries: ie })
+        }
+        dyn_put(mut e, "win_registry", DynVal.Array { items: arr })
+    }
+    DynVal.Object { entries: e }
+}

@@ -1,0 +1,19 @@
+schema_version = 1
+
+[package]
+id = "neotales/hello-vpkg"
+name = "Hello Vpkg"
+version = "0.1.0"
+kind = "package"
+description = "Sample cross-platform .vpkg package using constrained vaeljs-lite install scripting"
+license = "MIT"
+authors = ["NeoTales"]
+tags = ["example", "demo"]
+
+[demands]
+desktop_shortcuts = true
+menu_entries = true
+file_extensions = true
+
+[install]
+script = "scripts/install.js"

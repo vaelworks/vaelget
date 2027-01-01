@@ -1,0 +1,143 @@
+namespace vaelget.manifest;
+
+/// Canonical `vael:*` specifiers that have no host OS/filesystem/network/process authority
+/// (safe to expose inside `VirtualFs` mode without elevated module approval).
+pub const PURE_VAEL_MODULES: [str; 30] = [
+    "vael:ansi",
+    "vael:assert",
+    "vael:chars",
+    "vael:concurrency",
+    "vael:console",
+    "vael:crypto",
+    "vael:darwin/plist",
+    "vael:dotenv",
+    "vael:error",
+    "vael:fmt",
+    "vael:fmt/bytes",
+    "vael:fmt/duration",
+    "vael:fmt/inspect",
+    "vael:fmt/printf",
+    "vael:fmt/strip-ansi-code",
+    "vael:html",
+    "vael:os",
+    "vael:os/dirs",
+    "vael:path",
+    "vael:resilience",
+    "vael:resilience/http",
+    "vael:results",
+    "vael:slices",
+    "vael:strings",
+    "vael:template",
+    "vael:test",
+    "vael:uuid",
+    "vael:uuid/v4",
+    "vael:uuid/v7",
+    "vael:win32/pe",
+];
+
+/// Canonical `vael:*` specifiers that access host filesystem, processes, network,
+/// environment, registry, services, or OS credentials and MUST be explicitly demanded
+/// in `[demands] script_modules` and accepted before execution.
+pub const PRIVILEGED_VAEL_MODULES: [str; 31] = [
+    "vael:archive",
+    "vael:darwin/keychain",
+    "vael:darwin/launchd",
+    "vael:exec",
+    "vael:fetch",
+    "vael:freebsd/jails",
+    "vael:freebsd/rc",
+    "vael:fs",
+    "vael:fs/acl",
+    "vael:linux/keyring",
+    "vael:linux/libsecret",
+    "vael:linux/mounts",
+    "vael:linux/systemd",
+    "vael:os/env",
+    "vael:os/keyring",
+    "vael:os/proc",
+    "vael:os/release",
+    "vael:os/service",
+    "vael:os/signals",
+    "vael:os/sysinfo",
+    "vael:os/user",
+    "vael:unix/rlimit",
+    "vael:unix/signals",
+    "vael:unix/user",
+    "vael:win32/accounts",
+    "vael:win32/cred",
+    "vael:win32/env",
+    "vael:win32/registry",
+    "vael:win32/scheduler",
+    "vael:win32/service",
+    "vael:win32/shortcut",
+];
+
+priv fn find_in_pure(spec: str) -> Option<str> {
+    for i in 0..PURE_VAEL_MODULES.len() {
+        let m = PURE_VAEL_MODULES[i]
+        if m == spec {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+priv fn find_in_privileged(spec: str) -> Option<str> {
+    for i in 0..PRIVILEGED_VAEL_MODULES.len() {
+        let m = PRIVILEGED_VAEL_MODULES[i]
+        if m == spec {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// Validates a declared `vael:*` script module specifier and returns its canonical form.
+pub fn validate_script_module(raw: str) -> str fails { vaelget.core.CoreError } {
+    let trimmed = raw.trim()
+    if (try trimmed.find(":")) is .Ok(pos) {
+        let scheme = trimmed[0..pos].clone()
+        let rest = trimmed[pos + 1..trimmed.len()].clone()
+        if ascii_lower(scheme) == "vael" {
+            let normalized = "vael:$rest"
+            if find_in_pure(normalized) is .Some(canonical) {
+                return canonical
+            }
+            if find_in_privileged(normalized) is .Some(canonical) {
+                return canonical
+            }
+        }
+    }
+    if ascii_lower(trimmed) == "vael:env" {
+        fail vaelget.core.CoreError.Manifest {
+            message: "script module demand \"$raw\" is deprecated: `vael:env` is now the zero-privilege declarative config shim, not a script module; use `vael:os/env` for host environment access",
+        }
+    }
+    fail vaelget.core.CoreError.Manifest {
+        message: "unknown or unsupported script module demand \"$raw\"; expected a canonical `vael:*` specifier",
+    }
+}
+
+/// Returns `true` if `spec` is a host-capable privileged `vael:*` module.
+pub fn is_privileged_script_module(spec: str) -> bool {
+    match try validate_script_module(spec) {
+        .Ok(canonical) => find_in_privileged(canonical).is_some(),
+        .Err(_) => false,
+    }
+}
+
+/// Returns the sorted deduplicated list of canonical privileged `vael:*` modules
+/// present in `declared`.
+pub fn privileged_script_modules(declared: [str]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for raw in declared {
+        if (try validate_script_module(raw)) is .Ok(canonical) {
+            if find_in_privileged(canonical).is_some() && seen.insert(canonical.clone()) {
+                out.push(canonical)
+            }
+        }
+    }
+    out.sort()
+    out
+}

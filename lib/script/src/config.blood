@@ -1,0 +1,1708 @@
+namespace vaelget.script;
+
+/// Precedence-ordered manifest configuration script filenames auto-discovered in a directory.
+pub const CONFIG_FILENAMES: [str; 8] = [
+    "vpkg.vts",
+    "vpkg.ts",
+    "vpkg.mts",
+    "vpkg.vjs",
+    "vpkg.js",
+    "vpkg.mjs",
+    "vpkg.vsh",
+    "vpkg.vash",
+];
+
+/// Maximum bytes accepted for a config script or sibling helper file (1 MiB).
+pub const MAX_CONFIG_SCRIPT_BYTES: u64 = 1048576
+
+/// Maximum number of sibling helper scripts loaded alongside a config file.
+pub const MAX_CONFIG_HELPER_FILES: u64 = 64
+
+/// Maximum bytes accepted for generated config JSON output (4 MiB).
+pub const MAX_CONFIG_OUTPUT_BYTES: u64 = 4194304
+
+/// Maximum directory recursion depth when collecting sibling helper scripts.
+pub const MAX_HELPER_WALK_DEPTH: u64 = 4
+
+/// Maximum payload/script file paths collected into `ConfigEvalContext.dir_files`.
+pub const MAX_DIR_FILES: u64 = 1024
+
+/// Maximum number of package entries allowed in a single bundle config.
+pub const MAX_BUNDLE_PACKAGES: u64 = 128
+
+/// Context passed into `(ctx) => defineConfig(...)` manifest configuration factories.
+@derive(Eq, Show)
+pub struct ConfigEvalContext {
+    /// Key-value variables passed from CLI `--var KEY=VALUE` or embedders.
+    pub vars: std.OrderedMap<str, str>,
+    /// Relative payload/script file paths discovered next to the config file
+    /// (`bin/`, `files/`, `scripts/`, `dist/`, `targets/`).
+    pub dir_files: Vec<str>,
+}
+
+/// Returns an empty [[ConfigEvalContext]].
+pub fn ConfigEvalContext.empty() -> ConfigEvalContext {
+    ConfigEvalContext {
+        vars: std.OrderedMap.new<str, str>(),
+        dir_files: [],
+    }
+}
+
+/// Serializes `ctx` to the exact camelCase JSON object consumed by config runners (`dirFiles`).
+pub fn ConfigEvalContext.to_json(ctx: ConfigEvalContext) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"vars\":{")
+    let first: bool = true
+    ctx.vars.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        push_json_str(mut out, v)
+    }
+    out.push_str("},\"dirFiles\":[")
+    for i in 0..ctx.dir_files.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, ctx.dir_files[i])
+    }
+    out.push_str("]}")
+    out.to_str() catch {
+        std.Malformed {} => "{\"vars\":{},\"dirFiles\":[]}",
+    }
+}
+
+/// File mapping for explicit per-target `bins`, `files`, or `scripts` entries in a bundle.
+@derive(Eq, Show)
+pub struct BundleFileMapping {
+    /// Relative source path inside the package config's base directory.
+    pub src: str,
+    /// Optional relative destination path inside the archive bucket (`bin/`, `files/`, `scripts/`).
+    pub dest: Option<str> = .None,
+    /// Marks a file under `files/` as executable when unpacked (`0o755`).
+    pub executable: bool = false,
+}
+
+/// Concrete OS/arch package entry inside an evaluated multi-package bundle.
+@derive(Eq, Show)
+pub struct BundlePackageEntry {
+    /// Parsed and validated `kind = "package"` manifest.
+    pub manifest: vaelget.manifest.VaelManifest,
+    /// Optional relative directory containing executables for `bin/`.
+    pub bin_dir: Option<str> = .None,
+    /// Optional relative directory containing payload files for `files/`.
+    pub files_dir: Option<str> = .None,
+    /// Optional relative directory containing install/uninstall scripts for `scripts/`.
+    pub scripts_dir: Option<str> = .None,
+    /// Explicit binary file mappings to embed under `bin/`.
+    pub bins: Vec<BundleFileMapping> = [],
+    /// Explicit payload file mappings to embed under `files/`.
+    pub files: Vec<BundleFileMapping> = [],
+    /// Explicit script file mappings to embed under `scripts/`.
+    pub scripts: Vec<BundleFileMapping> = [],
+}
+
+/// Multi-target package bundle produced by `defineBundle` or `defineTargetMatrix`.
+@derive(Eq, Show)
+pub struct EvaluatedBundle {
+    /// Emitted manifests (`package`, `external`, or `meta` entries).
+    pub packages: Vec<BundlePackageEntry>,
+    /// Optional `kind = "meta"` manifest referencing the concrete target packages.
+    pub meta: Option<vaelget.manifest.VaelManifest> = .None,
+    /// Optional explicit latest version pin for the bundle's package versions.
+    pub latest: Option<str> = .None,
+}
+
+/// Kind-tagged evaluation output from a `vpkg.ts` / `vpkg.vts` / `vaelenv.ts` config script.
+@derive(Eq, Show)
+pub enum ConfigOutputKind {
+    /// A single manifest (`kind = "package"`, `"meta"`, or `"external"`).
+    Single { manifest: vaelget.manifest.VaelManifest },
+    /// A multi-package bundle with optional top-level `kind = "meta"` manifest.
+    Bundle { bundle: EvaluatedBundle },
+    /// A desired machine profile.
+    MachineProfile { profile: vaelget.manifest.MachineProfile },
+}
+
+/// Full evaluated configuration output including captured stdout/stderr.
+@derive(Eq, Show)
+pub struct EvaluatedConfigOutput {
+    /// Evaluated single manifest, multi-package bundle, or machine profile.
+    pub kind: ConfigOutputKind,
+    /// Captured stdout from evaluating the config script.
+    pub stdout: str,
+    /// Captured stderr from evaluating the config script.
+    pub stderr: str,
+}
+
+/// Evaluated and validated manifest result produced by a single-manifest config script.
+@derive(Eq, Show)
+pub struct EvaluatedConfig {
+    /// Parsed and strictly validated manifest.
+    pub manifest: vaelget.manifest.VaelManifest,
+    /// Captured stdout from evaluating the config script.
+    pub stdout: str,
+    /// Captured stderr from evaluating the config script.
+    pub stderr: str,
+}
+
+// ----- Discovery & classification helpers -----
+
+/// Returns `true` if `path` uses a Vaelget TypeScript, JavaScript, or VaelShell
+/// config extension (`.vts`, `.ts`, `.mts`, `.vjs`, `.js`, `.mjs`, `.vsh`, or `.vash`).
+pub fn is_config_script_path(path: str) -> bool {
+    let flavor = std.path.host_flavor()
+    match try std.path.extension_in(flavor, path) {
+        .Ok(ext) => {
+            match ascii_lower(ext) {
+                "vts" | "ts" | "mts" | "vjs" | "js" | "mjs" | "vsh" | "vash" => true,
+                _ => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Searches `dir` in [[CONFIG_FILENAMES]] order and returns the first real regular file found.
+/// Symbolic links and non-regular entries are skipped via `std.sys.Fs.lstat`.
+pub fn find_config_script_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    for i in 0..CONFIG_FILENAMES.len() {
+        let candidate = std.path.join_in(flavor, dir, CONFIG_FILENAMES[i])
+        if probe_regular_file_local(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `path`'s basename matches `vaelenv.EntryNames.portable_v1()`
+/// or a VaelShell `vaelenv.{vsh,vash}` / `.vaelenv.{vsh,vash}` entrypoint.
+pub fn is_vaelenv_config_path(path: str) -> bool {
+    if vaelenv.EntryNames.portable_v1().classify(path).is_some() {
+        return true
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.path.file_name_in(flavor, path) catch {
+        NotFound {} => path.clone(),
+    }
+    base == "vaelenv.vsh"
+        || base == ".vaelenv.vsh"
+        || base == "vaelenv.vash"
+        || base == ".vaelenv.vash"
+}
+
+/// Searches `dir` in `vaelenv` precedence order (including `.vsh`/`.vash`) using a local
+/// `std.sys.Fs.lstat` regular-file probe (never following symlinks).
+pub fn find_vaelenv_script_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let names = vaelenv.EntryNames.portable_v1()
+    for spec in names.entries() {
+        let candidate = std.path.join_in(flavor, dir, spec.basename())
+        if probe_regular_file_local(candidate) {
+            return .Some(candidate)
+        }
+    }
+    let vsh_names: [str; 4] = ["vaelenv.vsh", ".vaelenv.vsh", "vaelenv.vash", ".vaelenv.vash"]
+    for i in 0..vsh_names.len() {
+        let candidate = std.path.join_in(flavor, dir, vsh_names[i])
+        if probe_regular_file_local(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+// ----- Public config evaluation APIs -----
+
+/// Evaluates a manifest config script file inside a sandboxed environment,
+/// requiring a single manifest result (`defineConfig`).
+pub fn eval_config_file(
+    config_path: str,
+    vars: std.OrderedMap<str, str>,
+    options: ScriptOptions,
+) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let out = eval_config_output_file(config_path, vars, options)?
+    into_single_evaluated_config(out)?
+}
+
+/// Evaluates manifest config script bytes, requiring a single manifest result (`defineConfig`).
+pub fn eval_config_source(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    options: ScriptOptions,
+) -> EvaluatedConfig needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let out = eval_config_output_source(filename, source, helper_files, context, options)?
+    into_single_evaluated_config(out)?
+}
+
+priv fn into_single_evaluated_config(out: EvaluatedConfigOutput) -> EvaluatedConfig fails { vaelget.core.CoreError } {
+    match out.kind {
+        .Single { manifest } => EvaluatedConfig {
+            manifest: manifest.clone(),
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+        },
+        .Bundle { .. } => fail manifest_err("config script exports a multi-package bundle; use `vget pack --out-dir`, `vget render --out-dir`, `vget validate`, or `vget registry publish`"),
+        .MachineProfile { .. } => fail manifest_err("config script exports a machine profile; use `vget apply`, `vget render`, or `vget validate`"),
+    }
+}
+
+/// Evaluates a config script file and requires a `MachineProfile`.
+pub fn eval_machine_config_file(
+    config_path: str,
+    vars: std.OrderedMap<str, str>,
+    options: ScriptOptions,
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    into_machine_profile(eval_config_output_file(config_path, vars, options)?)?
+}
+
+/// Evaluates config script bytes and requires a `MachineProfile`.
+pub fn eval_machine_config_source(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    options: ScriptOptions,
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    into_machine_profile(eval_config_output_source(filename, source, helper_files, context, options)?)?
+}
+
+priv fn into_machine_profile(out: EvaluatedConfigOutput) -> vaelget.manifest.MachineProfile fails { vaelget.core.CoreError } {
+    match out.kind {
+        .MachineProfile { profile } => profile.clone(),
+        _ => fail manifest_err("config script does not export a machine profile"),
+    }
+}
+
+/// Evaluates a host-config script file and extracts a machine/packages section.
+pub fn eval_machine_section_file(
+    config_path: str,
+    vars: std.OrderedMap<str, str>,
+    parse_options: vaelget.manifest.MachineParseOptions,
+    options: ScriptOptions,
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let loaded = load_config_script_file(config_path, vars)?
+    eval_machine_section_source(
+        loaded.filename,
+        loaded.source.view_of(),
+        loaded.helpers,
+        loaded.context,
+        parse_options,
+        options,
+    )?
+}
+
+/// Evaluates host-config script bytes and extracts a machine/packages section.
+pub fn eval_machine_section_source(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    parse_options: vaelget.manifest.MachineParseOptions,
+    options: ScriptOptions,
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let (raw_json, _stdout, _stderr) = eval_config_raw_json(
+        filename,
+        source,
+        helper_files,
+        context,
+        options,
+        true,
+        parse_options.section,
+    )?
+    let parsed_std = std.json.Value.parse(raw_json) catch {
+        err => fail manifest_err("generated config is invalid JSON: ${std.text.show(err)}"),
+    }
+    let root_val = js_val_from_std_json(parsed_std)
+    let normalized = match root_val {
+        .Object { entries } => {
+            let next = entries.clone()
+            let _ = js_obj_remove(mut next, "__vaelgetKind")
+            // Unwrap `definePackages(...)` assigned to a `packages` export.
+            if js_obj_get(next.view_of(), "packages") is .Some(.Object { entries: pkgs_obj }) {
+                if js_obj_get(pkgs_obj.view_of(), "__vaelgetKind") is .Some(.Str { v: "machine_profile" })
+                    && js_obj_has(pkgs_obj.view_of(), "packages")
+                {
+                    if js_obj_get(pkgs_obj.view_of(), "packages") is .Some(inner) {
+                        js_obj_set(mut next, "packages", inner)
+                    }
+                }
+            }
+            JsVal.Object { entries: next }
+        },
+        _ => root_val,
+    }
+    let normalized_json = js_val_to_std_json_str(normalized)
+    let std_val = std.json.Value.parse(normalized_json) catch {
+        err => fail manifest_err("generated config is invalid JSON: ${std.text.show(err)}"),
+    }
+    let inner_options = vaelget.manifest.MachineParseOptions {
+        default_scope: parse_options.default_scope,
+        fallback_id: parse_options.fallback_id.clone(),
+        section: .None,
+    }
+    vaelget.manifest.MachineProfile.from_json_value(std_val, inner_options)?
+}
+
+/// Evaluates a manifest, bundle, or machine config script file, loading safe
+/// sibling helper modules from the same directory without following symlinks.
+pub fn eval_config_output_file(
+    config_path: str,
+    vars: std.OrderedMap<str, str>,
+    options: ScriptOptions,
+) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let loaded = load_config_script_file(config_path, vars)?
+    eval_config_output_source(
+        loaded.filename,
+        loaded.source.view_of(),
+        loaded.helpers,
+        loaded.context,
+        options,
+    )?
+}
+
+/// Evaluates manifest, bundle, or machine config script bytes hermetically.
+pub fn eval_config_output_source(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    options: ScriptOptions,
+) -> EvaluatedConfigOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    let (raw_json, stdout, stderr) = eval_config_raw_json(
+        filename,
+        source,
+        helper_files,
+        context,
+        options,
+        false,
+        .None,
+    )?
+    let parsed_std = std.json.Value.parse(raw_json) catch {
+        err => fail manifest_err("generated config is invalid JSON: ${std.text.show(err)}"),
+    }
+    let root_val = js_val_from_std_json(parsed_std)
+
+    let kind_tag: Option<str> = match root_val {
+        .Object { entries } => match js_obj_get(entries.view_of(), "__vaelgetKind") {
+            .Some(.Str { v }) => .Some(v),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    let is_bundle: bool = match kind_tag {
+        .Some("bundle") => true,
+        _ => match root_val {
+            .Object { entries } => {
+                if js_obj_has(entries.view_of(), "package") {
+                    false
+                } else {
+                    match js_obj_get(entries.view_of(), "packages") {
+                        .Some(.Array { items }) if !items.is_empty() => match items[0] {
+                            .Object { entries: first } => js_obj_has(first.view_of(), "manifest"),
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        },
+    }
+    let is_machine: bool = match kind_tag {
+        .Some("machine_profile") => true,
+        _ => {
+            if is_bundle {
+                false
+            } else {
+                match root_val {
+                    .Object { entries } => {
+                        !js_obj_has(entries.view_of(), "package")
+                            && (js_obj_has(entries.view_of(), "vaelget")
+                                || js_obj_has(entries.view_of(), "machine")
+                                || js_obj_has(entries.view_of(), "packages")
+                                || js_obj_has(entries.view_of(), "tools"))
+                    },
+                    _ => false,
+                }
+            }
+        },
+    }
+
+    let kind: ConfigOutputKind = if is_machine {
+        let norm = normalize_machine_json(root_val)?
+        let norm_json = js_val_to_std_json_str(norm)
+        let std_val = std.json.Value.parse(norm_json) catch {
+            err => fail manifest_err("generated machine config is invalid JSON: ${std.text.show(err)}"),
+        }
+        let profile = vaelget.manifest.MachineProfile.from_json_value(
+            std_val,
+            vaelget.manifest.MachineParseOptions.default(),
+        )?
+        ConfigOutputKind.MachineProfile { profile: profile }
+    } else if is_bundle {
+        let bundle = parse_bundle_json(root_val)?
+        ConfigOutputKind.Bundle { bundle: bundle }
+    } else {
+        let manifest = parse_manifest_value(root_val)?
+        ConfigOutputKind.Single { manifest: manifest }
+    }
+
+    EvaluatedConfigOutput {
+        kind: kind,
+        stdout: stdout,
+        stderr: stderr,
+    }
+}
+
+// ----- File loading & helper discovery (symlink-safe, bounded) -----
+
+priv struct LoadedConfigScript {
+    filename: str,
+    source: Vec<u8>,
+    helpers: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+}
+
+priv fn load_config_script_file(
+    config_path: str,
+    vars: std.OrderedMap<str, str>,
+) -> LoadedConfigScript needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(config_path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if st.kind != .File {
+        fail manifest_err("config script $config_path must be a real regular file")
+    }
+    if st.len > MAX_CONFIG_SCRIPT_BYTES {
+        fail manifest_err("config script $config_path exceeds 1 MiB size limit")
+    }
+    let bytes_buf = std.sys.Fs.read_regular_bounded_nofollow(config_path, MAX_CONFIG_SCRIPT_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let source = std.bytes.Bytes.into_vec(move bytes_buf)
+    let flavor = std.path.host_flavor()
+    let filename = std.path.file_name_in(flavor, config_path) catch {
+        NotFound {} => fail manifest_err("invalid config filename"),
+    }
+
+    let helpers: Map<str, Vec<u8>> = Map.new()
+    let dir_files_set: Set<str> = Set.new()
+    if (try std.path.parent_in(flavor, config_path)) is .Ok(parent) && !parent.is_empty() {
+        if (try std.sys.Fs.lstat(parent)) is .Ok(pst) && pst.kind == .Dir {
+            let walk = HelperWalk { entry_filename: filename.clone(), depth: 0 }
+            collect_helper_scripts(parent, "", walk, mut helpers)?
+            let subdirs: [str; 5] = ["bin", "files", "scripts", "dist", "targets"]
+            for i in 0..subdirs.len() {
+                if dir_files_set.len() >= MAX_DIR_FILES {
+                    break
+                }
+                let sub = subdirs[i]
+                let sub_path = std.path.join_in(flavor, parent, sub)
+                if (try std.sys.Fs.lstat(sub_path)) is .Ok(sst) && sst.kind == .Dir {
+                    collect_dir_files(sub_path, sub, mut dir_files_set)?
+                }
+            }
+        }
+    }
+
+    let dir_files: Vec<str> = []
+    for rel in dir_files_set.items_view() {
+        dir_files.push(rel.clone())
+    }
+    dir_files.sort()
+
+    LoadedConfigScript {
+        filename: filename,
+        source: source,
+        helpers: helpers,
+        context: ConfigEvalContext { vars: vars.clone(), dir_files: dir_files },
+    }
+}
+
+priv fn should_skip_helper_dir(name: str) -> bool {
+    name.starts_with(".")
+        || name == "bin"
+        || name == "files"
+        || name == "scripts"
+        || name == "dist"
+        || name == "targets"
+        || name == "node_modules"
+        || name == ".git"
+        || name == "target"
+}
+
+priv struct HelperWalk {
+    entry_filename: str,
+    depth: u64,
+}
+
+priv fn collect_helper_scripts(
+    cur_dir: str,
+    rel_prefix: str,
+    walk: HelperWalk,
+    mut out: Map<str, Vec<u8>>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if walk.depth > MAX_HELPER_WALK_DEPTH || out.len() >= MAX_CONFIG_HELPER_FILES {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let entries = std.sys.Fs.list(cur_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    // Sort deterministically by leaf name.
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if out.len() >= MAX_CONFIG_HELPER_FILES {
+            break
+        }
+        let path = std.path.join_in(flavor, cur_dir, name)
+        let st = match try std.sys.Fs.lstat(path) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind == .Symlink {
+            continue
+        }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        if st.kind == .Dir {
+            if should_skip_helper_dir(name) {
+                continue
+            }
+            let next_walk = HelperWalk {
+                entry_filename: walk.entry_filename.clone(),
+                depth: walk.depth + 1,
+            }
+            collect_helper_scripts(path, rel, next_walk, mut out)?
+        } else if st.kind == .File {
+            if walk.depth == 0 && name == walk.entry_filename {
+                continue
+            }
+            if !is_config_script_path(path) || ascii_lower(name).ends_with(".d.ts") {
+                continue
+            }
+            if st.len > MAX_CONFIG_SCRIPT_BYTES {
+                fail manifest_err("config helper $path exceeds 1 MiB size limit")
+            }
+            let buf = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_SCRIPT_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            out.insert(rel, std.bytes.Bytes.into_vec(move buf))
+        }
+    }
+}
+
+priv fn collect_dir_files(
+    dir: str,
+    prefix: str,
+    mut out: Set<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if out.len() >= MAX_DIR_FILES {
+        return
+    }
+    let flavor = std.path.host_flavor()
+    let entries = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        if out.len() >= MAX_DIR_FILES {
+            break
+        }
+        let path = std.path.join_in(flavor, dir, name)
+        let st = match try std.sys.Fs.lstat(path) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if st.kind == .Symlink {
+            continue
+        }
+        let rel = "$prefix/$name"
+        if st.kind == .Dir {
+            collect_dir_files(path, rel, mut out)?
+        } else if st.kind == .File {
+            let _ = out.insert(rel)
+        }
+    }
+}
+
+// ----- Core config evaluation pipeline (security gates + static eval + runner) -----
+
+priv fn normalize_config_vfs_rel(raw: str) -> str fails { vaelget.core.CoreError } {
+    let norm = vaelget.core.validate_relative_path(raw)?
+    let lower = ascii_lower(norm)
+    if lower.ends_with(".vts") || lower.ends_with(".vjs") {
+        return map_script_extension_if_vael(norm)
+    }
+    if lower.ends_with(".ts")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+    {
+        return norm
+    }
+    fail manifest_err("unsupported config script extension: \"$raw\" (expected .vts, .ts, .mts, .vjs, .js, or .mjs)")
+}
+
+priv fn eval_config_raw_json(
+    filename: str,
+    source: [u8],
+    helper_files: Map<str, Vec<u8>>,
+    context: ConfigEvalContext,
+    options: ScriptOptions,
+    section_mode: bool,
+    section: Option<str>,
+) -> (str, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_vsh_script_path(filename) {
+        let _ = section_mode
+        return eval_vsh_config_raw_json(filename, source, helper_files, context, options, section)?
+    }
+    if source.len() > MAX_CONFIG_SCRIPT_BYTES {
+        fail manifest_err("config script exceeds 1 MiB size limit")
+    }
+    let entry_vfs_rel = normalize_config_vfs_rel(filename)?
+    let source_text = bytes_to_utf8_lossy(source)
+
+    // Hermetic security gate: zero privileged `vael:*` modules allowed, `vael:env` / `vael:hearth` shim allowed.
+    let empty_priv: Set<str> = Set.new()
+    validate_source_imports(source_text, empty_priv, true, filename, true)?
+
+    let helper_err: Option<vaelget.core.CoreError> = .None
+    helper_files.for_each { rel, bytes =>
+        if helper_err.is_none() {
+            let check = try {
+                if bytes.len() > MAX_CONFIG_SCRIPT_BYTES {
+                    fail manifest_err("config helper $rel exceeds 1 MiB size limit")
+                }
+                let _ = normalize_config_vfs_rel(rel)?
+                let htext = bytes_to_utf8_lossy(bytes.view_of())
+                validate_source_imports(htext, empty_priv, true, rel, true)?
+            }
+            if check is .Err(e) {
+                helper_err = .Some(e)
+            }
+        }
+    }
+    if helper_err is .Some(e) {
+        fail e
+    }
+
+    // Attempt hermetic pure-Blood static evaluation when there are no helper files.
+    if helper_files.len() == 0 {
+        if try_eval_config_static(source_text, section_mode, section) is .Some(static_json) {
+            return (static_json, "", "")
+        }
+    }
+
+    if !options.allow_external_runner {
+        fail script_err("config script requires dynamic JavaScript/TypeScript evaluation, which is disabled (allow_external_runner = false)")
+    }
+
+    let ctx_json = context.to_json()
+    let marker = compute_marker("CFG", source)
+    let entry_owned: Vec<u8> = []
+    for b in source {
+        entry_owned.push(b)
+    }
+    let runner_js = if section_mode {
+        render_machine_section_runner_js("../cfg/$entry_vfs_rel", section)
+    } else {
+        render_config_runner_js("../cfg/$entry_vfs_rel")
+    }
+    let staged = StagedRunInput {
+        bucket: "cfg",
+        entry_rel: entry_vfs_rel,
+        entry_bytes: entry_owned,
+        extra_files: helper_files.clone(),
+        internal_js_name: "config_internal.js",
+        internal_js_body: render_config_internal_js(ctx_json, marker),
+        runner_js: runner_js,
+        marker: marker,
+        demanded_privileged: Set.new(),
+        options: options,
+        context_hint_src: source_text,
+    }
+    run_staged_js(staged, true)?
+}
+
+// ----- Pure-Blood static config evaluator -----
+
+priv struct StaticConfigExports {
+    has_default: bool,
+    default_val: JsVal,
+    named: Vec<JsEntry>,
+}
+
+priv fn strip_vaelget_kind(v: JsVal) -> JsVal {
+    match v {
+        .Object { entries } => {
+            let next = entries.clone()
+            let _ = js_obj_remove(mut next, "__vaelgetKind")
+            JsVal.Object { entries: next }
+        },
+        _ => v,
+    }
+}
+
+priv fn wrap_section_final(key: Option<str>, v: JsVal) -> JsVal {
+    let is_machine_packages: bool = match v {
+        .Object { entries } => {
+            js_obj_get(entries.view_of(), "__vaelgetKind") is .Some(.Str { v: "machine_profile" })
+                && js_obj_has(entries.view_of(), "packages")
+        },
+        _ => false,
+    }
+    let stripped = strip_vaelget_kind(v)
+    let unwrapped = match key {
+        .Some("packages") | .Some("tools") if is_machine_packages => match stripped {
+            .Object { entries } => js_obj_get(entries.view_of(), "packages") ?? stripped,
+            _ => stripped,
+        },
+        _ => stripped,
+    }
+    match key {
+        .Some("packages") => {
+            let e: Vec<JsEntry> = []
+            js_obj_set(mut e, "packages", unwrapped)
+            JsVal.Object { entries: e }
+        },
+        .Some("tools") => {
+            let e: Vec<JsEntry> = []
+            js_obj_set(mut e, "tools", unwrapped)
+            JsVal.Object { entries: e }
+        },
+        .Some("vaelget") => {
+            let e: Vec<JsEntry> = []
+            js_obj_set(mut e, "vaelget", unwrapped)
+            JsVal.Object { entries: e }
+        },
+        _ => match unwrapped {
+            .Array { .. } => {
+                let e: Vec<JsEntry> = []
+                js_obj_set(mut e, "packages", unwrapped)
+                JsVal.Object { entries: e }
+            },
+            _ => unwrapped,
+        },
+    }
+}
+
+priv fn traverse_js_section(value: JsVal, segments: [str]) -> Option<JsVal> {
+    let cur = value.clone()
+    for seg in segments {
+        match cur {
+            .Object { entries } => {
+                let .Some(next) = js_obj_get(entries.view_of(), seg) else { return .None }
+                cur = next
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn is_vael_env_export(name: str) -> bool {
+    match name {
+        "defineConfig" | "defineProject" | "definePackages" | "defineTask"
+        | "defineJob" | "defineContext" | "defineEnv" | "defineVault" => true,
+        _ => false,
+    }
+}
+
+priv fn is_vaelget_config_export(name: str) -> bool {
+    match name {
+        "defineConfig" | "defineMachineConfig" | "definePackages"
+        | "defineBundle" | "defineTargetMatrix" | "defineExternalReleases"
+        | "sourceMatrix" | "matrix" | "OS" | "ARCH" | "KIND"
+        | "ENSURE" | "REBOOT_POLICY" | "REBOOT" => true,
+        _ => false,
+    }
+}
+
+priv fn parse_static_import_stmt(mut p: JsParser) -> Option<(bool, bool)> {
+    // Returns (matched_import, define_packages_from_vael_env).
+    // Strictly parses named imports from known config/shim modules and rejects
+    // unknown specifiers, aliases, defaults, namespaces, or unknown export names
+    // (returning `.None` so evaluation delegates to the real JS runtime).
+    let saved = p.pos
+    if !js_parser_eat_keyword(mut p, "import") {
+        return .None
+    }
+    if !js_parser_eat_char(mut p, '{') {
+        p.pos = saved
+        return .None
+    }
+    let names: Vec<str> = []
+    if !js_parser_eat_char(mut p, '}') {
+        loop {
+            let .Some(name) = js_parser_read_ident(mut p) else {
+                p.pos = saved
+                return .None
+            }
+            if name == "as" {
+                p.pos = saved
+                return .None
+            }
+            names.push(name)
+            if js_parser_eat_char(mut p, ',') {
+                if js_parser_eat_char(mut p, '}') {
+                    break
+                }
+                continue
+            }
+            if js_parser_eat_char(mut p, '}') {
+                break
+            }
+            p.pos = saved
+            return .None
+        }
+    }
+    if !js_parser_eat_keyword(mut p, "from") {
+        p.pos = saved
+        return .None
+    }
+    let .Some(spec) = js_parser_read_string(mut p) else {
+        p.pos = saved
+        return .None
+    }
+    let _ = js_parser_eat_char(mut p, ';')
+
+    let is_vael_env = spec == "vael:env" || spec == "vael:hearth"
+    let is_vaelget_cfg = spec == "vaelget:config" || spec == "vaelget:vpkg"
+    if !is_vael_env && !is_vaelget_cfg {
+        p.pos = saved
+        return .None
+    }
+    let has_define_packages: bool = false
+    for nm in names {
+        let valid = if is_vael_env {
+            is_vael_env_export(nm)
+        } else {
+            is_vaelget_config_export(nm)
+        }
+        if !valid {
+            p.pos = saved
+            return .None
+        }
+        if nm == "definePackages" {
+            has_define_packages = true
+        }
+    }
+    .Some((true, is_vael_env && has_define_packages))
+}
+
+priv fn parse_static_config_exports(source: str) -> Option<StaticConfigExports> {
+    let p = js_parser_new(source)
+    if !js_parser_skip_ws_comments(mut p) || js_parser_eof(p) {
+        return .None
+    }
+    // Support bare JSON object `{ ... }` directly.
+    if js_parser_peek(p) == '{' {
+        let .Some(val) = js_parser_parse_expr(mut p, .None, "", true, false) else { return .None }
+        let _ = js_parser_eat_char(mut p, ';')
+        if !js_parser_skip_ws_comments(mut p) || !js_parser_eof(p) {
+            return .None
+        }
+        return .Some(StaticConfigExports {
+            has_default: true,
+            default_val: val,
+            named: [],
+        })
+    }
+
+    let has_default: bool = false
+    let default_val: JsVal = JsVal.Null
+    let named: Vec<JsEntry> = []
+    let vael_env_dp_identity: bool = false
+
+    while js_parser_skip_ws_comments(mut p) && !js_parser_eof(p) {
+        if js_parser_eat_char(mut p, ';') {
+            continue
+        }
+        if parse_static_import_stmt(mut p) is .Some((_, is_ve_dp)) {
+            if is_ve_dp {
+                vael_env_dp_identity = true
+            }
+            continue
+        }
+        if skip_ts_interface_or_type(mut p) {
+            continue
+        }
+        if !js_parser_eat_keyword(mut p, "export") {
+            return .None
+        }
+        if js_parser_eat_keyword(mut p, "default") {
+            let .Some(val) = js_parser_parse_expr(mut p, .None, "", true, vael_env_dp_identity) else {
+                return .None
+            }
+            has_default = true
+            default_val = val
+            let _ = js_parser_eat_char(mut p, ';')
+            continue
+        }
+        if js_parser_eat_keyword(mut p, "const") || js_parser_eat_keyword(mut p, "let") {
+            let .Some(name) = js_parser_read_ident(mut p) else { return .None }
+            if js_parser_eat_char(mut p, ':') {
+                if !skip_ts_type_annotation(mut p) {
+                    return .None
+                }
+            }
+            if !js_parser_eat_char(mut p, '=') {
+                return .None
+            }
+            let .Some(val) = js_parser_parse_expr(mut p, .None, "", true, vael_env_dp_identity) else {
+                return .None
+            }
+            js_obj_set(mut named, name, val)
+            let _ = js_parser_eat_char(mut p, ';')
+            continue
+        }
+        return .None
+    }
+
+    if !has_default && named.is_empty() {
+        return .None
+    }
+    .Some(StaticConfigExports {
+        has_default: has_default,
+        default_val: default_val,
+        named: named,
+    })
+}
+
+priv fn try_eval_config_static(
+    source: str,
+    section_mode: bool,
+    section: Option<str>,
+) -> Option<str> {
+    let .Some(exports) = parse_static_config_exports(source) else {
+        return .None
+    }
+    if !section_mode {
+        let value: JsVal = if exports.has_default {
+            exports.default_val
+        } else {
+            let .Some(cfg) = js_obj_get(exports.named.view_of(), "config") else { return .None }
+            cfg
+        }
+        let wrapped = match value {
+            .Array { .. } => {
+                let e: Vec<JsEntry> = []
+                js_obj_set(mut e, "packages", value)
+                JsVal.Object { entries: e }
+            },
+            .Object { .. } => value,
+            _ => return .None,
+        }
+        return .Some(js_val_to_std_json_str(wrapped))
+    }
+
+    // Section mode: mirror `render_machine_section_runner_js` export precedence.
+    let root: Option<JsVal> = match section {
+        .Some(sec_path) if !sec_path.is_empty() => {
+            let segments = sec_path.split(".")
+            for seg in segments {
+                if seg.is_empty() {
+                    return .None
+                }
+            }
+            let first = segments[0]
+            let rest: Vec<str> = []
+            for i in 1..segments.len() {
+                rest.push(segments[i].clone())
+            }
+            let last_key = segments[segments.len() - 1]
+            if js_obj_get(exports.named.view_of(), first) is .Some(exported) {
+                let .Some(final_val) = traverse_js_section(exported, rest.view_of()) else {
+                    return .None
+                }
+                let key = if rest.is_empty() { first } else { last_key }
+                .Some(wrap_section_final(.Some(key.clone()), final_val))
+            } else {
+                let base_opt: Option<JsVal> = if exports.has_default {
+                    .Some(exports.default_val)
+                } else {
+                    js_obj_get(exports.named.view_of(), "config")
+                }
+                let .Some(base) = base_opt else { return .None }
+                let .Some(final_val) = traverse_js_section(base, segments.view_of()) else {
+                    return .None
+                }
+                .Some(wrap_section_final(.Some(last_key.clone()), final_val))
+            }
+        },
+        _ => {
+            let base_opt: Option<JsVal> = if exports.has_default {
+                .Some(exports.default_val)
+            } else {
+                js_obj_get(exports.named.view_of(), "config")
+            }
+            if base_opt is .Some(base) {
+                .Some(wrap_section_final(.None, base))
+            } else {
+                let found: Option<JsVal> = .None
+                let keys: [str; 3] = ["vaelget", "packages", "tools"]
+                for i in 0..keys.len() {
+                    let k = keys[i]
+                    if js_obj_get(exports.named.view_of(), k) is .Some(v) {
+                        found = .Some(wrap_section_final(.Some(k.clone()), v))
+                        break
+                    }
+                }
+                found
+            }
+        },
+    }
+    let .Some(root_obj) = root else { return .None }
+    match root_obj {
+        .Object { .. } => .Some(js_val_to_std_json_str(strip_vaelget_kind(root_obj))),
+        _ => .None,
+    }
+}
+
+// ----- External runner JS generators for config scripts -----
+
+priv fn render_config_internal_js(context_json: str, marker: str) -> str {
+    let ctx_lit = json_quote(context_json)
+    let marker_lit = json_quote(marker)
+    let max_bytes = std.text.show(MAX_CONFIG_OUTPUT_BYTES)
+    """
+    const __origLog = console.log;
+    const __configContextJson = $ctx_lit;
+    const __marker = $marker_lit;
+    export function getConfigContextJson() {
+      return __configContextJson;
+    }
+    export function submitConfigJson(payload) {
+      if (typeof payload !== "string") {
+        throw new TypeError("submitConfigJson expects a string");
+      }
+      if (payload.length > $max_bytes) {
+        throw new RangeError("generated manifest payload exceeds 4 MiB");
+      }
+      __origLog(__marker + payload);
+    }
+    """
+}
+
+priv fn render_config_runner_js(entry_specifier: str) -> str {
+    let entry_lit = json_quote(entry_specifier)
+    """
+    import { getConfigContextJson, submitConfigJson } from "./config_internal.js";
+    import { defineConfig, defineBundle, defineTargetMatrix, defineExternalReleases, sourceMatrix, defineMachineConfig, definePackages } from "./config_sdk.js";
+
+    globalThis.defineConfig = defineConfig;
+    globalThis.defineBundle = defineBundle;
+    globalThis.defineTargetMatrix = defineTargetMatrix;
+    globalThis.defineExternalReleases = defineExternalReleases;
+    globalThis.sourceMatrix = sourceMatrix;
+    globalThis.defineMachineConfig = defineMachineConfig;
+    globalThis.definePackages = definePackages;
+
+    const ctx = JSON.parse(getConfigContextJson());
+    const pkgMod = await import($entry_lit);
+
+    let value = pkgMod.default !== undefined ? pkgMod.default : pkgMod.config;
+    if (typeof value === "function") {
+      value = await value(ctx);
+    }
+
+    if (Array.isArray(value)) {
+      value = { packages: value };
+    }
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new TypeError(
+        "vpkg config must export default (or named `config`) as a manifest/bundle object or factory function"
+      );
+    }
+
+    submitConfigJson(JSON.stringify(value));
+    """
+}
+
+priv fn render_machine_section_runner_js(entry_specifier: str, section: Option<str>) -> str {
+    let entry_lit = json_quote(entry_specifier)
+    let section_lit = match section {
+        .Some(s) => json_quote(s),
+        .None => "null",
+    }
+    """
+    import { getConfigContextJson, submitConfigJson } from "./config_internal.js";
+    import { defineConfig, defineBundle, defineTargetMatrix, defineExternalReleases, sourceMatrix, defineMachineConfig, definePackages } from "./config_sdk.js";
+
+    globalThis.defineConfig = defineConfig;
+    globalThis.defineBundle = defineBundle;
+    globalThis.defineTargetMatrix = defineTargetMatrix;
+    globalThis.defineExternalReleases = defineExternalReleases;
+    globalThis.sourceMatrix = sourceMatrix;
+    globalThis.defineMachineConfig = defineMachineConfig;
+    globalThis.definePackages = definePackages;
+
+    const ctx = JSON.parse(getConfigContextJson());
+    const pkgMod = await import($entry_lit);
+    const sectionPath = $section_lit;
+
+    async function resolveValue(v) {
+      return typeof v === "function" ? await v(ctx) : v;
+    }
+
+    function stripKind(v) {
+      if (v !== null && typeof v === "object" && !Array.isArray(v) && "__vaelgetKind" in v) {
+        const { __vaelgetKind, ...rest } = v;
+        return rest;
+      }
+      return v;
+    }
+
+    function wrapFinal(key, v) {
+      const isMachinePackages = v !== null && typeof v === "object" && !Array.isArray(v)
+        && v.__vaelgetKind === "machine_profile" && "packages" in v;
+      v = stripKind(v);
+      if ((key === "packages" || key === "tools") && isMachinePackages) {
+        v = v.packages;
+      }
+      if (key === "packages" || key === "tools") {
+        return key === "packages" ? { packages: v } : { tools: v };
+      }
+      if (key === "vaelget") return { vaelget: v };
+      if (Array.isArray(v)) return { packages: v };
+      return v;
+    }
+
+    function traverse(value, segments) {
+      let cur = value;
+      for (const seg of segments) {
+        if (cur === null || typeof cur !== "object" || !(seg in cur)) {
+          throw new Error("section not found: " + seg);
+        }
+        cur = cur[seg];
+      }
+      return cur;
+    }
+
+    let root;
+    if (sectionPath !== null && sectionPath !== "") {
+      const segments = String(sectionPath).split(".");
+      if (segments.some((seg) => seg === "")) throw new Error("section path contains an empty segment");
+      const first = segments[0];
+      const rest = segments.slice(1);
+      if (first in pkgMod) {
+        const exported = await resolveValue(pkgMod[first]);
+        const finalValue = traverse(exported, rest);
+        root = wrapFinal(rest.length ? segments[segments.length - 1] : first, finalValue);
+      } else {
+        let base = pkgMod.default !== undefined ? pkgMod.default : pkgMod.config;
+        if (base === undefined) throw new Error("section '" + sectionPath + "' not found: no default/config export");
+        base = await resolveValue(base);
+        const finalValue = traverse(base, segments);
+        root = wrapFinal(segments[segments.length - 1], finalValue);
+      }
+    } else {
+      let value = pkgMod.default !== undefined ? pkgMod.default : pkgMod.config;
+      if (value !== undefined) {
+        value = await resolveValue(value);
+        root = wrapFinal(null, value);
+      } else {
+        let found = false;
+        for (const key of ["vaelget", "packages", "tools"]) {
+          if (key in pkgMod) {
+            const v = await resolveValue(pkgMod[key]);
+            root = wrapFinal(key, v);
+            found = true;
+            break;
+          }
+        }
+        if (!found) throw new Error("host config must export default/config or a named vaelget/packages/tools export");
+      }
+    }
+
+    if (root === null || typeof root !== "object") {
+      throw new TypeError("host config section must evaluate to an object or packages array");
+    }
+    submitConfigJson(JSON.stringify(stripKind(root)));
+    """
+}
+
+// ----- Normalization & strict validation (manifest, bundle, machine) -----
+
+priv fn rename_alias(mut entries: Vec<JsEntry>, camel: str, snake: str, ctx: str) fails { vaelget.core.CoreError } {
+    if js_obj_remove(mut entries, camel) is .Some(val) {
+        if js_obj_has(entries.view_of(), snake) {
+            fail manifest_err("conflicting fields `$camel` and `$snake` in $ctx")
+        }
+        js_obj_set(mut entries, snake, val)
+    }
+}
+
+priv fn normalize_machine_json(root: JsVal) -> JsVal fails { vaelget.core.CoreError } {
+    let .Object { entries } = root else {
+        fail manifest_err("machine profile must be an object")
+    }
+    let next = entries.clone()
+    let _ = js_obj_remove(mut next, "__vaelgetKind")
+    rename_alias(mut next, "schemaVersion", "schema_version", "root")?
+    if js_obj_get(next.view_of(), "defaults") is .Some(.Object { entries: defs }) {
+        let nd = defs.clone()
+        rename_alias(mut nd, "rebootPolicy", "reboot_policy", "defaults")?
+        rename_alias(mut nd, "allowMajorUpgrades", "allow_major_upgrades", "defaults")?
+        js_obj_set(mut next, "defaults", JsVal.Object { entries: nd })
+    }
+    if js_obj_get(next.view_of(), "packages") is .Some(.Array { items }) {
+        let npkgs: Vec<JsVal> = []
+        for i in 0..items.len() {
+            match items[i] {
+                .Object { entries: pobj } => {
+                    let np = pobj.clone()
+                    let pctx = "packages[$i]"
+                    rename_alias(mut np, "dependsOn", "depends_on", pctx)?
+                    rename_alias(mut np, "rebootReason", "reboot_reason", pctx)?
+                    rename_alias(mut np, "acceptDemands", "accept_demands", pctx)?
+                    rename_alias(mut np, "sideBySide", "side_by_side", pctx)?
+                    npkgs.push(JsVal.Object { entries: np })
+                },
+                other => npkgs.push(other.clone()),
+            }
+        }
+        js_obj_set(mut next, "packages", JsVal.Array { items: npkgs })
+    }
+    JsVal.Object { entries: next }
+}
+
+priv fn parse_manifest_value(root: JsVal) -> vaelget.manifest.VaelManifest fails { vaelget.core.CoreError } {
+    let norm = normalize_manifest_json(root)?
+    let norm_json = js_val_to_std_json_str(norm)
+    vaelget.manifest.VaelManifest.parse(norm_json, .Json)?
+}
+
+priv fn parse_bundle_json(root: JsVal) -> EvaluatedBundle fails { vaelget.core.CoreError } {
+    let .Object { entries } = root else {
+        fail manifest_err("bundle config root must evaluate to a JSON object")
+    }
+    let obj = entries.clone()
+    let _ = js_obj_remove(mut obj, "__vaelgetKind")
+
+    for e in obj {
+        if e.key != "packages" && e.key != "meta" && e.key != "latest" {
+            fail manifest_err("unknown field `${e.key}` in bundle config (expected `packages`, optional `meta`, and optional `latest`)")
+        }
+    }
+
+    let latest: Option<str> = match js_obj_remove(mut obj, "latest") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { v }) => {
+            if v.is_empty() {
+                fail manifest_err("bundle `latest` must be a non-empty version string")
+            }
+            .Some(v)
+        },
+        .Some(_) => fail manifest_err("bundle `latest` must be a version string"),
+    }
+
+    let packages_val = match js_obj_remove(mut obj, "packages") {
+        .Some(v) => v,
+        .None => fail manifest_err("bundle config requires a `packages` array"),
+    }
+    let .Array { items: raw_packages } = packages_val else {
+        fail manifest_err("bundle `packages` must be a non-empty array")
+    }
+    if raw_packages.is_empty() {
+        fail manifest_err("bundle `packages` must contain at least one package")
+    }
+    if raw_packages.len() > MAX_BUNDLE_PACKAGES {
+        fail manifest_err("bundle exceeds $MAX_BUNDLE_PACKAGES packages limit")
+    }
+
+    let seen_ids: Set<str> = Set.new()
+    let packages: Vec<BundlePackageEntry> = []
+    let pkg_ids: Set<str> = Set.new()
+
+    for idx in 0..raw_packages.len() {
+        let ctx = "bundle.packages[$idx]"
+        let .Object { entries: p_raw } = raw_packages[idx] else {
+            fail manifest_err("$ctx must be an object")
+        }
+        let pobj = p_raw.clone()
+        rename_alias(mut pobj, "binDir", "bin_dir", ctx)?
+        rename_alias(mut pobj, "filesDir", "files_dir", ctx)?
+        rename_alias(mut pobj, "scriptsDir", "scripts_dir", ctx)?
+
+        for e in pobj {
+            if e.key != "manifest"
+                && e.key != "bin_dir"
+                && e.key != "files_dir"
+                && e.key != "scripts_dir"
+                && e.key != "bins"
+                && e.key != "files"
+                && e.key != "scripts"
+            {
+                fail manifest_err("unknown field `${e.key}` in $ctx")
+            }
+        }
+
+        let manifest_val = match js_obj_remove(mut pobj, "manifest") {
+            .Some(v) => v,
+            .None => fail manifest_err("$ctx requires a `manifest` object"),
+        }
+        let manifest = parse_manifest_value(manifest_val)?
+
+        let has_file_mapping: bool = false
+        let mapping_keys: [str; 6] = ["bin_dir", "files_dir", "scripts_dir", "bins", "files", "scripts"]
+        for i in 0..mapping_keys.len() {
+            if js_obj_get(pobj.view_of(), mapping_keys[i]) is .Some(v) && !(v is .Null) {
+                has_file_mapping = true
+                break
+            }
+        }
+        if manifest.package.kind != .Package && has_file_mapping {
+            fail manifest_err("$ctx declares bundle file-mapping fields for kind ${manifest.package.kind.as_str()}; only kind \"package\" supports bin_dir/files_dir/scripts_dir/bins/files/scripts")
+        }
+        let dedup_key = "${manifest.package.id.as_str()}@${manifest.package.version}"
+        if !seen_ids.insert(dedup_key) {
+            fail manifest_err("duplicate package (${manifest.package.id.as_str()}, ${manifest.package.version}) in bundle")
+        }
+        let _ = pkg_ids.insert(manifest.package.id.as_str())
+
+        let bin_dir = take_validated_rel_opt(mut pobj, "bin_dir", ctx)?
+        let files_dir = take_validated_rel_opt(mut pobj, "files_dir", ctx)?
+        let scripts_dir = take_validated_rel_opt(mut pobj, "scripts_dir", ctx)?
+        let bins = take_bundle_mappings(mut pobj, "bins", ctx)?
+        let files = take_bundle_mappings(mut pobj, "files", ctx)?
+        let scripts = take_bundle_mappings(mut pobj, "scripts", ctx)?
+
+        packages.push(BundlePackageEntry {
+            manifest: manifest,
+            bin_dir: bin_dir,
+            files_dir: files_dir,
+            scripts_dir: scripts_dir,
+            bins: bins,
+            files: files,
+            scripts: scripts,
+        })
+    }
+
+    let meta: Option<vaelget.manifest.VaelManifest> = match js_obj_remove(mut obj, "meta") {
+        .None | .Some(.Null) => .None,
+        .Some(meta_val) => {
+            let parsed_meta = parse_manifest_value(meta_val)?
+            if parsed_meta.package.kind != .Meta {
+                fail manifest_err("bundle.meta.package.kind must be \"meta\" (got ${parsed_meta.package.kind.as_str()})")
+            }
+            let dedup_key = "${parsed_meta.package.id.as_str()}@${parsed_meta.package.version}"
+            if !seen_ids.insert(dedup_key) {
+                fail manifest_err("duplicate package (${parsed_meta.package.id.as_str()}, ${parsed_meta.package.version}) between bundle.packages and bundle.meta")
+            }
+            .Some(parsed_meta)
+        },
+    }
+
+    if latest is .Some(ver) {
+        if pkg_ids.len() != 1 {
+            let ids: Vec<str> = []
+            for pid in pkg_ids.items_view() {
+                ids.push(pid.clone())
+            }
+            ids.sort()
+            let joined = std.text.join(ids, ", ")
+            fail manifest_err("bundle with explicit `latest` must contain a single package id (found: $joined)")
+        }
+        let matches_emitted = for entry in packages {
+            if entry.manifest.package.version == ver {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matches_emitted {
+            fail manifest_err("bundle `latest` \"$ver\" does not match any emitted manifest version in bundle.packages")
+        }
+    }
+
+    EvaluatedBundle {
+        packages: packages,
+        meta: meta,
+        latest: latest,
+    }
+}
+
+priv fn take_validated_rel_opt(mut obj: Vec<JsEntry>, key: str, ctx: str) -> Option<str> fails { vaelget.core.CoreError } {
+    match js_obj_remove(mut obj, key) {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { v }) => {
+            let _ = vaelget.core.validate_relative_path(v)?
+            .Some(v)
+        },
+        .Some(_) => fail manifest_err("$ctx.$key must be a string"),
+    }
+}
+
+priv fn take_bundle_mappings(mut obj: Vec<JsEntry>, key: str, ctx: str) -> Vec<BundleFileMapping> fails { vaelget.core.CoreError } {
+    match js_obj_remove(mut obj, key) {
+        .None | .Some(.Null) => [],
+        .Some(.Array { items }) => {
+            let out: Vec<BundleFileMapping> = []
+            for i in 0..items.len() {
+                let mctx = "$ctx.$key[$i]"
+                let .Object { entries: m_raw } = items[i] else {
+                    fail manifest_err("invalid $mctx: expected object")
+                }
+                for e in m_raw {
+                    if e.key != "src" && e.key != "dest" && e.key != "executable" {
+                        fail manifest_err("invalid $mctx: unknown field `${e.key}`")
+                    }
+                }
+                let src = match js_obj_get(m_raw.view_of(), "src") {
+                    .Some(.Str { v }) => v,
+                    _ => fail manifest_err("invalid $mctx: missing string field `src`"),
+                }
+                let _ = vaelget.core.validate_relative_path(src)?
+                let dest: Option<str> = match js_obj_get(m_raw.view_of(), "dest") {
+                    .None | .Some(.Null) => .None,
+                    .Some(.Str { v }) => {
+                        let _ = vaelget.core.validate_relative_path(v)?
+                        .Some(v)
+                    },
+                    .Some(_) => fail manifest_err("invalid $mctx: `dest` must be a string"),
+                }
+                let executable: bool = match js_obj_get(m_raw.view_of(), "executable") {
+                    .None | .Some(.Null) => false,
+                    .Some(.Bool { v }) => v,
+                    .Some(_) => fail manifest_err("invalid $mctx: `executable` must be a boolean"),
+                }
+                out.push(BundleFileMapping {
+                    src: src,
+                    dest: dest,
+                    executable: executable,
+                })
+            }
+            out
+        },
+        .Some(_) => fail manifest_err("invalid $ctx.$key: expected array"),
+    }
+}
+
+priv fn normalize_manifest_json(root: JsVal) -> JsVal fails { vaelget.core.CoreError } {
+    let .Object { entries: root_raw } = root else {
+        fail manifest_err("config root must evaluate to a JSON object")
+    }
+    let obj = root_raw.clone()
+    rename_alias(mut obj, "schemaVersion", "schema_version", "root")?
+
+    if js_obj_get(obj.view_of(), "demands") is .Some(.Object { entries: d_raw }) {
+        let demands = d_raw.clone()
+        rename_alias(mut demands, "scheduledTasks", "scheduled_tasks", "demands")?
+        rename_alias(mut demands, "killProcesses", "kill_processes", "demands")?
+        rename_alias(mut demands, "winRegistry", "win_registry", "demands")?
+        rename_alias(mut demands, "fileExtensions", "file_extensions", "demands")?
+        rename_alias(mut demands, "desktopShortcuts", "desktop_shortcuts", "demands")?
+        rename_alias(mut demands, "menuEntries", "menu_entries", "demands")?
+        rename_alias(mut demands, "scriptModules", "script_modules", "demands")?
+        if js_obj_get(demands.view_of(), "folders") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: f_raw } => {
+                        let fobj = f_raw.clone()
+                        let fctx = "demands.folders[$i]"
+                        rename_alias(mut fobj, "allowChmod", "allow_chmod", fctx)?
+                        rename_alias(mut fobj, "allowAcl", "allow_acl", fctx)?
+                        rename_alias(mut fobj, "allowExtract", "allow_extract", fctx)?
+                        next_items.push(JsVal.Object { entries: fobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut demands, "folders", JsVal.Array { items: next_items })
+        }
+        js_obj_set(mut obj, "demands", JsVal.Object { entries: demands })
+    }
+
+    if js_obj_get(obj.view_of(), "dependencies") is .Some(.Array { items }) {
+        let next_items: Vec<JsVal> = []
+        for i in 0..items.len() {
+            match items[i] {
+                .Object { entries: d_raw } => {
+                    let dobj = d_raw.clone()
+                    rename_alias(mut dobj, "versionReq", "version_req", "dependencies[$i]")?
+                    next_items.push(JsVal.Object { entries: dobj })
+                },
+                other => next_items.push(other.clone()),
+            }
+        }
+        js_obj_set(mut obj, "dependencies", JsVal.Array { items: next_items })
+    }
+
+    if js_obj_get(obj.view_of(), "sources") is .Some(.Array { items }) {
+        let next_items: Vec<JsVal> = []
+        for i in 0..items.len() {
+            match items[i] {
+                .Object { entries: s_raw } => {
+                    let sobj = s_raw.clone()
+                    let sctx = "sources[$i]"
+                    rename_alias(mut sobj, "stripComponents", "strip_components", sctx)?
+                    rename_alias(mut sobj, "verifyBin", "verify_bin", sctx)?
+                    rename_alias(mut sobj, "allowRelativeSymlinks", "allow_relative_symlinks", sctx)?
+                    next_items.push(JsVal.Object { entries: sobj })
+                },
+                other => next_items.push(other.clone()),
+            }
+        }
+        js_obj_set(mut obj, "sources", JsVal.Array { items: next_items })
+    }
+
+    if js_obj_get(obj.view_of(), "install") is .Some(.Object { entries: i_raw }) {
+        let inst = i_raw.clone()
+        rename_alias(mut inst, "uninstallScript", "uninstall_script", "install")?
+        rename_alias(mut inst, "rebootRequired", "reboot_required", "install")?
+        rename_alias(mut inst, "rebootReason", "reboot_reason", "install")?
+        rename_alias(mut inst, "copyDirs", "copy_dirs", "install")?
+        rename_alias(mut inst, "desktopIcons", "desktop_icons", "install")?
+        rename_alias(mut inst, "menuEntries", "menu_entries", "install")?
+        rename_alias(mut inst, "fileExtensions", "file_extensions", "install")?
+        rename_alias(mut inst, "manPages", "man_pages", "install")?
+        rename_alias(mut inst, "addToPath", "add_to_path", "install")?
+        rename_alias(mut inst, "extractArchives", "extract_archives", "install")?
+        rename_alias(mut inst, "scheduledTasks", "scheduled_tasks", "install")?
+        rename_alias(mut inst, "killProcesses", "kill_processes", "install")?
+        rename_alias(mut inst, "winRegistry", "win_registry", "install")?
+
+        if js_obj_get(inst.view_of(), "copy_dirs") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: c_raw } => {
+                        let cobj = c_raw.clone()
+                        rename_alias(mut cobj, "allowRelativeSymlinks", "allow_relative_symlinks", "install.copy_dirs[$i]")?
+                        next_items.push(JsVal.Object { entries: cobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "copy_dirs", JsVal.Array { items: next_items })
+        }
+
+        if js_obj_get(inst.view_of(), "menu_entries") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: m_raw } => {
+                        let mobj = m_raw.clone()
+                        rename_alias(mut mobj, "mimeTypes", "mime_types", "install.menu_entries[$i]")?
+                        next_items.push(JsVal.Object { entries: mobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "menu_entries", JsVal.Array { items: next_items })
+        }
+
+        if js_obj_get(inst.view_of(), "file_extensions") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: e_raw } => {
+                        let eobj = e_raw.clone()
+                        let ectx = "install.file_extensions[$i]"
+                        rename_alias(mut eobj, "mimeType", "mime_type", ectx)?
+                        rename_alias(mut eobj, "appName", "app_name", ectx)?
+                        next_items.push(JsVal.Object { entries: eobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "file_extensions", JsVal.Array { items: next_items })
+        }
+
+        if js_obj_get(inst.view_of(), "extract_archives") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: a_raw } => {
+                        let aobj = a_raw.clone()
+                        let actx = "install.extract_archives[$i]"
+                        rename_alias(mut aobj, "stripComponents", "strip_components", actx)?
+                        rename_alias(mut aobj, "allowRelativeSymlinks", "allow_relative_symlinks", actx)?
+                        next_items.push(JsVal.Object { entries: aobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "extract_archives", JsVal.Array { items: next_items })
+        }
+
+        if js_obj_get(inst.view_of(), "permissions") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: p_raw } => {
+                        let pobj = p_raw.clone()
+                        let pctx = "install.permissions[$i]"
+                        rename_alias(mut pobj, "unixMode", "unix_mode", pctx)?
+                        rename_alias(mut pobj, "windowsAcl", "windows_acl", pctx)?
+                        next_items.push(JsVal.Object { entries: pobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "permissions", JsVal.Array { items: next_items })
+        }
+
+        let svc_sections: [str; 2] = ["services", "scheduled_tasks"]
+        for si in 0..svc_sections.len() {
+            let section = svc_sections[si]
+            if js_obj_get(inst.view_of(), section) is .Some(.Array { items }) {
+                let next_items: Vec<JsVal> = []
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Object { entries: s_raw } => {
+                            let sobj = s_raw.clone()
+                            let sctx = "install.$section[$i]"
+                            rename_alias(mut sobj, "workingDir", "working_dir", sctx)?
+                            rename_alias(mut sobj, "startNow", "start_now", sctx)?
+                            if js_obj_get(sobj.view_of(), "trigger") is .Some(.Object { entries: t_raw }) {
+                                let tobj = t_raw.clone()
+                                rename_alias(mut tobj, "keepAlive", "keep_alive", "$sctx.trigger")?
+                                js_obj_set(mut sobj, "trigger", JsVal.Object { entries: tobj })
+                            }
+                            next_items.push(JsVal.Object { entries: sobj })
+                        },
+                        other => next_items.push(other.clone()),
+                    }
+                }
+                js_obj_set(mut inst, section, JsVal.Array { items: next_items })
+            }
+        }
+
+        if js_obj_get(inst.view_of(), "kill_processes") is .Some(.Array { items }) {
+            let next_items: Vec<JsVal> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Object { entries: k_raw } => {
+                        let kobj = k_raw.clone()
+                        rename_alias(mut kobj, "gracefulTimeoutMs", "graceful_timeout_ms", "install.kill_processes[$i]")?
+                        next_items.push(JsVal.Object { entries: kobj })
+                    },
+                    other => next_items.push(other.clone()),
+                }
+            }
+            js_obj_set(mut inst, "kill_processes", JsVal.Array { items: next_items })
+        }
+
+        js_obj_set(mut obj, "install", JsVal.Object { entries: inst })
+    }
+
+    JsVal.Object { entries: obj }
+}

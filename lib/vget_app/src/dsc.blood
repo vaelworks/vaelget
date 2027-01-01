@@ -1,0 +1,1714 @@
+namespace vaelget.vget_app;
+
+/// Resolves a `TargetTriple` from `--target`, `--os`, `--arch`, and `--abi`.
+pub fn resolve_target(opts: CliOptions) -> vaelget.core.TargetTriple fails { vaelget.core.CoreError } {
+    let triple = vaelget.core.TargetTriple.current()
+    if opts.target is .Some(raw) {
+        let parts = raw.trim().split("-")
+        if parts.len() < 2 || parts.len() > 3 {
+            fail vaelget.core.CoreError.InvalidIdentity {
+                message: "invalid --target '$raw' (expected <os>-<arch> or <os>-<arch>-<abi>)",
+            }
+        }
+        let parsed_os = vaelget.core.TargetOs.parse(parts[0])?
+        let parsed_arch = vaelget.core.TargetArch.parse(parts[1])?
+        let parsed_abi: Option<str> = if parts.len() == 3 { .Some(parts[2].clone()) } else { .None }
+        triple = vaelget.core.TargetTriple.new(parsed_os, parsed_arch, parsed_abi)?
+    }
+    if opts.os is .Some(o) {
+        let parsed_os = vaelget.core.TargetOs.parse(o)?
+        if parsed_os != vaelget.core.TargetOs.current() {
+            triple.abi = .None
+        }
+        triple.os = parsed_os
+    }
+    if opts.arch is .Some(a) {
+        triple.arch = vaelget.core.TargetArch.parse(a)?
+    }
+    if opts.abi is .Some(raw_abi) {
+        triple = vaelget.core.TargetTriple.new(triple.os, triple.arch, .Some(raw_abi.clone()))?
+    }
+    triple
+}
+
+/// Resolves effective install scope from `--scope` and `--project`.
+pub fn effective_scope(opts: CliOptions) -> vaelget.core.InstallScope {
+    match opts.scope {
+        .Some(sc) => sc,
+        .None => {
+            if opts.project.is_some() { .Project } else { .User }
+        },
+    }
+}
+
+/// Resolves the active config file path for `opts`, `scope`, and `project`.
+pub fn active_config_path(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    match opts.config {
+        .Some(p) => p.clone(),
+        .None => {
+            let bases = vaelget.config.PlatformEnvBases.from_env()
+            vaelget.config.PlatformRoots.vaelget_config_path_with_project(
+                scope,
+                vaelget.core.TargetOs.current(),
+                bases,
+                opts.root,
+                project,
+            )?
+        },
+    }
+}
+
+/// Loads the active `VaelgetConfig`.
+pub fn active_config(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) -> vaelget.config.VaelgetConfig needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let path = active_config_path(opts, scope, project)?
+    if !is_file(path) && opts.config.is_none() {
+        return vaelget.config.VaelgetConfig.default()
+    }
+    vaelget.config.load_vaelget_config(path)?
+}
+
+/// Resolves the SQLite state database path for `scope`.
+pub fn resolve_state_db_path(
+    scope: vaelget.core.InstallScope,
+    bases: vaelget.config.PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    vaelget.config.PlatformRoots.vaelget_state_db_path_with_project(
+        scope,
+        vaelget.core.TargetOs.current(),
+        bases,
+        sandbox_root,
+        project_root,
+    )?
+}
+
+/// Opens a writable state database, creating parent directories if needed.
+pub fn open_writable_store(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) -> vaelget.state.StateStore needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let db_path = resolve_state_db_path(scope, bases, opts.root, project)?
+    ensure_parent_dir(db_path)?
+    vaelget.state.StateStore.open(db_path)?
+}
+
+/// Opens a read-only state store if present, otherwise an in-memory store.
+pub fn open_command_store(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) -> vaelget.state.StateStore needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let db_path = resolve_state_db_path(scope, bases, opts.root, project)?
+    if is_file(db_path) {
+        vaelget.state.StateStore.open_read_only(db_path)?
+    } else {
+        vaelget.state.StateStore.open_in_memory()?
+    }
+}
+
+priv fn format_ext(fmt: vaelget.manifest.ManifestFormat) -> str {
+    match fmt {
+        .Toml => "toml",
+        .Yaml => "yaml",
+        .Json => "json",
+    }
+}
+
+priv fn dsc_action_name(action: vaelget.installer.DscStepAction) -> str {
+    match action {
+        .Install => "install",
+        .Upgrade => "upgrade",
+        .Remove => "remove",
+        .AlreadyConverged => "already_converged",
+        .SkipOsMismatch => "skip_os_mismatch",
+    }
+}
+
+priv fn dsc_action_storage_name(action: vaelget.installer.DscStepAction) -> str {
+    match action {
+        .Install => "install",
+        .Upgrade => "upgrade",
+        .Remove => "remove",
+        .AlreadyConverged => "alreadyconverged",
+        .SkipOsMismatch => "skiposmismatch",
+    }
+}
+
+priv fn dsc_step_from_planned(
+    run_id: str,
+    step: vaelget.installer.DscPlannedStep,
+    status: vaelget.state.DscStepStatus,
+    detail: Option<str>,
+    reboot_triggered: bool,
+    now: str,
+) -> vaelget.state.DscStepRecord {
+    vaelget.state.DscStepRecord {
+        run_id: run_id.clone(),
+        seq: step.seq.to_i64(),
+        step_id: step.id.as_str(),
+        scope: step.scope.as_str(),
+        ensure: step.ensure.as_str(),
+        status: status,
+        action: dsc_action_storage_name(step.action),
+        detail: detail.clone(),
+        reboot_triggered: reboot_triggered,
+        updated_at: now.clone(),
+        target_version: step.target_version.clone(),
+    }
+}
+
+priv fn resolve_config_entry(source: Option<str>) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let target = source ?? "."
+    if is_dir(target) {
+        let .Some(found) = vaelget.script.find_config_script_in_dir(target) else {
+            fail vaelget.core.CoreError.Manifest {
+                message: "no vpkg.vts, vpkg.ts, vpkg.mts, vpkg.vjs, vpkg.js, vpkg.mjs, vpkg.vsh, or vpkg.vash found in $target",
+            }
+        }
+        return found
+    }
+    if is_file(target) {
+        if vaelget.script.is_config_script_path(target) {
+            return target.clone()
+        }
+        fail vaelget.core.CoreError.Manifest {
+            message: "$target is not a supported config script (.vsh/.vash/.vts/.ts/.mts/.vjs/.js/.mjs)",
+        }
+    }
+    fail vaelget.core.CoreError.Manifest {
+        message: "config source does not exist: $target",
+    }
+}
+
+priv fn load_manifest_from_path(
+    path: str,
+) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if vaelget.script.is_config_script_path(path) {
+        let eval = vaelget.script.eval_config_output_file(
+            path,
+            std.OrderedMap.new(),
+            vaelget.script.ScriptOptions.default(),
+        )?
+        match eval.kind {
+            .Single { manifest } => manifest,
+            .MachineProfile { .. } => fail vaelget.core.CoreError.Manifest {
+                message: "machine profiles require `vget apply`",
+            },
+            .Bundle { .. } => fail vaelget.core.CoreError.Manifest {
+                message: "expected a single package, found a bundle",
+            },
+        }
+    } else {
+        let raw = read_text_bounded(path, MAX_CONFIG_FILE_BYTES)?
+        let fmt = vaelget.manifest.ManifestFormat.from_path(path)?
+        if (try vaelget.manifest.MachineProfile.parse(raw, fmt)).is_ok() {
+            fail vaelget.core.CoreError.Manifest {
+                message: "machine profiles require `vget apply`",
+            }
+        }
+        vaelget.manifest.VaelManifest.parse(raw, fmt)?
+    }
+}
+
+priv fn make_parse_options(
+    path: str,
+    scope: vaelget.core.InstallScope,
+    section: Option<str>,
+) -> vaelget.manifest.MachineParseOptions {
+    let parse_opts = vaelget.manifest.MachineParseOptions.default().with_default_scope(scope)
+    if section is .Some(sec) {
+        parse_opts = parse_opts.with_section(sec)
+    }
+    if path_file_stem(path) is .Some(stem) {
+        parse_opts = parse_opts.with_fallback_id(stem)
+    }
+    parse_opts
+}
+
+/// Loads a `MachineProfile` from a static manifest or config script, optionally extracting `section`.
+pub fn load_machine_profile(
+    path: str,
+    vars: std.OrderedMap<str, str>,
+    scope: vaelget.core.InstallScope,
+    section: Option<str>,
+) -> vaelget.manifest.MachineProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let parse_opts = make_parse_options(path, scope, section)
+    if vaelget.script.is_config_script_path(path) {
+        return vaelget.script.eval_machine_section_file(
+            path,
+            vars,
+            parse_opts,
+            vaelget.script.ScriptOptions.default(),
+        )?
+    }
+    let raw = read_text_bounded(path, MAX_CONFIG_FILE_BYTES)?
+    let fmt = vaelget.manifest.ManifestFormat.from_path(path)?
+    vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts)?
+}
+
+/// Attempts to parse `path` as a `MachineProfile` when `--section` is given or the file is a profile.
+pub fn try_load_machine_profile(
+    path: str,
+    vars: std.OrderedMap<str, str>,
+    scope: vaelget.core.InstallScope,
+    section: Option<str>,
+) -> Option<vaelget.manifest.MachineProfile> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if section.is_some() {
+        return .Some(load_machine_profile(path, vars, scope, section)?)
+    }
+    if !is_file(path) {
+        return .None
+    }
+    if vaelget.config.is_vaelenv_filename(path) {
+        return .Some(load_machine_profile(path, vars, scope, .Some("packages"))?)
+    }
+    if vaelget.script.is_config_script_path(path) {
+        let eval = vaelget.script.eval_config_output_file(
+            path,
+            vars,
+            vaelget.script.ScriptOptions.default(),
+        )?
+        match eval.kind {
+            .MachineProfile { profile } => return .Some(profile),
+            _ => return .None,
+        }
+    }
+    let ext = path_ext_lower(path)
+    if ext == "vpkg" {
+        return .None
+    }
+    let fmt = vaelget.manifest.ManifestFormat.from_path(path) catch {
+        _ => return .None,
+    }
+    let raw = read_text_bounded(path, MAX_CONFIG_FILE_BYTES) catch {
+        _ => return .None,
+    }
+    let parse_opts = make_parse_options(path, scope, .None)
+    match try vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts) {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+priv fn check_rendered_file(
+    path: str,
+    expected: str,
+    cfg_path: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let existing = read_text_bounded(path, MAX_CONFIG_FILE_BYTES) catch {
+        err => fail vaelget.core.CoreError.Manifest {
+            message: "cannot check $path (run `vget render --write` or `--out-dir` first): ${err.display()}",
+        },
+    }
+    if existing != expected {
+        fail vaelget.core.CoreError.Manifest {
+            message: "$path is out of date with $cfg_path (re-run `vget render`)",
+        }
+    }
+}
+
+priv fn render_machine_profile(
+    profile: vaelget.manifest.MachineProfile,
+    out_fmt: vaelget.manifest.ManifestFormat,
+    output: Option<str>,
+    out_dir: Option<str>,
+    write: bool,
+    check: bool,
+    json_mode: bool,
+    cfg_path: str,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let ext = format_ext(out_fmt)
+    let base_dir = dirname_or_dot(cfg_path)
+    let rendered = match out_fmt {
+        .Toml => profile.to_toml_string()?,
+        .Yaml => profile.to_yaml_string()?,
+        .Json => profile.to_json_string()?,
+    }
+    let dest: Option<str> = match output {
+        .Some(p) => .Some(p.clone()),
+        .None => match out_dir {
+            .Some(d) => .Some(std.path.join(d, "machine.$ext")),
+            .None => if write || check { .Some(std.path.join(base_dir, "machine.$ext")) } else { .None },
+        },
+    }
+    if check {
+        let .Some(path) = dest else {
+            fail vaelget.core.CoreError.Manifest { message: "check requires destination path" }
+        }
+        check_rendered_file(path, rendered, cfg_path)?
+        if json_mode {
+            print_line(pretty_json("{\"status\":\"up_to_date\",\"target\":${json_quote(path)}}"))
+        } else {
+            print_line("up-to-date: $path")
+        }
+    } else if dest is .Some(path) {
+        ensure_parent_dir(path)?
+        std.sys.Fs.write(path, std.bytes.of_str(rendered)) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if json_mode {
+            print_line(pretty_json("{\"output\":${json_quote(path)},\"profile_id\":${json_quote(profile.machine.id.as_str())}}"))
+        } else {
+            print_line("rendered machine profile ${profile.machine.id.as_str()} -> $path")
+        }
+    } else if json_mode {
+        let j = profile.to_json_string()?
+        print_line(j)
+    } else {
+        CliOutput.write_stdout(rendered)
+        if !rendered.ends_with("\n") {
+            CliOutput.write_stdout("\n")
+        }
+    }
+}
+
+/// Handles `vget render`.
+pub fn handle_render(
+    source: Option<str>,
+    format: Option<RenderFormatArg>,
+    output: Option<str>,
+    out_dir: Option<str>,
+    write: bool,
+    check: bool,
+    raw_vars: [str],
+    json_mode: bool,
+    section: Option<str>,
+    scope: vaelget.core.InstallScope,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if output.is_some() && (write || out_dir.is_some()) {
+        fail vaelget.core.CoreError.Manifest {
+            message: "`--output` cannot be combined with `--write` or `--out-dir`",
+        }
+    }
+    if write && out_dir.is_some() {
+        fail vaelget.core.CoreError.Manifest {
+            message: "pass either `--write` or `--out-dir <dir>`, not both",
+        }
+    }
+    let vars = parse_var_pairs(raw_vars)?
+    let out_fmt_default = if json_mode { vaelget.manifest.ManifestFormat.Json } else { vaelget.manifest.ManifestFormat.Toml }
+    let src_is_static_file = match source {
+        .Some(s) => is_file(s) && !vaelget.script.is_config_script_path(s),
+        .None => false,
+    }
+    if section.is_some() || src_is_static_file {
+        if source is .Some(src) {
+            if is_file(src) {
+                let parse_opts = make_parse_options(src, scope, section)
+                let profile = if section.is_some() {
+                    if vaelget.script.is_config_script_path(src) {
+                        vaelget.script.eval_machine_section_file(
+                            src,
+                            vars,
+                            parse_opts,
+                            vaelget.script.ScriptOptions.default(),
+                        )?
+                    } else {
+                        let raw = read_text_bounded(src, MAX_CONFIG_FILE_BYTES)?
+                        let fmt = vaelget.manifest.ManifestFormat.from_path(src)?
+                        vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts)?
+                    }
+                } else {
+                    let raw = read_text_bounded(src, MAX_CONFIG_FILE_BYTES)?
+                    let fmt = vaelget.manifest.ManifestFormat.from_path(src)?
+                    vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts) catch {
+                        _ => fail vaelget.core.CoreError.Manifest {
+                            message: "$src is not a supported config script (.vsh/.vash/.vts/.ts/.mts/.vjs/.js/.mjs)",
+                        },
+                    }
+                }
+                let out_fmt: vaelget.manifest.ManifestFormat = match format {
+                    .Some(explicit) => explicit.to_manifest_format(),
+                    .None => match output {
+                        .Some(p) => vaelget.manifest.ManifestFormat.from_path(p)?,
+                        .None => if json_mode { .Json } else { .Toml },
+                    },
+                }
+                render_machine_profile(profile, out_fmt, output, out_dir, write, check, json_mode, src)?
+                return
+            }
+        }
+        if section.is_some() {
+            let cfg_path = resolve_config_entry(source)?
+            let parse_opts = make_parse_options(cfg_path, scope, section)
+            let profile = vaelget.script.eval_machine_section_file(
+                cfg_path,
+                vars,
+                parse_opts,
+                vaelget.script.ScriptOptions.default(),
+            )?
+            let out_fmt: vaelget.manifest.ManifestFormat = match format {
+                .Some(explicit) => explicit.to_manifest_format(),
+                .None => match output {
+                    .Some(p) => vaelget.manifest.ManifestFormat.from_path(p)?,
+                    .None => if json_mode { .Json } else { .Toml },
+                },
+            }
+            render_machine_profile(profile, out_fmt, output, out_dir, write, check, json_mode, cfg_path)?
+            return
+        }
+    }
+    let _ = out_fmt_default
+    let cfg_path = resolve_config_entry(source)?
+    let eval = vaelget.script.eval_config_output_file(
+        cfg_path,
+        vars,
+        vaelget.script.ScriptOptions.default(),
+    )?
+    let out_fmt: vaelget.manifest.ManifestFormat = match format {
+        .Some(explicit) => explicit.to_manifest_format(),
+        .None => match output {
+            .Some(p) => vaelget.manifest.ManifestFormat.from_path(p)?,
+            .None => if json_mode { .Json } else { .Toml },
+        },
+    }
+    let ext = format_ext(out_fmt)
+    let base_dir = dirname_or_dot(cfg_path)
+    match eval.kind {
+        .MachineProfile { profile } => {
+            render_machine_profile(profile, out_fmt, output, out_dir, write, check, json_mode, cfg_path)?
+        },
+        .Single { manifest } => {
+            let rendered = manifest.to_format_string(out_fmt)?
+            let dest: Option<str> = match output {
+                .Some(p) => .Some(p.clone()),
+                .None => match out_dir {
+                    .Some(d) => .Some(std.path.join(d, "${manifest.package.id.file_slug()}-${manifest.package.version}.$ext")),
+                    .None => if write || check { .Some(std.path.join(base_dir, "vpkg.$ext")) } else { .None },
+                },
+            }
+            if check {
+                let .Some(path) = dest else {
+                    fail vaelget.core.CoreError.Manifest { message: "check requires destination path" }
+                }
+                check_rendered_file(path, rendered, cfg_path)?
+                if json_mode {
+                    print_line(pretty_json("{\"status\":\"up_to_date\",\"source\":${json_quote(cfg_path)},\"target\":${json_quote(path)}}"))
+                } else {
+                    print_line("up-to-date: $path")
+                }
+                return
+            }
+            if dest is .Some(path) {
+                ensure_parent_dir(path)?
+                std.sys.Fs.write(path, std.bytes.of_str(rendered)) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                if json_mode {
+                    print_line(pretty_json("{\"source\":${json_quote(cfg_path)},\"output\":${json_quote(path)},\"package_id\":${json_quote(manifest.package.id.as_str())},\"version\":${json_quote(manifest.package.version)}}"))
+                } else {
+                    print_line("rendered ${manifest.package.id.as_str()} ${manifest.package.version} -> $path")
+                }
+            } else if json_mode {
+                print_line(manifest.to_json_string()?)
+            } else {
+                CliOutput.write_stdout(rendered)
+                if !rendered.ends_with("\n") {
+                    CliOutput.write_stdout("\n")
+                }
+            }
+        },
+        .Bundle { bundle } => {
+            if output.is_some() {
+                fail vaelget.core.CoreError.Manifest {
+                    message: "`--output <file>` cannot be used for a multi-package bundle; use `--out-dir <dir>` or `--write`",
+                }
+            }
+            let target_dir: Option<str> = match out_dir {
+                .Some(d) => .Some(d.clone()),
+                .None => if write || check { .Some(base_dir) } else { .None },
+            }
+            let entries: Vec<(str, vaelget.manifest.VaelManifest)> = []
+            for pkg in bundle.packages {
+                let fname = "${pkg.manifest.package.id.file_slug()}-${pkg.manifest.package.version}.$ext"
+                entries.push((fname, pkg.manifest.clone()))
+            }
+            if bundle.meta is .Some(meta) {
+                let fname = "${meta.package.id.file_slug()}-${meta.package.version}.$ext"
+                entries.push((fname, meta.clone()))
+            }
+            if check {
+                let .Some(dir) = target_dir else {
+                    fail vaelget.core.CoreError.Manifest { message: "check requires target directory" }
+                }
+                let checked: Vec<str> = []
+                for pair in entries {
+                    let path = std.path.join(dir, pair.0)
+                    let rendered = pair.1.to_format_string(out_fmt)?
+                    check_rendered_file(path, rendered, cfg_path)?
+                    checked.push(path)
+                }
+                if json_mode {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("status", "up_to_date")
+                    w.field_str("source", cfg_path)
+                    w.key("targets")
+                    w.begin_array()
+                    for c in checked { w.str(c) }
+                    w.end_array()
+                    w.end_object()
+                    print_line(pretty_json(w.finish()))
+                } else {
+                    print_line("up-to-date: ${checked.len()} manifest(s)")
+                }
+                return
+            }
+            if target_dir is .Some(dir) {
+                std.sys.Fs.make_dir_all(dir) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("source", cfg_path)
+                w.key("outputs")
+                w.begin_array()
+                for pair in entries {
+                    let path = std.path.join(dir, pair.0)
+                    let rendered = pair.1.to_format_string(out_fmt)?
+                    std.sys.Fs.write(path, std.bytes.of_str(rendered)) catch {
+                        err => fail vaelget.core.io_error(err),
+                    }
+                    if json_mode {
+                        w.begin_object()
+                        w.field_str("package_id", pair.1.package.id.as_str())
+                        w.field_str("version", pair.1.package.version)
+                        w.field_str("kind", pair.1.package.kind.as_str())
+                        w.field_str("output", path)
+                        w.end_object()
+                    } else {
+                        print_line("rendered ${pair.1.package.id.as_str()} ${pair.1.package.version} (${pair.1.package.kind.as_str()}) -> $path")
+                    }
+                }
+                w.end_array()
+                w.end_object()
+                if json_mode {
+                    print_line(pretty_json(w.finish()))
+                }
+            } else if json_mode {
+                let pkg_objs: Vec<str> = []
+                for pkg in bundle.packages {
+                    pkg_objs.push(pkg.manifest.to_json_string()?)
+                }
+                let meta_json = match bundle.meta {
+                    .Some(m) => m.to_json_string()?,
+                    .None => "null",
+                }
+                print_line(pretty_json("{\"packages\":[${std.text.join(pkg_objs, ",")}],\"meta\":$meta_json}"))
+            } else {
+                let idx: u64 = 0
+                for pair in entries {
+                    if idx > 0 {
+                        CliOutput.write_stdout("\n")
+                    }
+                    print_line("# --- ${pair.0} ---")
+                    let rendered = pair.1.to_format_string(out_fmt)?
+                    CliOutput.write_stdout(rendered)
+                    if !rendered.ends_with("\n") {
+                        CliOutput.write_stdout("\n")
+                    }
+                    idx += 1
+                }
+            }
+        },
+    }
+}
+
+priv fn print_valid_machine(
+    profile: vaelget.manifest.MachineProfile,
+    json_mode: bool,
+) needs { CliOutput } fails { vaelget.core.CoreError } {
+    if json_mode {
+        print_line(profile.to_json_string()?)
+    } else {
+        print_line("valid machine profile ${profile.machine.id.as_str()} (${profile.packages.len()} packages)")
+    }
+}
+
+priv fn print_valid_single(
+    manifest: vaelget.manifest.VaelManifest,
+    json_mode: bool,
+) needs { CliOutput } fails { vaelget.core.CoreError } {
+    manifest.validate()?
+    if json_mode {
+        print_line(manifest.to_json_string()?)
+    } else {
+        print_line("valid ${manifest.package.kind.as_str()} manifest ${manifest.package.id.as_str()} ${manifest.package.version}")
+    }
+}
+
+priv fn print_valid_bundle(
+    bundle: vaelget.script.EvaluatedBundle,
+    json_mode: bool,
+) needs { CliOutput } fails { vaelget.core.CoreError } {
+    for entry in bundle.packages {
+        entry.manifest.validate()?
+    }
+    if bundle.meta is .Some(m) {
+        m.validate()?
+    }
+    if bundle.latest is .Some(latest) {
+        let ids: Set<str> = Set.new()
+        let found = false
+        for entry in bundle.packages {
+            let _ = ids.insert(entry.manifest.package.id.as_str())
+            if entry.manifest.package.version == latest {
+                found = true
+            }
+        }
+        if ids.len() != 1 {
+            fail vaelget.core.CoreError.Manifest {
+                message: "bundle with explicit `latest` must contain a single package id",
+            }
+        }
+        if !found {
+            fail vaelget.core.CoreError.Manifest {
+                message: "bundle `latest` version '$latest' is not present in packages",
+            }
+        }
+    }
+    if json_mode {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("valid", true)
+        w.field_u64("packages", bundle.packages.len())
+        w.field_bool("has_meta", bundle.meta.is_some())
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("valid bundle (${bundle.packages.len()} packages)")
+    }
+}
+
+/// Handles `vget validate`.
+pub fn handle_validate(
+    target_path: str,
+    json_mode: bool,
+    scope: vaelget.core.InstallScope,
+    section: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let eff_section: Option<str> = match section {
+        .Some(s) => .Some(s.clone()),
+        .None => if vaelget.config.is_vaelenv_filename(target_path) { .Some("packages") } else { .None },
+    }
+    if eff_section is .Some(sec) {
+        let parse_opts = make_parse_options(target_path, scope, .Some(sec))
+        let profile = if is_dir(target_path) {
+            match vaelget.script.find_config_script_in_dir(target_path) {
+                .Some(cfg) => vaelget.script.eval_machine_section_file(
+                    cfg,
+                    std.OrderedMap.new(),
+                    parse_opts,
+                    vaelget.script.ScriptOptions.default(),
+                )?,
+                .None => {
+                    let manifest_path = std.path.join(target_path, "vpkg.toml")
+                    let raw = read_text_bounded(manifest_path, MAX_CONFIG_FILE_BYTES)?
+                    let fmt = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+                    vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts)?
+                },
+            }
+        } else if vaelget.script.is_config_script_path(target_path) {
+            vaelget.script.eval_machine_section_file(
+                target_path,
+                std.OrderedMap.new(),
+                parse_opts,
+                vaelget.script.ScriptOptions.default(),
+            )?
+        } else {
+            let raw = read_text_bounded(target_path, MAX_CONFIG_FILE_BYTES)?
+            let fmt = vaelget.manifest.ManifestFormat.from_path(target_path)?
+            vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts)?
+        }
+        print_valid_machine(profile, json_mode)?
+        return
+    }
+    let config_script: Option<str> = if is_dir(target_path) {
+        if is_file(std.path.join(target_path, "vpkg.toml")) {
+            .None
+        } else {
+            vaelget.script.find_config_script_in_dir(target_path)
+        }
+    } else if vaelget.script.is_config_script_path(target_path) {
+        .Some(target_path.clone())
+    } else {
+        .None
+    }
+    if config_script is .Some(cfg_path) {
+        let eval = vaelget.script.eval_config_output_file(
+            cfg_path,
+            std.OrderedMap.new(),
+            vaelget.script.ScriptOptions.default(),
+        )?
+        match eval.kind {
+            .MachineProfile { profile } => print_valid_machine(profile, json_mode)?,
+            .Single { manifest } => print_valid_single(manifest, json_mode)?,
+            .Bundle { bundle } => print_valid_bundle(bundle, json_mode)?,
+        }
+        return
+    }
+    let manifest_path = if is_dir(target_path) {
+        std.path.join(target_path, "vpkg.toml")
+    } else {
+        target_path.clone()
+    }
+    let raw = read_text_bounded(manifest_path, MAX_CONFIG_FILE_BYTES)?
+    let fmt = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+    let parse_opts = make_parse_options(manifest_path, scope, .None)
+    if (try vaelget.manifest.MachineProfile.parse_section(raw, fmt, parse_opts)) is .Ok(profile) {
+        print_valid_machine(profile, json_mode)?
+        return
+    }
+    let parsed = load_manifest_from_path(manifest_path)?
+    print_valid_single(parsed, json_mode)?
+}
+
+priv fn step_matches_target(
+    spec: vaelget.manifest.DesiredPackageSpec,
+    target: vaelget.core.TargetTriple,
+) -> bool {
+    if spec.os is .Some(oses) {
+        let matched = false
+        for os in oses {
+            if os.matches(target.os) { matched = true }
+        }
+        if !matched {
+            return false
+        }
+    }
+    if spec.arch is .Some(arches) {
+        let matched = false
+        for arch in arches {
+            if arch.matches(target.arch) { matched = true }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn spec_vpkg_id(spec: vaelget.manifest.DesiredPackageSpec) -> vaelget.core.PackageId {
+    match spec.source {
+        .Vpkg { package, .. } => package.clone() ?? spec.id.clone(),
+        .Ospm { .. } => spec.id.clone(),
+    }
+}
+
+priv fn version_matches_spec(current: str, desired: Option<str>) -> bool {
+    let .Some(req_str) = desired else {
+        return true
+    }
+    let trimmed = req_str.trim()
+    if trimmed.is_empty() || trimmed == "*" || trimmed == "latest" {
+        return true
+    }
+    if current == trimmed {
+        return true
+    }
+    if (try semver.Version.parse(current)) is .Ok(cur_ver) {
+        if (try semver.Version.parse(trimmed)) is .Ok(exact) {
+            return cur_ver == exact
+        }
+        if (try semver.VersionReq.parse(trimmed)) is .Ok(req) {
+            return req.matches(cur_ver)
+        }
+    }
+    false
+}
+
+/// Computes a dependency-ordered `DscPlan` against the current `StateStore`.
+pub fn build_dsc_plan(
+    profile: vaelget.manifest.MachineProfile,
+    target: vaelget.core.TargetTriple,
+    mut store: vaelget.state.StateStore,
+) -> vaelget.installer.DscPlan needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let profile_json = profile.to_json_string()?
+    let sha = vaelget.core.sha256_hex(std.bytes.of_str(profile_json).view_of())
+    let ordered = profile.ordered_packages()?
+    let steps: Vec<vaelget.installer.DscPlannedStep> = []
+    let seq: u64 = 0
+    for spec in ordered {
+        let step_scope = spec.effective_scope(profile.defaults.scope)?
+        if !step_matches_target(spec, target) {
+            steps.push(vaelget.installer.DscPlannedStep {
+                seq: seq,
+                id: spec.id.clone(),
+                scope: step_scope,
+                ensure: spec.ensure,
+                action: .SkipOsMismatch,
+                current_version: .None,
+                target_version: spec.version.clone(),
+                reboot_behavior: spec.reboot,
+                reason: .Some("does not match target ${target.to_str()}"),
+            })
+            seq += 1
+            continue
+        }
+        let current_ver: Option<str> = match spec.source {
+            .Vpkg { .. } => {
+                let pkg_id = spec_vpkg_id(spec)
+                if spec.side_by_side {
+                    if spec.version is .Some(v) {
+                        match store.get_version(pkg_id, v, step_scope)? {
+                            .Some(rec) => .Some(rec.version),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    match store.get_installed(pkg_id, step_scope)? {
+                        .Some(rec) => .Some(rec.version),
+                        .None => .None,
+                    }
+                }
+            },
+            .Ospm { .. } => .None,
+        }
+        let action: vaelget.installer.DscStepAction = match spec.ensure {
+            .Absent => {
+                if current_ver.is_some() { .Remove } else { .AlreadyConverged }
+            },
+            .Present => {
+                match current_ver {
+                    .Some(cur) => {
+                        if version_matches_spec(cur, spec.version) {
+                            .AlreadyConverged
+                        } else {
+                            .Upgrade
+                        }
+                    },
+                    .None => .Install,
+                }
+            },
+            .Latest => {
+                match current_ver {
+                    .Some(_) => .Upgrade,
+                    .None => .Install,
+                }
+            },
+        }
+        steps.push(vaelget.installer.DscPlannedStep {
+            seq: seq,
+            id: spec.id.clone(),
+            scope: step_scope,
+            ensure: spec.ensure,
+            action: action,
+            current_version: current_ver,
+            target_version: spec.version.clone(),
+            reboot_behavior: spec.reboot,
+            reason: spec.reboot_reason.clone(),
+        })
+        seq += 1
+    }
+    vaelget.installer.DscPlan {
+        profile_id: profile.machine.id.clone(),
+        profile_sha256: sha,
+        target_triple: target.to_str(),
+        steps: steps,
+    }
+}
+
+/// Prints a `DscPlan` in human-readable tabular form or JSON.
+pub fn print_dsc_plan(plan: vaelget.installer.DscPlan, json_mode: bool) needs { CliOutput } {
+    if json_mode {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("profile_id", plan.profile_id.as_str())
+        w.field_str("profile_sha256", plan.profile_sha256)
+        w.field_str("target_triple", plan.target_triple)
+        w.key("steps")
+        w.begin_array()
+        for step in plan.steps {
+            w.begin_object()
+            w.field_u64("seq", step.seq)
+            w.field_str("id", step.id.as_str())
+            w.field_str("scope", step.scope.as_str())
+            w.field_str("ensure", step.ensure.as_str())
+            w.field_str("action", dsc_action_name(step.action))
+            match step.current_version {
+                .Some(v) => w.field_str("current_version", v),
+                .None => w.field_null("current_version"),
+            }
+            match step.target_version {
+                .Some(v) => w.field_str("target_version", v),
+                .None => w.field_null("target_version"),
+            }
+            w.field_str("reboot_behavior", step.reboot_behavior.as_str())
+            match step.reason {
+                .Some(r) => w.field_str("reason", r),
+                .None => w.field_null("reason"),
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("Plan for ${plan.profile_id.as_str()}")
+        print_line("STEP\tSCOPE\tACTION\tCURRENT\tTARGET")
+        for step in plan.steps {
+            let cur = step.current_version ?? "-"
+            let tgt = step.target_version ?? "-"
+            print_line("${step.id.as_str()}\t${step.scope.as_str()}\t${dsc_action_name(step.action)}\t$cur\t$tgt")
+        }
+    }
+}
+
+priv fn find_spec_by_id(
+    profile: vaelget.manifest.MachineProfile,
+    id: vaelget.core.PackageId,
+) -> Option<vaelget.manifest.DesiredPackageSpec> {
+    for s in profile.packages {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_dsc_profile_path(
+    opts: CliOptions,
+    profile_arg: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if profile_arg is .Some(p) {
+        return abs_path(p)
+    }
+    let start = match opts.project {
+        .Some(p) => abs_path(p),
+        .None => abs_path("."),
+    }
+    let .Some(found) = vaelget.config.discover_vaelenv_file(start) else {
+        fail vaelget.core.CoreError.Installer {
+            message: "provide a machine profile path (no vaelenv.vts/.ts/.vsh/.vash/.toml/.yaml/.yml found)",
+        }
+    }
+    found
+}
+
+priv fn lock_dsc_checkpoints(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) -> std.sys.Fs.Lock needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let db_path = resolve_state_db_path(scope, bases, opts.root, project)?
+    ensure_parent_dir(db_path)?
+    let lock_file = "$db_path.dsc.lock"
+    std.sys.Fs.lock_path(lock_file, .Exclusive) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn dsc_now_timestamp() -> str needs { std.sys.Clock } {
+    vaelget.core.now_epoch_string()
+}
+
+/// Shows status for a saved DSC convergence run without creating a new database.
+pub fn show_dsc_status(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    run_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_command_store(opts, scope, project)?
+    let res = try {
+        match run_id {
+            .Some(id) => store.get_dsc_run(id)?,
+            .None => store.latest_dsc_run(.None)?,
+        }
+    }
+    vaelget.state.StateStore.close(move store)
+    let .Some(pair) = res? else {
+        fail vaelget.core.CoreError.Installer { message: "DSC run not found" }
+    }
+    let run = pair.0
+    let steps = pair.1
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("run_id", run.run_id)
+        w.field_str("profile_id", run.profile_id)
+        w.field_str("profile_sha256", run.profile_sha256)
+        w.field_str("status", run.status.as_str())
+        w.field_str("reboot_policy", run.reboot_policy)
+        w.field_str("target_triple", run.target_triple)
+        match run.profile_path {
+            .Some(p) => w.field_str("profile_path", p),
+            .None => w.field_null("profile_path"),
+        }
+        match run.profile_section {
+            .Some(s) => w.field_str("profile_section", s),
+            .None => w.field_null("profile_section"),
+        }
+        match run.reboot_reason {
+            .Some(r) => w.field_str("reboot_reason", r),
+            .None => w.field_null("reboot_reason"),
+        }
+        w.field_str("started_at", run.started_at)
+        w.field_str("updated_at", run.updated_at)
+        w.key("steps")
+        w.begin_array()
+        for step in steps {
+            w.begin_object()
+            w.field_i64("seq", step.seq)
+            w.field_str("step_id", step.step_id)
+            w.field_str("scope", step.scope)
+            w.field_str("ensure", step.ensure)
+            w.field_str("action", step.action)
+            w.field_str("status", step.status.as_str())
+            w.field_bool("reboot_triggered", step.reboot_triggered)
+            match step.detail {
+                .Some(d) => w.field_str("detail", d),
+                .None => w.field_null("detail"),
+            }
+            match step.target_version {
+                .Some(v) => w.field_str("target_version", v),
+                .None => w.field_null("target_version"),
+            }
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("Run ${run.run_id}: ${run.status.as_str()}")
+        print_line("STEP\tSCOPE\tACTION\tSTATUS")
+        for step in steps {
+            print_line("${step.step_id}\t${step.scope}\t${step.action}\t${step.status.as_str()}")
+        }
+    }
+}
+
+priv fn load_resume_run(
+    mut store: vaelget.state.StateStore,
+    run_id: Option<str>,
+) -> vaelget.state.DscRunRecord needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if run_id is .Some(id) {
+        let .Some(pair) = store.get_dsc_run(id)? else {
+            fail vaelget.core.CoreError.Installer { message: "DSC run '$id' not found" }
+        }
+        return pair.0
+    }
+    if store.latest_dsc_run(.None)? is .Some(pair) {
+        if pair.0.status == .AwaitingReboot {
+            return pair.0
+        }
+    }
+    for run in store.list_dsc_runs()? {
+        if run.status == .AwaitingReboot {
+            return run.clone()
+        }
+    }
+    fail vaelget.core.CoreError.Installer { message: "no DSC run is awaiting reboot" }
+}
+
+priv fn resolve_profile_feed(
+    opts: CliOptions,
+    profile: vaelget.manifest.MachineProfile,
+    profile_dir: str,
+    registry_name: Option<str>,
+    cfg: vaelget.config.VaelgetConfig,
+) -> vaelget.config.ResolvedFeed needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    if registry_name is .Some(name) {
+        for entry in profile.registries {
+            if entry.name == name {
+                let loc = if entry.location.contains("://") {
+                    entry.location.clone()
+                } else {
+                    std.path.join(profile_dir, entry.location)
+                }
+                return vaelget.config.ResolvedFeed {
+                    name: .Some(entry.name.clone()),
+                    location: loc,
+                    require_signed: cfg.trust.require_signed_feeds,
+                    public_keys: [],
+                    is_builtin_default: false,
+                }
+            }
+        }
+        fail vaelget.core.CoreError.Registry { message: "unknown profile source '$name'" }
+    }
+    if opts.registry.is_none() && !profile.registries.is_empty() {
+        let entry = profile.registries[0]
+        let loc = if entry.location.contains("://") {
+            entry.location.clone()
+        } else {
+            std.path.join(profile_dir, entry.location)
+        }
+        return vaelget.config.ResolvedFeed {
+            name: .Some(entry.name.clone()),
+            location: loc,
+            require_signed: cfg.trust.require_signed_feeds,
+            public_keys: [],
+            is_builtin_default: false,
+        }
+    }
+    resolve_active_feed(opts, cfg, .None)?
+}
+
+priv fn execute_dsc_vpkg_step(
+    opts: CliOptions,
+    profile: vaelget.manifest.MachineProfile,
+    profile_dir: str,
+    target: vaelget.core.TargetTriple,
+    project: Option<str>,
+    step: vaelget.installer.DscPlannedStep,
+    spec: vaelget.manifest.DesiredPackageSpec,
+    mut store: vaelget.state.StateStore,
+    deny_scripts: bool,
+    accept_modules: [str],
+    verify_sig: bool,
+    pub_key: Option<str>,
+) -> (str, bool, Option<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, step.scope, project)?
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let pkg_id = spec_vpkg_id(spec)
+    if step.action == .Remove {
+        let uopts = vaelget.installer.UninstallOptions {
+            roots: .None,
+            deny_scripts: deny_scripts,
+            accepted_script_modules: module_set_from_slice(accept_modules),
+            features: cfg.features,
+            sandboxed: opts.root.is_some(),
+            target_os: target.os,
+            target_arch: target.arch,
+            shared_slot_owner: .None,
+        }
+        if spec.side_by_side {
+            let .Some(ver) = spec.version else {
+                fail vaelget.core.CoreError.Installer {
+                    message: "side-by-side absent step for ${pkg_id.as_str()} requires an explicit version",
+                }
+            }
+            let _ = vaelget.installer.uninstall_version_with_store(
+                pkg_id, ver, step.scope, target.os, bases, opts.root, project, mut store,
+            )?
+        } else {
+            let _ = vaelget.installer.uninstall_package_with_options_and_store(
+                pkg_id, step.scope, mut store, uopts,
+            )?
+        }
+        return ("removed ${pkg_id.as_str()}", false, .None)
+    }
+    let vaelget.manifest.DesiredPackageSource.Vpkg { path, registry, .. } = spec.source else {
+        fail vaelget.core.CoreError.Installer { message: "expected vpkg source" }
+    }
+    let verify = verify_sig || pub_key.is_some() || cfg.trust.require_signatures
+    let trusted_keys = cfg.trust.keys_for_package(pkg_id.as_str())?
+    if pub_key is .Some(pk) {
+        let list: Vec<str> = [pk.clone()]
+        for k in parse_public_keys(list.view_of())? {
+            trusted_keys.push(k.clone())
+        }
+    }
+    let stage = std.r#test.TempDir.with_prefix("vaelget-dsc-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let src_path = if path is .Some(rel) {
+            if std.path.is_abs(rel) { rel.clone() } else { std.path.join(profile_dir, rel) }
+        } else {
+            let feed = resolve_profile_feed(opts, profile, profile_dir, registry, cfg)?
+            let client = open_resolved_feed(feed, opts.source_pubkeys.view_of(), cfg)?
+            let ver_req = version_req_from_spec(step.target_version)?
+            let artifact = client.resolve(pkg_id, ver_req, target)?
+            let dest = std.path.join(stage.path(), "${pkg_id.file_slug()}.vpkg")
+            let _ = vaelget.registry.fetch_artifact(client, artifact, dest)?
+            dest
+        }
+        if verify {
+            let _ = vaelget.vpkg.verify_artifact_signature(src_path, .None, trusted_keys)?
+        }
+        let source = if path_ext_lower(src_path) == "vpkg" {
+            vaelget.installer.PackageSource.VpkgFile { path: src_path }
+        } else {
+            vaelget.installer.PackageSource.ManifestFile { path: src_path }
+        }
+        let accepted = module_set_from_slice(accept_modules)
+        for m in spec.accept_demands {
+            let _ = accepted.insert(m.clone())
+        }
+        let prep_opts = vaelget.installer.PrepareOptions {
+            scope: step.scope,
+            target: target.clone(),
+            allow_file_urls: opts.allow_file_urls,
+            expected_sha256: .None,
+            deny_scripts: deny_scripts,
+            deny_services: false,
+            deny_scheduled_tasks: false,
+            deny_kill_processes: false,
+            accepted_script_modules: accepted,
+            features: cfg.features,
+            allowed_external_hosts: cfg.network.allowed_external_hosts,
+        }
+        let compiled = vaelget.installer.prepare_package(source, stage.path(), prep_opts)?
+        let reboot_req = compiled.manifest.install.reboot_required
+        let reboot_reason = compiled.manifest.install.reboot_reason.clone()
+        let ver_str = compiled.manifest.package.version.clone()
+        if spec.side_by_side {
+            let _ = vaelget.installer.commit_compiled_side_by_side_with_store(
+                compiled, stage.path(), bases, opts.root, project, mut store, true, opts.force,
+            )?
+        } else {
+            let roots = vaelget.config.PlatformRoots.resolve_with_project(
+                step.scope, target.os, bases, pkg_id, opts.root, project,
+            )?
+            let iopts = compiled.install_options_with_features(opts.force, opts.root.is_some(), cfg.features)
+            let _ = vaelget.installer.execute_compiled_install_with_store(
+                compiled, stage.path(), roots, mut store, iopts, [], true,
+            )?
+        }
+        ("converged ${pkg_id.as_str()} $ver_str", reboot_req, reboot_reason)
+    }
+    let _ = try stage.close()
+    res?
+}
+
+priv fn execute_dsc_ospm_step(
+    opts: CliOptions,
+    target: vaelget.core.TargetTriple,
+    step: vaelget.installer.DscPlannedStep,
+    provider: str,
+    package: str,
+) -> (str, bool, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    if opts.root.is_some() {
+        fail vaelget.core.CoreError.Installer {
+            message: "cannot execute OS package manager $provider with --root: it would modify the host OS",
+        }
+    }
+    if target.os != vaelget.core.TargetOs.current() {
+        fail vaelget.core.CoreError.Installer {
+            message: "refusing cross-OS delegation to OS package manager $provider:$package",
+        }
+    }
+    if !opts.yes {
+        fail vaelget.core.CoreError.Installer {
+            message: "OS package manager $provider requires explicit approval; pass --yes",
+        }
+    }
+    let op: vaelget.ospm.ProviderOp = match step.action {
+        .Install => .Install,
+        .Upgrade => .Update,
+        .Remove => .Remove,
+        _ => return ("skipped", false, .None),
+    }
+    let ctx = vaelget.ospm.ProviderContext {
+        scope: .Some(step.scope),
+        exact_version: step.target_version.clone(),
+        source: .None,
+        delegation_hop: .Some("vget:dsc:${step.id.as_str()}"),
+    }
+    let out = provide { vaelget.ospm.ProcessRunner.Live, vaelget.ospm.HttpTransport.Denied } {
+        vaelget.ospm.execute_operation_with_ctx(provider, op, .Some(package.clone()), ctx)?
+    }
+    if out.code != 0 && out.code != 3010 {
+        fail vaelget.core.CoreError.Installer {
+            message: "$provider exited with status ${out.code}: ${sanitize_terminal_text(out.stderr.trim())}",
+        }
+    }
+    let reboot = out.code == 3010
+    let reason: Option<str> = if reboot { .Some("OS installer exited 3010 (reboot required)") } else { .None }
+    ("$provider: ${dsc_action_name(step.action)} $package", reboot, reason)
+}
+
+priv fn module_set_from_slice(items: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for item in items {
+        let _ = s.insert(item.clone())
+    }
+    s
+}
+
+/// Handles `vget apply` (and `vget resume`) over a machine DSC profile. Returns exit code (`0` converged, `3` reboot required).
+pub fn handle_dsc_apply(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    profile_arg: Option<str>,
+    diff: bool,
+    reboot_policy_arg: Option<str>,
+    resume_arg: Option<Option<str>>,
+    resume_on_boot: bool,
+    ignore_reboot_barrier: bool,
+    raw_vars: [str],
+    deny_scripts: bool,
+    accept_modules: [str],
+    verify_sig: bool,
+    pub_key: Option<str>,
+    section_arg: Option<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let eff_scope = scope
+    let eff_project = project.clone()
+    let resolved_path: Option<str> = match profile_arg {
+        .Some(p) => .Some(abs_path(p)),
+        .None => {
+            if resume_arg.is_none() {
+                .Some(resolve_dsc_profile_path(opts, .None)?)
+            } else {
+                .None
+            }
+        },
+    }
+    if resolved_path is .Some(ref_p) {
+        if vaelget.config.is_vaelenv_filename(ref_p) && opts.scope.is_none() {
+            eff_scope = .Project
+            eff_project = .Some(dirname_or_dot(ref_p))
+        }
+    }
+    let dry = diff || opts.dry_run
+    if dry {
+        return handle_dsc_apply_body(
+            opts, eff_scope, eff_project, target, resolved_path, true,
+            reboot_policy_arg, resume_arg, resume_on_boot, ignore_reboot_barrier,
+            raw_vars, deny_scripts, accept_modules, verify_sig, pub_key, section_arg,
+        )?
+    }
+    let lock = lock_dsc_checkpoints(opts, eff_scope, eff_project)?
+    let run_res = try handle_dsc_apply_body(
+        opts, eff_scope, eff_project, target, resolved_path, false,
+        reboot_policy_arg, resume_arg, resume_on_boot, ignore_reboot_barrier,
+        raw_vars, deny_scripts, accept_modules, verify_sig, pub_key, section_arg,
+    )
+    std.sys.Fs.Lock.release(move lock)
+    run_res?
+}
+
+priv fn handle_dsc_apply_body(
+    opts: CliOptions,
+    eff_scope: vaelget.core.InstallScope,
+    eff_project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    resolved_path: Option<str>,
+    dry: bool,
+    reboot_policy_arg: Option<str>,
+    resume_arg: Option<Option<str>>,
+    resume_on_boot: bool,
+    ignore_reboot_barrier: bool,
+    raw_vars: [str],
+    deny_scripts: bool,
+    accept_modules: [str],
+    verify_sig: bool,
+    pub_key: Option<str>,
+    section_arg: Option<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    {
+        let saved: Option<vaelget.state.DscRunRecord> = match resume_arg {
+            .Some(id_opt) => {
+                let probe_store = open_command_store(opts, eff_scope, eff_project)?
+                let loaded = try load_resume_run(mut probe_store, id_opt)
+                vaelget.state.StateStore.close(move probe_store)
+                .Some(loaded?)
+            },
+            .None => .None,
+        }
+        if saved is .Some(run) {
+            if run.target_triple != target.to_str() {
+                fail vaelget.core.CoreError.Installer {
+                    message: "DSC checkpoint target triple is ${run.target_triple}; current target is ${target.to_str()}",
+                }
+            }
+            if !dry && run.status == .AwaitingReboot {
+                vaelget.installer.verify_dsc_reboot_barrier(run.boot_id, ignore_reboot_barrier, opts.root.is_some())?
+            }
+        }
+        let path = match resolved_path {
+            .Some(p) => p,
+            .None => match saved {
+                .Some(run) => match run.profile_path {
+                    .Some(p) => abs_path(p),
+                    .None => fail vaelget.core.CoreError.Installer { message: "provide a machine profile path" },
+                },
+                .None => fail vaelget.core.CoreError.Installer { message: "provide a machine profile path" },
+            },
+        }
+        let eff_section: Option<str> = match saved {
+            .Some(run) => match section_arg {
+                .Some(explicit) => {
+                    if run.profile_section != .Some(explicit.clone()) {
+                        fail vaelget.core.CoreError.Installer {
+                            message: "DSC checkpoint section does not match --section",
+                        }
+                    }
+                    .Some(explicit.clone())
+                },
+                .None => run.profile_section.clone(),
+            },
+            .None => section_arg,
+        }
+        if eff_section.is_none() && vaelget.config.is_vaelenv_filename(path) {
+            eff_section = .Some("packages")
+        }
+        let vars = parse_var_pairs(raw_vars)?
+        let profile = load_machine_profile(path, vars, eff_scope, eff_section)?
+        let profile_json = profile.to_json_string()?
+        let profile_sha = vaelget.core.sha256_hex(std.bytes.of_str(profile_json).view_of())
+        if saved is .Some(run) {
+            if profile_sha != run.profile_sha256 {
+                fail vaelget.core.CoreError.Installer {
+                    message: "DSC checkpoint does not match profile SHA-256",
+                }
+            }
+        }
+        let plan_store = open_command_store(opts, eff_scope, eff_project)?
+        let plan_res = try build_dsc_plan(profile.clone(), target, mut plan_store)
+        vaelget.state.StateStore.close(move plan_store)
+        let plan = plan_res?
+        if dry {
+            print_dsc_plan(plan, opts.json)
+            0
+        } else {
+            if opts.root.is_none() && target.os != vaelget.core.TargetOs.current() {
+                fail vaelget.core.CoreError.Installer {
+                    message: "refusing cross-OS apply without --root <sandbox>",
+                }
+            }
+            let run_id = match saved {
+                .Some(run) => run.run_id.clone(),
+                .None => "${profile.machine.id.file_slug()}-${dsc_now_timestamp()}-${std.sys.Process.pid()}",
+            }
+            let reboot_policy: vaelget.manifest.RebootPolicy = match reboot_policy_arg {
+                .Some(rp) => vaelget.manifest.RebootPolicy.parse(rp)?,
+                .None => match saved {
+                    .Some(run) => vaelget.manifest.RebootPolicy.parse(run.reboot_policy)?,
+                    .None => profile.defaults.reboot_policy,
+                },
+            }
+            let store = open_writable_store(opts, eff_scope, eff_project)?
+            let exec_res = try {
+                let completed_steps: Set<str> = Set.new()
+                if saved.is_none() {
+                    let now = dsc_now_timestamp()
+                    let rec = vaelget.state.DscRunRecord {
+                        run_id: run_id.clone(),
+                        profile_id: plan.profile_id.as_str(),
+                        profile_sha256: plan.profile_sha256.clone(),
+                        profile_path: .Some(path.clone()),
+                        profile_section: eff_section.clone(),
+                        status: .Running,
+                        reboot_policy: reboot_policy.as_str(),
+                        reboot_reason: .None,
+                        started_at: now.clone(),
+                        updated_at: now.clone(),
+                        boot_id: .None,
+                        resume_scope: .None,
+                        target_triple: plan.target_triple.clone(),
+                    }
+                    let step_recs: Vec<vaelget.state.DscStepRecord> = []
+                    for step in plan.steps {
+                        step_recs.push(dsc_step_from_planned(run_id, step, .Pending, .None, false, now.clone()))
+                    }
+                    store.create_dsc_run(rec, step_recs)?
+                } else {
+                    for existing in store.list_dsc_steps(run_id)? {
+                        if existing.status == .Completed || existing.status == .Skipped {
+                            let _ = completed_steps.insert(existing.step_id.clone())
+                        }
+                    }
+                    store.update_dsc_run_status(run_id, .Running, .None, dsc_now_timestamp())?
+                }
+                let applied: u64 = 0
+                let skipped: u64 = 0
+                let reboot_reasons: Vec<str> = []
+                let profile_dir = dirname_or_dot(path)
+                let idx: u64 = 0
+                let paused: Option<(vaelget.core.PackageId, u64, str, Option<str>)> = .None
+                while idx < plan.steps.len() {
+                    let step = plan.steps[idx]
+                    if completed_steps.contains(step.id.as_str()) {
+                        idx += 1
+                        continue
+                    }
+                    if step.action == .SkipOsMismatch || step.action == .AlreadyConverged {
+                        let detail = if step.action == .SkipOsMismatch {
+                            "skipped (target mismatch)"
+                        } else {
+                            "already converged"
+                        }
+                        store.upsert_dsc_step(run_id, dsc_step_from_planned(run_id, step, .Skipped, .Some(detail), false, dsc_now_timestamp()))?
+                        skipped += 1
+                        idx += 1
+                        continue
+                    }
+                    let .Some(spec) = find_spec_by_id(profile, step.id) else {
+                        fail vaelget.core.CoreError.Installer {
+                            message: "missing spec for step ${step.id.as_str()}",
+                        }
+                    }
+                    store.upsert_dsc_step(run_id, dsc_step_from_planned(run_id, step, .Running, .None, false, dsc_now_timestamp()))?
+                    let step_out = match spec.source {
+                        .Vpkg { .. } => try execute_dsc_vpkg_step(
+                            opts, profile, profile_dir, target, eff_project, step, spec,
+                            mut store, deny_scripts, accept_modules, verify_sig, pub_key,
+                        ),
+                        .Ospm { provider, package } => try execute_dsc_ospm_step(
+                            opts, target, step, provider.as_str(), package,
+                        ),
+                    }
+                    let (detail, step_reboot, step_reason) = match step_out {
+                        .Ok(v) => v,
+                        .Err(err) => {
+                            let _ = try store.upsert_dsc_step(run_id, dsc_step_from_planned(run_id, step, .Failed, .Some(err.display()), false, dsc_now_timestamp()))
+                            let _ = try store.update_dsc_run_status(run_id, .Failed, .Some(err.display()), dsc_now_timestamp())
+                            fail err
+                        },
+                    }
+                    applied += 1
+                    let wants_reboot = step_reboot || step.reboot_behavior == .Required
+                    let reason = step_reason ?? step.reason.clone() ?? "reboot required after ${step.id.as_str()}"
+                    if wants_reboot && reboot_policy != .Never && idx + 1 < plan.steps.len() {
+                        let boot_id = vaelget.installer.detect_boot_id(opts.root.is_some())
+                        let sched: Option<str> = if resume_on_boot {
+                            let cmd: Vec<str> = ["vget", "apply", path.clone(), "--resume", run_id.clone()]
+                            let sandbox_dir: Option<str> = match opts.root {
+                                .Some(r) => .Some(std.path.join(r, "dsc-resume")),
+                                .None => .None,
+                            }
+                            vaelget.installer.register_resume(run_id, cmd.view_of(), eff_scope, opts.root.is_some(), sandbox_dir) catch {
+                                _ => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                        store.record_dsc_step_and_run_status(
+                            run_id,
+                            dsc_step_from_planned(run_id, step, .Completed, .Some(detail), true, dsc_now_timestamp()),
+                            .AwaitingReboot,
+                            .Some(reason.clone()),
+                            boot_id,
+                            .Some(eff_scope.as_str()),
+                        )?
+                        paused = .Some((step.id.clone(), plan.steps.len() - idx - 1, reason, sched))
+                        break
+                    }
+                    if wants_reboot {
+                        reboot_reasons.push(reason)
+                    }
+                    store.upsert_dsc_step(run_id, dsc_step_from_planned(run_id, step, .Completed, .Some(detail), false, dsc_now_timestamp()))?
+                    idx += 1
+                }
+                if paused is .Some(p) {
+                    vaelget.installer.DscExecutionOutcome.RebootRequired {
+                        run_id: run_id,
+                        completed_step_id: p.0,
+                        remaining_steps: p.1,
+                        reason: p.2,
+                        resume_scheduled: p.3,
+                        reboot_triggered: false,
+                    }
+                } else {
+                    store.update_dsc_run_status(run_id, .Completed, .None, dsc_now_timestamp())?
+                    vaelget.installer.DscExecutionOutcome.Converged {
+                        run_id: run_id,
+                        applied: applied,
+                        skipped: skipped,
+                        reboot_recommended: !reboot_reasons.is_empty(),
+                        reboot_reasons: reboot_reasons,
+                    }
+                }
+            }
+            vaelget.state.StateStore.close(move store)
+            let outcome = exec_res?
+            print_dsc_outcome(outcome, opts.json)
+        }
+    }
+}
+
+priv fn print_dsc_outcome(
+    outcome: vaelget.installer.DscExecutionOutcome,
+    json_mode: bool,
+) -> u8 needs { CliOutput } {
+    match outcome {
+        .Converged { run_id, applied, skipped, reboot_recommended, reboot_reasons } => {
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("status", "converged")
+                w.field_str("run_id", run_id)
+                w.field_u64("applied", applied)
+                w.field_u64("skipped", skipped)
+                w.field_bool("reboot_recommended", reboot_recommended)
+                w.key("reboot_reasons")
+                w.begin_array()
+                for r in reboot_reasons { w.str(r) }
+                w.end_array()
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                print_line("Run $run_id converged: $applied applied, $skipped skipped")
+                for r in reboot_reasons {
+                    print_line("Reboot recommended: $r")
+                }
+            }
+            0
+        },
+        .RebootRequired { run_id, completed_step_id, remaining_steps, reason, resume_scheduled, reboot_triggered } => {
+            if json_mode {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("status", "reboot_required")
+                w.field_str("run_id", run_id)
+                w.field_str("completed_step_id", completed_step_id.as_str())
+                w.field_u64("remaining_steps", remaining_steps)
+                w.field_str("reason", reason)
+                w.field_bool("reboot_triggered", reboot_triggered)
+                match resume_scheduled {
+                    .Some(s) => w.field_str("resume_scheduled", s),
+                    .None => w.field_null("resume_scheduled"),
+                }
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                print_line("Run $run_id requires a reboot after ${completed_step_id.as_str()}: $reason")
+                print_line("$remaining_steps steps remaining. Resume with: vget resume $run_id")
+            }
+            3
+        },
+    }
+}
+
+/// Checks drift between a machine profile and current `StateStore` state.
+/// Returns `0` when converged, `1` when drifted.
+pub fn handle_dsc_drift(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    profile_arg: Option<str>,
+    raw_vars: [str],
+    section: Option<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let path = resolve_dsc_profile_path(opts, profile_arg)?
+    let eff_section: Option<str> = match section {
+        .Some(s) => .Some(s.clone()),
+        .None => if vaelget.config.is_vaelenv_filename(path) { .Some("packages") } else { .None },
+    }
+    let vars = parse_var_pairs(raw_vars)?
+    let profile = load_machine_profile(path, vars, scope, eff_section)?
+    let store = open_command_store(opts, scope, project)?
+    let plan_res = try build_dsc_plan(profile, target, mut store)
+    vaelget.state.StateStore.close(move store)
+    let plan = plan_res?
+    let drifted = false
+    for step in plan.steps {
+        if step.action != .AlreadyConverged && step.action != .SkipOsMismatch {
+            drifted = true
+        }
+    }
+    print_dsc_plan(plan, opts.json)
+    if drifted { 1 } else { 0 }
+}

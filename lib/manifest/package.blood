@@ -1,0 +1,13 @@
+/// Cross-platform Vaelget package manifest, metapackage, external source, and InstallAction IR.
+Package {
+    name: "vaelget.manifest"
+    version: "0.0.0-alpha.0"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

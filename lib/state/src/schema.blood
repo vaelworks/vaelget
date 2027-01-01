@@ -1,0 +1,520 @@
+namespace vaelget.state;
+
+priv const SCHEMA_VERSION: i64 = 6
+
+priv const V1_SCHEMA_MIGRATIONS_DDL: str = "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version=1))"
+priv const V2_ARTIFACTS_INDEX_DDL: str = "CREATE INDEX idx_installed_artifacts_pkg ON installed_artifacts(package_id,scope)"
+priv const V3_VERSIONED_ARTIFACTS_INDEX_DDL: str = "CREATE INDEX idx_versioned_artifacts_pkg ON versioned_artifacts(package_id,version,scope)"
+priv const V4_INDEX_DDL: str = "CREATE INDEX idx_package_dependencies_dep ON package_dependencies(dep_id,scope)"
+priv const V5_INDEX_DDL: str = "CREATE INDEX idx_dsc_run_steps_run ON dsc_run_steps(run_id,seq)"
+
+/// Original v5 `dsc_runs` DDL before `profile_section` was added; existing
+/// v5 databases with this exact DDL are migrated by adding the column.
+priv const V5_DSC_RUNS_DDL_BEFORE_PROFILE_SECTION: str = "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL)"
+
+priv struct TableDdl {
+    name: str,
+    sql: str,
+}
+
+priv fn core_table_ddl() -> Vec<TableDdl> {
+    [
+        TableDdl {
+            name: "schema_migrations",
+            sql: "CREATE TABLE schema_migrations(version INTEGER NOT NULL PRIMARY KEY CHECK(version>=1))",
+        },
+        TableDdl {
+            name: "sources",
+            sql: "CREATE TABLE sources(driver TEXT NOT NULL,scope TEXT NOT NULL,name TEXT NOT NULL,location TEXT NOT NULL,PRIMARY KEY(driver,scope,name))",
+        },
+        TableDdl {
+            name: "pins",
+            sql: "CREATE TABLE pins(driver TEXT NOT NULL,name TEXT NOT NULL,version TEXT NOT NULL,PRIMARY KEY(driver,name))",
+        },
+        TableDdl {
+            name: "bundle_plans",
+            sql: "CREATE TABLE bundle_plans(digest TEXT NOT NULL PRIMARY KEY,intents BLOB NOT NULL)",
+        },
+        TableDdl {
+            name: "installed_packages",
+            sql: "CREATE TABLE installed_packages(id TEXT NOT NULL,scope TEXT NOT NULL,version TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,installed_at TEXT NOT NULL,PRIMARY KEY(id,scope))",
+        },
+        TableDdl {
+            name: "installed_artifacts",
+            sql: "CREATE TABLE installed_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
+        },
+    ]
+}
+
+priv fn v3_versioned_table_ddl() -> Vec<TableDdl> {
+    [
+        TableDdl {
+            name: "installed_versions",
+            sql: "CREATE TABLE installed_versions(id TEXT NOT NULL,version TEXT NOT NULL,scope TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,install_dir TEXT NOT NULL,bins_json TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 0,installed_at TEXT NOT NULL,PRIMARY KEY(id,version,scope))",
+        },
+        TableDdl {
+            name: "versioned_artifacts",
+            sql: "CREATE TABLE versioned_artifacts(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,package_id TEXT NOT NULL,version TEXT NOT NULL,scope TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT,metadata_json TEXT NOT NULL)",
+        },
+    ]
+}
+
+priv fn v4_table_ddl() -> Vec<TableDdl> {
+    [
+        TableDdl {
+            name: "package_manifests",
+            sql: "CREATE TABLE package_manifests(package_id TEXT NOT NULL,scope TEXT NOT NULL,manifest_toml TEXT NOT NULL,manifest_sha256 TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+        },
+        TableDdl {
+            name: "package_dependencies",
+            sql: "CREATE TABLE package_dependencies(package_id TEXT NOT NULL,scope TEXT NOT NULL,dep_id TEXT NOT NULL,version_req TEXT,optional INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(package_id,scope,dep_id))",
+        },
+        TableDdl {
+            name: "package_install_flags",
+            sql: "CREATE TABLE package_install_flags(package_id TEXT NOT NULL,scope TEXT NOT NULL,explicit INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(package_id,scope))",
+        },
+        TableDdl {
+            name: "package_uninstall_scripts",
+            sql: "CREATE TABLE package_uninstall_scripts(package_id TEXT NOT NULL,scope TEXT NOT NULL,script_rel_path TEXT NOT NULL,script_sha256 TEXT NOT NULL,script_bytes BLOB NOT NULL,helper_files_json TEXT NOT NULL,manifest_toml TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+        },
+    ]
+}
+
+priv fn v5_table_ddl() -> Vec<TableDdl> {
+    [
+        TableDdl {
+            name: "dsc_runs",
+            sql: "CREATE TABLE dsc_runs(run_id TEXT NOT NULL PRIMARY KEY,profile_id TEXT NOT NULL,profile_sha256 TEXT NOT NULL,profile_path TEXT,status TEXT NOT NULL,reboot_policy TEXT NOT NULL,reboot_reason TEXT,started_at TEXT NOT NULL,updated_at TEXT NOT NULL,boot_id TEXT,resume_scope TEXT,target_triple TEXT NOT NULL,profile_section TEXT)",
+        },
+        TableDdl {
+            name: "dsc_run_steps",
+            sql: "CREATE TABLE dsc_run_steps(run_id TEXT NOT NULL,seq INTEGER NOT NULL,step_id TEXT NOT NULL,scope TEXT NOT NULL,ensure TEXT NOT NULL,status TEXT NOT NULL,action TEXT NOT NULL,detail TEXT,reboot_triggered INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,target_version TEXT,PRIMARY KEY(run_id,step_id))",
+        },
+    ]
+}
+
+priv fn v6_table_ddl() -> Vec<TableDdl> {
+    [
+        TableDdl {
+            name: "package_pins",
+            sql: "CREATE TABLE package_pins(package_id TEXT NOT NULL,scope TEXT NOT NULL,pinned_at TEXT NOT NULL,PRIMARY KEY(package_id,scope))",
+        },
+    ]
+}
+
+priv fn store_error(err: bsqlite.Error, msg: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.StateStore {
+        code: "STATE_STORE_ERROR",
+        message: msg.clone(),
+        detail: bsqlite.error_text(err),
+    }
+}
+
+priv fn record_error(detail: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.StateStore {
+        code: "STATE_RECORD_CORRUPT",
+        message: "corrupt record in state database",
+        detail: detail.clone(),
+    }
+}
+
+priv fn schema_invalid(msg: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.StateStore {
+        code: "STATE_SCHEMA_INVALID",
+        message: msg.clone(),
+        detail: msg.clone(),
+    }
+}
+
+priv fn schema_future() -> vaelget.core.CoreError {
+    vaelget.core.CoreError.StateStore {
+        code: "STATE_SCHEMA_FUTURE",
+        message: "state database uses a newer unsupported schema version",
+        detail: "future schema version",
+    }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_text_param(opt: Option<str>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(v) => bsqlite.OwnedVal.text(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn row_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    let .Some(s) = cell.as_str() else {
+        fail record_error("expected TEXT column value")
+    }
+    s
+}
+
+priv fn row_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    if cell.is_null() {
+        return .None
+    }
+    let .Some(s) = cell.as_str() else {
+        fail record_error("expected TEXT or NULL column value")
+    }
+    .Some(s)
+}
+
+priv fn row_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    let .Some(n) = cell.as_i64() else {
+        fail record_error("expected INTEGER column value")
+    }
+    n
+}
+
+priv fn row_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    if cell.is_null() {
+        return .None
+    }
+    let .Some(n) = cell.as_i64() else {
+        fail record_error("expected INTEGER or NULL column value")
+    }
+    .Some(n)
+}
+
+priv fn row_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    let .Some(b) = cell.as_bool() else {
+        fail record_error("expected boolean INTEGER column value")
+    }
+    b
+}
+
+priv fn row_blob(rows: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail record_error("missing column value")
+    }
+    let .Some(b) = cell.as_blob() else {
+        fail record_error("expected BLOB column value")
+    }
+    b.to_vec()
+}
+
+priv fn parse_db_scope(raw: str) -> vaelget.core.InstallScope fails { vaelget.core.CoreError } {
+    match raw {
+        "project" => .Project,
+        "user" => .User,
+        "global" => .Global,
+        _ => fail record_error("invalid install scope in database"),
+    }
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str, msg: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = db.exec(sql) catch {
+        e => fail store_error(e, msg),
+    }
+}
+
+priv fn exec_params_changes(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    msg: str,
+) -> i64 needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    db.exec_params(sql, params.view_of()) catch {
+        e => fail store_error(e, msg),
+    }
+}
+
+priv fn exec_params_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    msg: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = exec_params_changes(mut db, sql, params, msg)?
+}
+
+priv fn query_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+    msg: str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    db.query(sql) catch {
+        e => fail store_error(e, msg),
+    }
+}
+
+priv fn query_params_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+    msg: str,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    db.query_params(sql, params.view_of()) catch {
+        e => fail store_error(e, msg),
+    }
+}
+
+priv fn table_exists(mut db: bsqlite.Database, table_name: str) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut db,
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [bsqlite.OwnedVal.text(table_name)],
+        "could not inspect state tables",
+    )?
+    if rows.is_empty() {
+        return false
+    }
+    row_i64(rows, 0, 0)? != 0
+}
+
+priv fn push_tables(mut dst: Vec<TableDdl>, src: Vec<TableDdl>) {
+    for item in src {
+        dst.push(item.clone())
+    }
+}
+
+priv fn validate_table_set(
+    tables: Map<str, str>,
+    expected: Vec<TableDdl>,
+    is_v1: bool,
+) fails { vaelget.core.CoreError } {
+    if tables.len() != expected.len() {
+        fail schema_invalid("unexpected table count in state db")
+    }
+    for entry in expected {
+        let actual = tables.lookup(entry.name)
+        if entry.name == "schema_migrations" && is_v1 {
+            if actual != .Some(V1_SCHEMA_MIGRATIONS_DDL) {
+                fail schema_invalid("v1 schema_migrations DDL mismatch")
+            }
+        } else if entry.name == "dsc_runs" && is_valid_dsc_runs_ddl(actual) {
+            // Pre-profile_section v5 database (or its ALTER TABLE result);
+            // migrated/verified by column presence below.
+            ()
+        } else if actual != .Some(entry.sql.clone()) {
+            fail schema_invalid("table DDL mismatch in state db")
+        }
+    }
+}
+
+priv fn is_valid_dsc_runs_ddl(actual: Option<str>) -> bool {
+    let .Some(sql) = actual else {
+        return false
+    }
+    if sql == V5_DSC_RUNS_DDL_BEFORE_PROFILE_SECTION {
+        return true
+    }
+    sql.starts_with("CREATE TABLE dsc_runs(") && sql.contains("profile_section TEXT")
+}
+
+priv fn inspect_schema(mut db: bsqlite.Database) -> Option<i64> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_sql(
+        mut db,
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+        "could not inspect database schema",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let tables = Map.new<str, str>()
+    let indexes = Map.new<str, str>()
+    for i in 0..rows.len() {
+        let kind = row_str(rows, i, 0)?
+        let name = row_str(rows, i, 1)?
+        let sql_opt = row_opt_str(rows, i, 2)?
+        match kind {
+            "table" => {
+                let .Some(sql) = sql_opt else {
+                    fail schema_invalid("missing SQL definition for table")
+                }
+                tables.insert(name, sql)
+            },
+            "index" => {
+                if sql_opt is .Some(sql) {
+                    indexes.insert(name, sql)
+                }
+            },
+            _ => fail schema_invalid("unexpected object type in state db"),
+        }
+    }
+    if !tables.contains("schema_migrations") {
+        fail schema_invalid("preexisting unversioned database")
+    }
+    let ver_rows = query_sql(
+        mut db,
+        "SELECT MAX(version) FROM schema_migrations",
+        "could not query schema_migrations",
+    )?
+    let version: Option<i64> = if ver_rows.is_empty() {
+        .None
+    } else {
+        row_opt_i64(ver_rows, 0, 0)?
+    }
+    let .Some(v) = version else {
+        fail schema_invalid("invalid schema_migrations version")
+    }
+    if v == 1 {
+        validate_table_set(tables, core_table_ddl(), true)?
+        if indexes.len() != 0 {
+            fail schema_invalid("unexpected indexes in v1 state db")
+        }
+        return .Some(1)
+    }
+    if v == 2 {
+        validate_table_set(tables, core_table_ddl(), false)?
+        if indexes.len() != 1
+            || indexes.lookup("idx_installed_artifacts_pkg") != .Some(V2_ARTIFACTS_INDEX_DDL)
+        {
+            fail schema_invalid("index mismatch in v2 state db")
+        }
+        return .Some(2)
+    }
+    if v >= 3 && v <= SCHEMA_VERSION {
+        let expected: Vec<TableDdl> = []
+        push_tables(mut expected, core_table_ddl())
+        push_tables(mut expected, v3_versioned_table_ddl())
+        if v >= 4 {
+            push_tables(mut expected, v4_table_ddl())
+        }
+        if v >= 5 {
+            push_tables(mut expected, v5_table_ddl())
+        }
+        if v == SCHEMA_VERSION {
+            push_tables(mut expected, v6_table_ddl())
+        }
+        validate_table_set(tables, expected, false)?
+        let expected_indexes: u64 = if v >= 5 { 4 } else if v >= 4 { 3 } else { 2 }
+        if indexes.len() != expected_indexes
+            || indexes.lookup("idx_installed_artifacts_pkg") != .Some(V2_ARTIFACTS_INDEX_DDL)
+            || indexes.lookup("idx_versioned_artifacts_pkg") != .Some(V3_VERSIONED_ARTIFACTS_INDEX_DDL)
+            || (v >= 4 && indexes.lookup("idx_package_dependencies_dep") != .Some(V4_INDEX_DDL))
+            || (v >= 5 && indexes.lookup("idx_dsc_run_steps_run") != .Some(V5_INDEX_DDL))
+        {
+            fail schema_invalid("index mismatch in state db")
+        }
+        return .Some(v)
+    }
+    if v > SCHEMA_VERSION {
+        fail schema_future()
+    }
+    fail schema_invalid("invalid schema_migrations version")
+}
+
+priv fn exec_table_list(mut db: bsqlite.Database, tables: Vec<TableDdl>, msg: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    for t in tables {
+        exec_sql(mut db, t.sql, msg)?
+    }
+}
+
+priv fn migrate_in_tx(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let ver_opt = inspect_schema(mut tx)?
+    let .Some(version) = ver_opt else {
+        exec_table_list(mut tx, core_table_ddl(), "could not create state table")?
+        exec_table_list(mut tx, v3_versioned_table_ddl(), "could not create state table")?
+        exec_table_list(mut tx, v4_table_ddl(), "could not create state table")?
+        exec_table_list(mut tx, v5_table_ddl(), "could not create state table")?
+        exec_table_list(mut tx, v6_table_ddl(), "could not create state table")?
+        exec_sql(mut tx, V2_ARTIFACTS_INDEX_DDL, "could not create state index")?
+        exec_sql(mut tx, V3_VERSIONED_ARTIFACTS_INDEX_DDL, "could not create versioned state index")?
+        exec_sql(mut tx, V4_INDEX_DDL, "could not create dependency index")?
+        exec_sql(mut tx, V5_INDEX_DDL, "could not create DSC index")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(6)", "could not record schema migration")?
+        return
+    }
+    if version == 1 {
+        // Upgrade schema_migrations constraint from CHECK(version=1) to CHECK(version>=1)
+        // using the exact canonical DDL so sqlite_master matches fresh v6 databases.
+        let core = core_table_ddl()
+        exec_sql(mut tx, "DROP TABLE schema_migrations", "could not drop v1 migration table")?
+        exec_sql(mut tx, core[0].sql, "could not recreate migration table")?
+        exec_sql(mut tx, V2_ARTIFACTS_INDEX_DDL, "could not create v2 artifact index")?
+        exec_table_list(mut tx, v3_versioned_table_ddl(), "could not create v3 versioned table")?
+        exec_sql(mut tx, V3_VERSIONED_ARTIFACTS_INDEX_DDL, "could not create v3 artifact index")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(1)", "could not preserve v1 migration record")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(2)", "could not record v2 migration")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(3)", "could not record v3 migration")?
+    } else if version == 2 {
+        exec_table_list(mut tx, v3_versioned_table_ddl(), "could not create v3 versioned table")?
+        exec_sql(mut tx, V3_VERSIONED_ARTIFACTS_INDEX_DDL, "could not create v3 artifact index")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(3)", "could not record v3 migration")?
+    } else if version < 3 || version > SCHEMA_VERSION {
+        fail schema_invalid("invalid schema_migrations version")
+    }
+    if version < 4 {
+        exec_table_list(mut tx, v4_table_ddl(), "could not create v4 table")?
+        exec_sql(mut tx, V4_INDEX_DDL, "could not create dependency index")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(4)", "could not record v4 migration")?
+    }
+    if version < 5 {
+        exec_table_list(mut tx, v5_table_ddl(), "could not create v5 table")?
+        exec_sql(mut tx, V5_INDEX_DDL, "could not create DSC index")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(5)", "could not record v5 migration")?
+    }
+    if version <= 5 {
+        // Idempotently add profile_section to pre-existing v5 databases.
+        let cols = query_sql(mut tx, "PRAGMA table_info(dsc_runs)", "could not inspect dsc_runs columns")?
+        let has_profile_section = for i in 0..cols.len() {
+            if row_str(cols, i, 1)? == "profile_section" {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_profile_section {
+            exec_sql(mut tx, "ALTER TABLE dsc_runs ADD COLUMN profile_section TEXT", "could not add profile_section column")?
+        }
+    }
+    if version < 6 {
+        exec_table_list(mut tx, v6_table_ddl(), "could not create v6 table")?
+        exec_sql(mut tx, "INSERT INTO schema_migrations(version) VALUES(6)", "could not record v6 migration")?
+    }
+}
+
+priv fn run_tx<T>(
+    mut db: bsqlite.Database,
+    msg: str,
+    body: |mut bsqlite.Database| -> Result<T, vaelget.core.CoreError> from { body },
+) -> T needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    exec_sql(mut db, "BEGIN", msg)?
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            let _ = try db.exec("ROLLBACK")
+        }
+    }
+    let res = body(mut db)
+    match res {
+        .Ok(v) => {
+            exec_sql(mut db, "COMMIT", msg)?
+            committed = true
+            v
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    run_tx(mut db, "could not migrate state database") { tx =>
+        try {
+            migrate_in_tx(mut tx)?
+        }
+    }?
+}

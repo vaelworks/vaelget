@@ -1,0 +1,2124 @@
+namespace vaelget.vget_app;
+
+/// Canonical CLI version string printed by `vget --version` / `vget -V`.
+pub const VERSION: str = "0.0.0-alpha.0"
+
+/// Global flags parsed from anywhere on the command line before `--`.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub root: Option<str> = .None,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub project: Option<str> = .None,
+    pub os: Option<str> = .None,
+    pub arch: Option<str> = .None,
+    pub abi: Option<str> = .None,
+    pub target: Option<str> = .None,
+    pub registry: Option<str> = .None,
+    pub no_default_source: bool = false,
+    pub source_pubkeys: Vec<str> = [],
+    pub dry_run: bool = false,
+    pub json: bool = false,
+    pub color: ColorMode = .Auto,
+    pub allow_file_urls: bool = false,
+    pub force: bool = false,
+    pub config: Option<str> = .None,
+    pub yes: bool = false,
+}
+
+/// Returns empty default CLI options.
+pub fn CliOptions.default() -> CliOptions {
+    CliOptions {
+        root: .None,
+        scope: .None,
+        project: .None,
+        os: .None,
+        arch: .None,
+        abi: .None,
+        target: .None,
+        registry: .None,
+        no_default_source: false,
+        source_pubkeys: [],
+        dry_run: false,
+        json: false,
+        color: .Auto,
+        allow_file_urls: false,
+        force: false,
+        config: .None,
+        yes: false,
+    }
+}
+
+/// Output format for `vget render`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum RenderFormatArg {
+    Toml,
+    Yaml,
+    Json,
+}
+
+/// Converts a `RenderFormatArg` into a `ManifestFormat`.
+pub fn RenderFormatArg.to_manifest_format(f: RenderFormatArg) -> vaelget.manifest.ManifestFormat {
+    match f {
+        .Toml => .Toml,
+        .Yaml => .Yaml,
+        .Json => .Json,
+    }
+}
+
+/// Package kind for `vget init`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum InitKindArg {
+    Package,
+    Meta,
+    External,
+}
+
+/// Authoring format for `vget init`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum InitFormatArg {
+    Ts,
+    Vts,
+    Js,
+    Vjs,
+    Vsh,
+    Vash,
+    Toml,
+    Yaml,
+}
+
+/// Subcommands of `vget config`.
+@derive(Eq, Show)
+pub enum ConfigCmd {
+    Path,
+    Show,
+    Init { force: bool },
+    Validate { file: Option<str> },
+}
+
+/// Subcommands of `vget env`.
+@derive(Eq, Show)
+pub enum EnvCmd {
+    Show { shell: Option<str> },
+    Export { shell: Option<str> },
+}
+
+/// Subcommands of `vget shell`.
+@derive(Eq, Show)
+pub enum ShellCmd {
+    Init { shell: str, shims: bool },
+    Hook { shell: str, shims: bool },
+    Activate { shell: str, path: Option<str>, deactivate: bool, hook: bool },
+    Deactivate { shell: str, path: Option<str> },
+    Completion { shell: str },
+}
+
+/// Subcommands of `vget registry alias`.
+@derive(Eq, Show)
+pub enum AliasCmd {
+    Add { dir: str, alias: str, package_id: str, force: bool },
+    Revoke { dir: str, alias: str },
+    List,
+}
+
+/// Subcommands of `vget registry` / `vget feed` / `vget sources`.
+@derive(Eq, Show)
+pub enum SourcesCmd {
+    Init { dir: str, name: str, base_url: Option<str> },
+    Publish { dir: str, artifact: str, force: bool, vars: Vec<str> },
+    Search { query: str, tags: Vec<str> },
+    Tags,
+    Aliases,
+    ApproveAlias { dir: str, alias: str, package_id: str, force: bool },
+    RevokeAlias { dir: str, alias: str },
+    Alias { action: AliasCmd },
+    Show { package_id: str },
+    Resolve { package_id: str, version: Option<str>, provider: Option<str> },
+    Index {
+        source: str,
+        out: str,
+        name: str,
+        base_url: Option<str>,
+        force: bool,
+        vars: Vec<str>,
+        sign_key: Option<str>,
+        sign_packages: bool,
+        expires_in: Option<str>,
+        aliases: Option<str>,
+    },
+    SetLatest { dir: str, package_id: str, version: str },
+    Yank { dir: str, package_id: str, version: str, yanked: bool },
+    Prune { dir: str },
+    Sign { dir: str, key: str, expires_in: Option<str> },
+    Verify { feed: Option<str>, pubkeys: Vec<str>, require_sig: bool },
+    List,
+    Add { name: str, location: str, is_default: bool, pubkeys: Vec<str>, require_signed: bool },
+    Remove { name: str },
+    SetDefault { name: str },
+}
+
+/// Parsed `vget` command.
+@derive(Eq, Show)
+pub enum Command {
+    Apply {
+        profile: Option<str>,
+        diff: bool,
+        reboot_policy: Option<str>,
+        resume: Option<Option<str>>,
+        resume_on_boot: bool,
+        ignore_reboot_barrier: bool,
+        status: Option<Option<str>>,
+        vars: Vec<str>,
+        deny_scripts: bool,
+        accept_script_modules: Vec<str>,
+        verify_sig: bool,
+        pub_key: Option<str>,
+        section: Option<str>,
+    },
+    Resume {
+        run_id: Option<str>,
+        reboot_policy: Option<str>,
+        ignore_reboot_barrier: bool,
+        vars: Vec<str>,
+        deny_scripts: bool,
+        accept_script_modules: Vec<str>,
+        verify_sig: bool,
+        pub_key: Option<str>,
+        section: Option<str>,
+    },
+    Status {
+        run_id: Option<str>,
+    },
+    Drift {
+        profile: Option<str>,
+        vars: Vec<str>,
+        section: Option<str>,
+    },
+    Keygen {
+        out: str,
+        pub_out: Option<str>,
+    },
+    Sign {
+        artifact: str,
+        key: str,
+        output: Option<str>,
+    },
+    VerifySig {
+        artifact: str,
+        sig: Option<str>,
+        pubkeys: Vec<str>,
+    },
+    Init {
+        dir: Option<str>,
+        id: Option<str>,
+        version: str,
+        kind: InitKindArg,
+        format: InitFormatArg,
+        no_types: bool,
+    },
+    Render {
+        source: Option<str>,
+        format: Option<RenderFormatArg>,
+        output: Option<str>,
+        out_dir: Option<str>,
+        write: bool,
+        check: bool,
+        vars: Vec<str>,
+        section: Option<str>,
+    },
+    Types {
+        output: Option<str>,
+    },
+    Pack {
+        source: str,
+        output: Option<str>,
+        out_dir: Option<str>,
+        vars: Vec<str>,
+        sign_key: Option<str>,
+    },
+    PackBin {
+        binary: str,
+        id: str,
+        version: str,
+        name: Option<str>,
+        output: Option<str>,
+    },
+    InstallBin {
+        binary: str,
+        id: Option<str>,
+        version: str,
+        name: Option<str>,
+        side_by_side: bool,
+        no_activate: bool,
+    },
+    Demands {
+        target: str,
+    },
+    Inspect {
+        file: str,
+    },
+    Validate {
+        manifest: str,
+        section: Option<str>,
+    },
+    Plan {
+        target: str,
+        provider: Option<str>,
+        verify_sig: bool,
+        pubkeys: Vec<str>,
+        section: Option<str>,
+        vars: Vec<str>,
+    },
+    Install {
+        targets: Vec<str>,
+        provider: Option<str>,
+        verify_sig: bool,
+        sig: Option<str>,
+        pubkeys: Vec<str>,
+        side_by_side: bool,
+        no_deps: bool,
+        no_activate: bool,
+        deny_scripts: bool,
+        deny_services: bool,
+        deny_scheduled_tasks: bool,
+        deny_kill_processes: bool,
+        accept_script_modules: Vec<str>,
+        accept_all_demands: bool,
+        no_desktop: bool,
+        no_menu: bool,
+        no_file_extensions: bool,
+        no_xdg: bool,
+        interactive: bool,
+        pin: bool,
+    },
+    Config {
+        action: ConfigCmd,
+    },
+    Use {
+        target: str,
+        version: Option<str>,
+    },
+    Versions {
+        package_id: Option<str>,
+    },
+    Uninstall {
+        package_ids: Vec<str>,
+        version: Option<str>,
+        all_versions: bool,
+        purge: bool,
+        cascade: bool,
+        deny_scripts: bool,
+        accept_script_modules: Vec<str>,
+    },
+    Autoremove {
+        deny_scripts: bool,
+        accept_script_modules: Vec<str>,
+    },
+    Outdated {
+        allow_major: bool,
+    },
+    Upgrade {
+        package_id: Option<str>,
+        all: bool,
+        allow_major: bool,
+        deny_scripts: bool,
+        accept_script_modules: Vec<str>,
+        verify_sig: bool,
+        pub_key: Option<str>,
+        no_deps: bool,
+        ignore_pin: bool,
+    },
+    List {
+        compact: bool,
+    },
+    Info {
+        target: str,
+    },
+    Search {
+        query: str,
+        tags: Vec<str>,
+    },
+    Pin {
+        packages: Vec<str>,
+    },
+    Unpin {
+        packages: Vec<str>,
+    },
+    Pins,
+    Verify {
+        package_id: str,
+    },
+    Which {
+        binary: str,
+    },
+    Exec {
+        binary: str,
+        args: Vec<str>,
+    },
+    Env {
+        action: EnvCmd,
+    },
+    Sources {
+        action: SourcesCmd,
+    },
+    Shell {
+        action: ShellCmd,
+    },
+    Completion {
+        shell: str,
+    },
+    Doctor,
+}
+
+/// Successful parse result containing global options and parsed command.
+@derive(Eq, Show)
+pub struct ParsedCli {
+    pub options: CliOptions,
+    pub command: Command,
+}
+
+/// Outcome of parsing CLI arguments.
+@derive(Eq, Show)
+pub enum ParseOutcome {
+    Run { cli: ParsedCli },
+    Help { text: str },
+    Version,
+    Error { message: str },
+}
+
+priv struct UsageError {
+    pub message: str,
+}
+
+priv fn usage_err(msg: str) -> UsageError {
+    UsageError { message: msg.clone() }
+}
+
+priv fn split_eq(arg: str) -> Option<(str, str)> {
+    let pos = arg.find("=") catch {
+        NotFound {} => return .None,
+    }
+    .Some((arg[0..pos].clone(), arg[pos + 1..arg.len()].clone()))
+}
+
+priv fn take_flag_value(args: [str], i: u64, flag: str) -> (str, u64) fails { UsageError } {
+    if i + 1 >= args.len() {
+        fail usage_err("missing value for $flag")
+    }
+    (args[i + 1].clone(), i + 2)
+}
+
+priv fn consume_global_flag(
+    args: [str],
+    i: u64,
+    mut opts: CliOptions,
+) -> Option<u64> fails { UsageError } {
+    let arg = args[i]
+    match arg {
+        "--root" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.root = .Some(v)
+            return .Some(next)
+        },
+        "--scope" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            let parsed = vaelget.core.InstallScope.parse(v) catch {
+                err => fail usage_err(err.display()),
+            }
+            opts.scope = .Some(parsed)
+            return .Some(next)
+        },
+        "--project" | "--project-root" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.project = .Some(v)
+            return .Some(next)
+        },
+        "--os" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.os = .Some(v)
+            return .Some(next)
+        },
+        "--arch" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.arch = .Some(v)
+            return .Some(next)
+        },
+        "--abi" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.abi = .Some(v)
+            return .Some(next)
+        },
+        "--target" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.target = .Some(v)
+            return .Some(next)
+        },
+        "--source" | "--registry" | "--feed" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.registry = .Some(v)
+            return .Some(next)
+        },
+        "--source-pubkey" | "--feed-pubkey" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.source_pubkeys.push(v)
+            return .Some(next)
+        },
+        "--no-default-source" | "--no-default-feed" => {
+            opts.no_default_source = true
+            return .Some(i + 1)
+        },
+        "--dry-run" => {
+            opts.dry_run = true
+            return .Some(i + 1)
+        },
+        "--json" => {
+            opts.json = true
+            return .Some(i + 1)
+        },
+        "--color" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            let mode = ColorMode.parse(v) catch {
+                err => fail usage_err(err.display()),
+            }
+            opts.color = mode
+            return .Some(next)
+        },
+        "--allow-file-urls" => {
+            opts.allow_file_urls = true
+            return .Some(i + 1)
+        },
+        "--force" => {
+            opts.force = true
+            return .Some(i + 1)
+        },
+        "--config" => {
+            let (v, next) = take_flag_value(args, i, arg)?
+            opts.config = .Some(v)
+            return .Some(next)
+        },
+        "-y" | "--yes" | "--accept-demands" => {
+            opts.yes = true
+            return .Some(i + 1)
+        },
+        _ => {},
+    }
+    if split_eq(arg) is .Some(pair) {
+        match pair.0 {
+            "--root" => {
+                opts.root = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--scope" => {
+                let parsed = vaelget.core.InstallScope.parse(pair.1) catch {
+                    err => fail usage_err(err.display()),
+                }
+                opts.scope = .Some(parsed)
+                return .Some(i + 1)
+            },
+            "--project" | "--project-root" => {
+                opts.project = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--os" => {
+                opts.os = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--arch" => {
+                opts.arch = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--abi" => {
+                opts.abi = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--target" => {
+                opts.target = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--source" | "--registry" | "--feed" => {
+                opts.registry = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            "--source-pubkey" | "--feed-pubkey" => {
+                opts.source_pubkeys.push(pair.1)
+                return .Some(i + 1)
+            },
+            "--color" => {
+                let mode = ColorMode.parse(pair.1) catch {
+                    err => fail usage_err(err.display()),
+                }
+                opts.color = mode
+                return .Some(i + 1)
+            },
+            "--config" => {
+                opts.config = .Some(pair.1)
+                return .Some(i + 1)
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn extract_global_flags(args: [str]) -> (CliOptions, Vec<str>, bool, bool) fails { UsageError } {
+    let opts = CliOptions.default()
+    let rest: Vec<str> = []
+    let help = false
+    let version = false
+    let after_dd = false
+    let exec_mode = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if after_dd || exec_mode {
+            rest.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            if !rest.is_empty() && (rest[0] == "exec" || rest[0] == "x") {
+                rest.push(arg.clone())
+                after_dd = true
+                i += 1
+                continue
+            }
+            after_dd = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            help = true
+            i += 1
+            continue
+        }
+        if arg == "-V" || arg == "--version" {
+            version = true
+            i += 1
+            continue
+        }
+        // In `vget exec <bin> <args...>`, trailing flags belong to `<bin>`.
+        if rest.len() >= 2 && (rest[0] == "exec" || rest[0] == "x") {
+            exec_mode = true
+            rest.push(arg.clone())
+            i += 1
+            continue
+        }
+        if consume_global_flag(args, i, mut opts)? is .Some(next) {
+            i = next
+            continue
+        }
+        rest.push(arg.clone())
+        i += 1
+    }
+    (opts, rest, help, version)
+}
+
+priv fn parse_render_format(raw: str) -> RenderFormatArg fails { UsageError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "toml" => .Toml,
+        "yaml" | "yml" => .Yaml,
+        "json" => .Json,
+        _ => fail usage_err("invalid --format '$raw' (expected toml, yaml, or json)"),
+    }
+}
+
+priv fn parse_init_kind(raw: str) -> InitKindArg fails { UsageError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "package" => .Package,
+        "meta" => .Meta,
+        "external" => .External,
+        _ => fail usage_err("invalid --kind '$raw' (expected package, meta, or external)"),
+    }
+}
+
+priv fn parse_init_format(raw: str) -> InitFormatArg fails { UsageError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "ts" => .Ts,
+        "vts" => .Vts,
+        "js" => .Js,
+        "vjs" => .Vjs,
+        "vsh" => .Vsh,
+        "vash" => .Vash,
+        "toml" => .Toml,
+        "yaml" | "yml" => .Yaml,
+        _ => fail usage_err("invalid --format '$raw' (expected vsh, vash, ts, vts, js, vjs, toml, or yaml)"),
+    }
+}
+
+priv fn reject_unknown_flag(arg: str, sub: str) fails { UsageError } {
+    fail usage_err("unexpected argument '$arg' for $sub")
+}
+
+priv fn require_pos(pos: [str], min: u64, usage: str) fails { UsageError } {
+    if pos.len() < min {
+        fail usage_err("missing required argument; usage: $usage")
+    }
+}
+
+priv fn parse_install(args: [str]) -> Command fails { UsageError } {
+    let targets: Vec<str> = []
+    let provider: Option<str> = .None
+    let verify_sig = false
+    let sig: Option<str> = .None
+    let pubkeys: Vec<str> = []
+    let side_by_side = false
+    let no_deps = false
+    let no_activate = false
+    let deny_scripts = false
+    let deny_services = false
+    let deny_scheduled_tasks = false
+    let deny_kill_processes = false
+    let accept_script_modules: Vec<str> = []
+    let accept_all_demands = false
+    let no_desktop = false
+    let no_menu = false
+    let no_file_extensions = false
+    let no_xdg = false
+    let interactive = false
+    let pin = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--provider" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                provider = .Some(v)
+                i = n
+            },
+            "--verify-sig" => {
+                verify_sig = true
+                i += 1
+            },
+            "--sig" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                sig = .Some(v)
+                i = n
+            },
+            "--pubkey" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                pubkeys.push(v)
+                i = n
+            },
+            "--side-by-side" | "--sbs" | "--versioned" | "--multi" => {
+                side_by_side = true
+                i += 1
+            },
+            "--no-deps" => {
+                no_deps = true
+                i += 1
+            },
+            "--no-activate" => {
+                no_activate = true
+                i += 1
+            },
+            "--deny-scripts" => {
+                deny_scripts = true
+                i += 1
+            },
+            "--deny-services" => {
+                deny_services = true
+                i += 1
+            },
+            "--deny-scheduled-tasks" => {
+                deny_scheduled_tasks = true
+                i += 1
+            },
+            "--deny-kill-processes" => {
+                deny_kill_processes = true
+                i += 1
+            },
+            "--accept-script-module" | "--accept-demand" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                accept_script_modules.push(v)
+                i = n
+            },
+            "--accept-all-demands" => {
+                accept_all_demands = true
+                i += 1
+            },
+            "--no-desktop" => {
+                no_desktop = true
+                i += 1
+            },
+            "--no-menu" => {
+                no_menu = true
+                i += 1
+            },
+            "--no-file-extensions" => {
+                no_file_extensions = true
+                i += 1
+            },
+            "--no-xdg" => {
+                no_xdg = true
+                i += 1
+            },
+            "--interactive" => {
+                interactive = true
+                i += 1
+            },
+            "--pin" => {
+                pin = true
+                i += 1
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--provider" => { provider = .Some(pair.1); i += 1; continue },
+                        "--sig" => { sig = .Some(pair.1); i += 1; continue },
+                        "--pubkey" => { pubkeys.push(pair.1); i += 1; continue },
+                        "--accept-script-module" | "--accept-demand" => {
+                            accept_script_modules.push(pair.1)
+                            i += 1
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "install")?
+                }
+                targets.push(arg.clone())
+                i += 1
+            },
+        }
+    }
+    if targets.is_empty() {
+        fail usage_err("missing target; usage: vget install [OPTIONS] <target>...")
+    }
+    if pin && side_by_side {
+        fail usage_err("--pin cannot be combined with --side-by-side")
+    }
+    .Install {
+        targets: targets,
+        provider: provider,
+        verify_sig: verify_sig,
+        sig: sig,
+        pubkeys: pubkeys,
+        side_by_side: side_by_side,
+        no_deps: no_deps,
+        no_activate: no_activate,
+        deny_scripts: deny_scripts,
+        deny_services: deny_services,
+        deny_scheduled_tasks: deny_scheduled_tasks,
+        deny_kill_processes: deny_kill_processes,
+        accept_script_modules: accept_script_modules,
+        accept_all_demands: accept_all_demands,
+        no_desktop: no_desktop,
+        no_menu: no_menu,
+        no_file_extensions: no_file_extensions,
+        no_xdg: no_xdg,
+        interactive: interactive,
+        pin: pin,
+    }
+}
+
+priv fn parse_uninstall(args: [str]) -> Command fails { UsageError } {
+    let package_ids: Vec<str> = []
+    let version: Option<str> = .None
+    let all_versions = false
+    let purge = false
+    let cascade = false
+    let deny_scripts = false
+    let accept_script_modules: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--version" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                version = .Some(v)
+                i = n
+            },
+            "-a" | "--all" | "--all-versions" => {
+                all_versions = true
+                i += 1
+            },
+            "--purge" => {
+                purge = true
+                i += 1
+            },
+            "--cascade" => {
+                cascade = true
+                i += 1
+            },
+            "--deny-scripts" => {
+                deny_scripts = true
+                i += 1
+            },
+            "--accept-script-module" | "--accept-demand" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                accept_script_modules.push(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--version" => { version = .Some(pair.1); i += 1; continue },
+                        "--accept-script-module" | "--accept-demand" => {
+                            accept_script_modules.push(pair.1)
+                            i += 1
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "uninstall")?
+                }
+                package_ids.push(arg.clone())
+                i += 1
+            },
+        }
+    }
+    if package_ids.is_empty() {
+        fail usage_err("missing package id; usage: vget uninstall [OPTIONS] <package-id>...")
+    }
+    if version.is_some() && all_versions {
+        fail usage_err("--version cannot be combined with --all-versions")
+    }
+    .Uninstall {
+        package_ids: package_ids,
+        version: version,
+        all_versions: all_versions,
+        purge: purge,
+        cascade: cascade,
+        deny_scripts: deny_scripts,
+        accept_script_modules: accept_script_modules,
+    }
+}
+
+priv fn parse_upgrade(args: [str]) -> Command fails { UsageError } {
+    let package_id: Option<str> = .None
+    let all = false
+    let allow_major = false
+    let deny_scripts = false
+    let accept_script_modules: Vec<str> = []
+    let verify_sig = false
+    let pub_key: Option<str> = .None
+    let no_deps = false
+    let ignore_pin = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--all" => { all = true; i += 1 },
+            "--allow-major" => { allow_major = true; i += 1 },
+            "--deny-scripts" => { deny_scripts = true; i += 1 },
+            "--verify-sig" => { verify_sig = true; i += 1 },
+            "--no-deps" => { no_deps = true; i += 1 },
+            "--ignore-pin" => { ignore_pin = true; i += 1 },
+            "--pub-key" | "--pubkey" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                pub_key = .Some(v)
+                i = n
+            },
+            "--accept-script-module" | "--accept-demand" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                accept_script_modules.push(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--pub-key" | "--pubkey" => { pub_key = .Some(pair.1); i += 1; continue },
+                        "--accept-script-module" | "--accept-demand" => {
+                            accept_script_modules.push(pair.1)
+                            i += 1
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "upgrade")?
+                }
+                if package_id.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget upgrade [OPTIONS] <package-id>|--all")
+                }
+                package_id = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    if all && package_id.is_some() {
+        fail usage_err("--all cannot be combined with a package id")
+    }
+    if !all && package_id.is_none() {
+        fail usage_err("pass a package id or --all; usage: vget upgrade [OPTIONS] <package-id>|--all")
+    }
+    .Upgrade {
+        package_id: package_id,
+        all: all,
+        allow_major: allow_major,
+        deny_scripts: deny_scripts,
+        accept_script_modules: accept_script_modules,
+        verify_sig: verify_sig,
+        pub_key: pub_key,
+        no_deps: no_deps,
+        ignore_pin: ignore_pin,
+    }
+}
+
+priv fn parse_apply(args: [str]) -> Command fails { UsageError } {
+    let profile: Option<str> = .None
+    let diff = false
+    let reboot_policy: Option<str> = .None
+    let resume: Option<Option<str>> = .None
+    let resume_on_boot = false
+    let ignore_reboot_barrier = false
+    let status: Option<Option<str>> = .None
+    let vars: Vec<str> = []
+    let deny_scripts = false
+    let accept_script_modules: Vec<str> = []
+    let verify_sig = false
+    let pub_key: Option<str> = .None
+    let section: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--diff" => { diff = true; i += 1 },
+            "--resume-on-boot" => { resume_on_boot = true; i += 1 },
+            "--ignore-reboot-barrier" => { ignore_reboot_barrier = true; i += 1 },
+            "--deny-scripts" => { deny_scripts = true; i += 1 },
+            "--verify-sig" => { verify_sig = true; i += 1 },
+            "--reboot-policy" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                reboot_policy = .Some(v)
+                i = n
+            },
+            "--resume" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    resume = .Some(.Some(args[i + 1].clone()))
+                    i += 2
+                } else {
+                    resume = .Some(.None)
+                    i += 1
+                }
+            },
+            "--status" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                    status = .Some(.Some(args[i + 1].clone()))
+                    i += 2
+                } else {
+                    status = .Some(.None)
+                    i += 1
+                }
+            },
+            "--var" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                vars.push(v)
+                i = n
+            },
+            "--accept-script-module" | "--accept-demand" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                accept_script_modules.push(v)
+                i = n
+            },
+            "--pub-key" | "--pubkey" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                pub_key = .Some(v)
+                i = n
+            },
+            "--section" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                section = .Some(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--reboot-policy" => { reboot_policy = .Some(pair.1); i += 1; continue },
+                        "--resume" => { resume = .Some(.Some(pair.1)); i += 1; continue },
+                        "--status" => { status = .Some(.Some(pair.1)); i += 1; continue },
+                        "--var" => { vars.push(pair.1); i += 1; continue },
+                        "--accept-script-module" | "--accept-demand" => {
+                            accept_script_modules.push(pair.1)
+                            i += 1
+                            continue
+                        },
+                        "--pub-key" | "--pubkey" => { pub_key = .Some(pair.1); i += 1; continue },
+                        "--section" => { section = .Some(pair.1); i += 1; continue },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "apply")?
+                }
+                if profile.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget apply [OPTIONS] [profile]")
+                }
+                profile = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    if reboot_policy is .Some(p) {
+        match p {
+            "defer" | "prompt" | "auto" | "never" => {},
+            _ => fail usage_err("invalid --reboot-policy '$p' (expected defer, prompt, auto, or never)"),
+        }
+    }
+    if ignore_reboot_barrier && resume.is_none() {
+        fail usage_err("--ignore-reboot-barrier requires --resume")
+    }
+    .Apply {
+        profile: profile,
+        diff: diff,
+        reboot_policy: reboot_policy,
+        resume: resume,
+        resume_on_boot: resume_on_boot,
+        ignore_reboot_barrier: ignore_reboot_barrier,
+        status: status,
+        vars: vars,
+        deny_scripts: deny_scripts,
+        accept_script_modules: accept_script_modules,
+        verify_sig: verify_sig,
+        pub_key: pub_key,
+        section: section,
+    }
+}
+
+priv fn parse_resume(args: [str]) -> Command fails { UsageError } {
+    let run_id: Option<str> = .None
+    let reboot_policy: Option<str> = .None
+    let ignore_reboot_barrier = false
+    let vars: Vec<str> = []
+    let deny_scripts = false
+    let accept_script_modules: Vec<str> = []
+    let verify_sig = false
+    let pub_key: Option<str> = .None
+    let section: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--ignore-reboot-barrier" => { ignore_reboot_barrier = true; i += 1 },
+            "--deny-scripts" => { deny_scripts = true; i += 1 },
+            "--verify-sig" => { verify_sig = true; i += 1 },
+            "--reboot-policy" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                reboot_policy = .Some(v)
+                i = n
+            },
+            "--var" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                vars.push(v)
+                i = n
+            },
+            "--accept-script-module" | "--accept-demand" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                accept_script_modules.push(v)
+                i = n
+            },
+            "--pub-key" | "--pubkey" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                pub_key = .Some(v)
+                i = n
+            },
+            "--section" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                section = .Some(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--reboot-policy" => { reboot_policy = .Some(pair.1); i += 1; continue },
+                        "--var" => { vars.push(pair.1); i += 1; continue },
+                        "--section" => { section = .Some(pair.1); i += 1; continue },
+                        "--pub-key" | "--pubkey" => { pub_key = .Some(pair.1); i += 1; continue },
+                        "--accept-script-module" | "--accept-demand" => { accept_script_modules.push(pair.1); i += 1; continue },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "resume")?
+                }
+                if run_id.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget resume [OPTIONS] [run-id]")
+                }
+                run_id = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    .Resume {
+        run_id: run_id,
+        reboot_policy: reboot_policy,
+        ignore_reboot_barrier: ignore_reboot_barrier,
+        vars: vars,
+        deny_scripts: deny_scripts,
+        accept_script_modules: accept_script_modules,
+        verify_sig: verify_sig,
+        pub_key: pub_key,
+        section: section,
+    }
+}
+
+priv fn parse_render(args: [str]) -> Command fails { UsageError } {
+    let source: Option<str> = .None
+    let format: Option<RenderFormatArg> = .None
+    let output: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let write = false
+    let check = false
+    let vars: Vec<str> = []
+    let section: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--format" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                format = .Some(parse_render_format(v)?)
+                i = n
+            },
+            "-o" | "--output" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                output = .Some(v)
+                i = n
+            },
+            "--out-dir" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                out_dir = .Some(v)
+                i = n
+            },
+            "-w" | "--write" => { write = true; i += 1 },
+            "--check" => { check = true; i += 1 },
+            "--var" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                vars.push(v)
+                i = n
+            },
+            "--section" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                section = .Some(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--format" => { format = .Some(parse_render_format(pair.1)?); i += 1; continue },
+                        "--output" => { output = .Some(pair.1); i += 1; continue },
+                        "--out-dir" => { out_dir = .Some(pair.1); i += 1; continue },
+                        "--var" => { vars.push(pair.1); i += 1; continue },
+                        "--section" => { section = .Some(pair.1); i += 1; continue },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "render")?
+                }
+                if source.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget render [OPTIONS] [source]")
+                }
+                source = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    .Render {
+        source: source,
+        format: format,
+        output: output,
+        out_dir: out_dir,
+        write: write,
+        check: check,
+        vars: vars,
+        section: section,
+    }
+}
+
+priv fn parse_validate(args: [str]) -> Command fails { UsageError } {
+    let manifest: Option<str> = .None
+    let section: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--section" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                section = .Some(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    if pair.0 == "--section" {
+                        section = .Some(pair.1)
+                        i += 1
+                        continue
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "validate")?
+                }
+                if manifest.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget validate [OPTIONS] <manifest>")
+                }
+                manifest = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    let .Some(m) = manifest else {
+        fail usage_err("missing manifest; usage: vget validate [OPTIONS] <manifest>")
+    }
+    .Validate { manifest: m, section: section }
+}
+
+priv fn parse_plan(args: [str]) -> Command fails { UsageError } {
+    let target: Option<str> = .None
+    let provider: Option<str> = .None
+    let verify_sig = false
+    let pubkeys: Vec<str> = []
+    let section: Option<str> = .None
+    let vars: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--provider" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                provider = .Some(v)
+                i = n
+            },
+            "--verify-sig" => { verify_sig = true; i += 1 },
+            "--pubkey" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                pubkeys.push(v)
+                i = n
+            },
+            "--section" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                section = .Some(v)
+                i = n
+            },
+            "--var" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                vars.push(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--provider" => { provider = .Some(pair.1); i += 1; continue },
+                        "--pubkey" => { pubkeys.push(pair.1); i += 1; continue },
+                        "--section" => { section = .Some(pair.1); i += 1; continue },
+                        "--var" => { vars.push(pair.1); i += 1; continue },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "plan")?
+                }
+                if target.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget plan [OPTIONS] <target>")
+                }
+                target = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    let .Some(t) = target else {
+        fail usage_err("missing target; usage: vget plan [OPTIONS] <target>")
+    }
+    .Plan { target: t, provider: provider, verify_sig: verify_sig, pubkeys: pubkeys, section: section, vars: vars }
+}
+
+priv fn parse_pack(args: [str]) -> Command fails { UsageError } {
+    let source: Option<str> = .None
+    let output: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let vars: Vec<str> = []
+    let sign_key: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "-o" | "--output" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                output = .Some(v)
+                i = n
+            },
+            "--out-dir" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                out_dir = .Some(v)
+                i = n
+            },
+            "--var" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                vars.push(v)
+                i = n
+            },
+            "--sign-key" => {
+                let (v, n) = take_flag_value(args, i, arg)?
+                sign_key = .Some(v)
+                i = n
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--output" => { output = .Some(pair.1); i += 1; continue },
+                        "--out-dir" => { out_dir = .Some(pair.1); i += 1; continue },
+                        "--var" => { vars.push(pair.1); i += 1; continue },
+                        "--sign-key" => { sign_key = .Some(pair.1); i += 1; continue },
+                        _ => {},
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    reject_unknown_flag(arg, "pack")?
+                }
+                if source.is_some() {
+                    fail usage_err("unexpected argument '$arg'; usage: vget pack [OPTIONS] <source>")
+                }
+                source = .Some(arg.clone())
+                i += 1
+            },
+        }
+    }
+    let .Some(s) = source else {
+        fail usage_err("missing source; usage: vget pack [OPTIONS] <source>")
+    }
+    .Pack { source: s, output: output, out_dir: out_dir, vars: vars, sign_key: sign_key }
+}
+
+priv fn parse_sources(args: [str]) -> Command fails { UsageError } {
+    if args.is_empty() {
+        fail usage_err("missing subcommand for registry (expected init, publish, sign, verify, index, yank, unyank, prune, alias, set-latest, list, show, search, tags, aliases, resolve, add, remove, or set-default)")
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    match sub {
+        "init" => {
+            let pos: Vec<str> = []
+            let name = "vaelget-local"
+            let base_url: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--name" => { let (v, n) = take_flag_value(rest, i, "--name")?; name = v; i = n },
+                    "--base-url" => { let (v, n) = take_flag_value(rest, i, "--base-url")?; base_url = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry init")?,
+                    a => { pos.push(a.clone()); i += 1 },
+                }
+            }
+            require_pos(pos.view_of(), 1, "vget registry init <dir> [--name NAME] [--base-url URL]")?
+            .Sources { action: .Init { dir: pos[0].clone(), name: name, base_url: base_url } }
+        },
+        "publish" => {
+            let pos: Vec<str> = []
+            let force = false
+            let vars: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--var" => { let (v, n) = take_flag_value(rest, i, "--var")?; vars.push(v); i = n },
+                    "--force" => { force = true; i += 1 },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry publish")?,
+                    a => { pos.push(a.clone()); i += 1 },
+                }
+            }
+            require_pos(pos.view_of(), 2, "vget registry publish <dir> <artifact> [--force]")?
+            .Sources { action: .Publish { dir: pos[0].clone(), artifact: pos[1].clone(), force: force, vars: vars } }
+        },
+        "search" | "find" => {
+            let query = ""
+            let has_query = false
+            let tags: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--tag" => { let (v, n) = take_flag_value(rest, i, "--tag")?; tags.push(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry search")?,
+                    a => {
+                        if has_query { reject_unknown_flag(a, "registry search")? }
+                        query = a.clone()
+                        has_query = true
+                        i += 1
+                    },
+                }
+            }
+            .Sources { action: .Search { query: query, tags: tags } }
+        },
+        "tags" => .Sources { action: .Tags },
+        "aliases" => .Sources { action: .Aliases },
+        "approve-alias" => {
+            let pos: Vec<str> = []
+            let force = false
+            for a in rest {
+                if a == "--force" {
+                    force = true
+                } else if a.starts_with("-") {
+                    reject_unknown_flag(a, "registry approve-alias")?
+                } else {
+                    pos.push(a.clone())
+                }
+            }
+            require_pos(pos.view_of(), 3, "vget registry approve-alias <dir> <alias> <package-id> [--force]")?
+            .Sources { action: .ApproveAlias { dir: pos[0].clone(), alias: pos[1].clone(), package_id: pos[2].clone(), force: force } }
+        },
+        "revoke-alias" => {
+            let pos: Vec<str> = []
+            for a in rest {
+                if a.starts_with("-") { reject_unknown_flag(a, "registry revoke-alias")? }
+                pos.push(a.clone())
+            }
+            require_pos(pos.view_of(), 2, "vget registry revoke-alias <dir> <alias>")?
+            .Sources { action: .RevokeAlias { dir: pos[0].clone(), alias: pos[1].clone() } }
+        },
+        "alias" => {
+            if rest.is_empty() {
+                return .Sources { action: .Alias { action: .List } }
+            }
+            match rest[0] {
+                "list" | "ls" => .Sources { action: .Alias { action: .List } },
+                "add" | "approve" => {
+                    let pos: Vec<str> = []
+                    let force = false
+                    for a in rest[1..rest.len()] {
+                        if a == "--force" {
+                            force = true
+                        } else if a.starts_with("-") {
+                            reject_unknown_flag(a, "registry alias add")?
+                        } else {
+                            pos.push(a.clone())
+                        }
+                    }
+                    require_pos(pos.view_of(), 3, "vget registry alias add <dir> <alias> <package-id> [--force]")?
+                    .Sources { action: .Alias { action: .Add { dir: pos[0].clone(), alias: pos[1].clone(), package_id: pos[2].clone(), force: force } } }
+                },
+                "revoke" | "remove" | "rm" => {
+                    require_pos(rest, 3, "vget registry alias revoke <dir> <alias>")?
+                    .Sources { action: .Alias { action: .Revoke { dir: rest[1].clone(), alias: rest[2].clone() } } }
+                },
+                other => fail usage_err("unknown registry alias subcommand '$other' (expected add, revoke, or list)"),
+            }
+        },
+        "show" | "info" => {
+            require_pos(rest, 1, "vget registry show <package-id>")?
+            .Sources { action: .Show { package_id: rest[0].clone() } }
+        },
+        "resolve" => {
+            let pkg: Option<str> = .None
+            let version: Option<str> = .None
+            let provider: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--version" => { let (v, n) = take_flag_value(rest, i, "--version")?; version = .Some(v); i = n },
+                    "--provider" => { let (v, n) = take_flag_value(rest, i, "--provider")?; provider = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry resolve")?,
+                    a => { pkg = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(p) = pkg else { fail usage_err("missing package id; usage: vget registry resolve <package-id>") }
+            .Sources { action: .Resolve { package_id: p, version: version, provider: provider } }
+        },
+        "index" | "build" | "crawl" => {
+            let source: Option<str> = .None
+            let out: Option<str> = .None
+            let name = "vaelget-local"
+            let base_url: Option<str> = .None
+            let force = false
+            let vars: Vec<str> = []
+            let sign_key: Option<str> = .None
+            let sign_packages = false
+            let expires_in: Option<str> = .None
+            let aliases: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "-o" | "--out" => { let (v, n) = take_flag_value(rest, i, rest[i])?; out = .Some(v); i = n },
+                    "--name" => { let (v, n) = take_flag_value(rest, i, "--name")?; name = v; i = n },
+                    "--base-url" => { let (v, n) = take_flag_value(rest, i, "--base-url")?; base_url = .Some(v); i = n },
+                    "--force" => { force = true; i += 1 },
+                    "--var" => { let (v, n) = take_flag_value(rest, i, "--var")?; vars.push(v); i = n },
+                    "--sign-key" => { let (v, n) = take_flag_value(rest, i, "--sign-key")?; sign_key = .Some(v); i = n },
+                    "--sign-packages" => { sign_packages = true; i += 1 },
+                    "--expires-in" => { let (v, n) = take_flag_value(rest, i, "--expires-in")?; expires_in = .Some(v); i = n },
+                    "--aliases" => { let (v, n) = take_flag_value(rest, i, "--aliases")?; aliases = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry index")?,
+                    a => { source = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(s) = source else { fail usage_err("missing source; usage: vget registry index <source> --out <dir>") }
+            let .Some(o) = out else { fail usage_err("missing --out <dir>; usage: vget registry index <source> --out <dir>") }
+            .Sources {
+                action: .Index {
+                    source: s, out: o, name: name, base_url: base_url, force: force,
+                    vars: vars, sign_key: sign_key, sign_packages: sign_packages,
+                    expires_in: expires_in, aliases: aliases,
+                },
+            }
+        },
+        "set-latest" => {
+            require_pos(rest, 3, "vget registry set-latest <dir> <package-id> <version>")?
+            .Sources { action: .SetLatest { dir: rest[0].clone(), package_id: rest[1].clone(), version: rest[2].clone() } }
+        },
+        "yank" => {
+            require_pos(rest, 3, "vget registry yank <dir> <package-id> <version>")?
+            .Sources { action: .Yank { dir: rest[0].clone(), package_id: rest[1].clone(), version: rest[2].clone(), yanked: true } }
+        },
+        "unyank" => {
+            require_pos(rest, 3, "vget registry unyank <dir> <package-id> <version>")?
+            .Sources { action: .Yank { dir: rest[0].clone(), package_id: rest[1].clone(), version: rest[2].clone(), yanked: false } }
+        },
+        "prune" => {
+            require_pos(rest, 1, "vget registry prune <dir>")?
+            .Sources { action: .Prune { dir: rest[0].clone() } }
+        },
+        "sign" => {
+            let dir: Option<str> = .None
+            let key: Option<str> = .None
+            let expires_in: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--key" => { let (v, n) = take_flag_value(rest, i, "--key")?; key = .Some(v); i = n },
+                    "--expires-in" => { let (v, n) = take_flag_value(rest, i, "--expires-in")?; expires_in = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry sign")?,
+                    a => { dir = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(d) = dir else { fail usage_err("missing dir; usage: vget registry sign <dir> --key <key>") }
+            let .Some(k) = key else { fail usage_err("missing --key; usage: vget registry sign <dir> --key <key>") }
+            .Sources { action: .Sign { dir: d, key: k, expires_in: expires_in } }
+        },
+        "verify" => {
+            let feed: Option<str> = .None
+            let pubkeys: Vec<str> = []
+            let require_sig = false
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--pubkey" => { let (v, n) = take_flag_value(rest, i, "--pubkey")?; pubkeys.push(v); i = n },
+                    "--require-sig" => { require_sig = true; i += 1 },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry verify")?,
+                    a => { feed = .Some(a.clone()); i += 1 },
+                }
+            }
+            .Sources { action: .Verify { feed: feed, pubkeys: pubkeys, require_sig: require_sig } }
+        },
+        "list" | "ls" => .Sources { action: .List },
+        "add" => {
+            let pos: Vec<str> = []
+            let is_default = false
+            let pubkeys: Vec<str> = []
+            let require_signed = false
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--default" => { is_default = true; i += 1 },
+                    "--require-signed" => { require_signed = true; i += 1 },
+                    "--pubkey" => { let (v, n) = take_flag_value(rest, i, "--pubkey")?; pubkeys.push(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "registry add")?,
+                    a => { pos.push(a.clone()); i += 1 },
+                }
+            }
+            require_pos(pos.view_of(), 2, "vget registry add <name> <location>")?
+            .Sources { action: .Add { name: pos[0].clone(), location: pos[1].clone(), is_default: is_default, pubkeys: pubkeys, require_signed: require_signed } }
+        },
+        "remove" | "rm" => {
+            require_pos(rest, 1, "vget registry remove <name>")?
+            .Sources { action: .Remove { name: rest[0].clone() } }
+        },
+        "set-default" => {
+            require_pos(rest, 1, "vget registry set-default <name>")?
+            .Sources { action: .SetDefault { name: rest[0].clone() } }
+        },
+        other => fail usage_err("unrecognized registry subcommand '$other'"),
+    }
+}
+
+priv fn parse_shell(args: [str]) -> Command fails { UsageError } {
+    if args.is_empty() {
+        fail usage_err("missing subcommand for shell (expected init, hook, activate, deactivate, or completion)")
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    match sub {
+        "init" | "hook" => {
+            let shell: Option<str> = .None
+            let shims = false
+            for a in rest {
+                if a == "--shims" {
+                    shims = true
+                } else if a.starts_with("-") {
+                    reject_unknown_flag(a, "shell $sub")?
+                } else {
+                    shell = .Some(a.clone())
+                }
+            }
+            let .Some(sh) = shell else { fail usage_err("missing shell; usage: vget shell $sub <shell>") }
+            if sub == "init" {
+                .Shell { action: .Init { shell: sh, shims: shims } }
+            } else {
+                .Shell { action: .Hook { shell: sh, shims: shims } }
+            }
+        },
+        "activate" => {
+            let pos: Vec<str> = []
+            let deactivate = false
+            let hook = false
+            for a in rest {
+                match a {
+                    "--deactivate" => deactivate = true,
+                    "--hook" => hook = true,
+                    _ if a.starts_with("-") => reject_unknown_flag(a, "shell activate")?,
+                    _ => pos.push(a.clone()),
+                }
+            }
+            require_pos(pos.view_of(), 1, "vget shell activate <shell> [path] [--deactivate] [--hook]")?
+            let path: Option<str> = if pos.len() > 1 { .Some(pos[1].clone()) } else { .None }
+            .Shell { action: .Activate { shell: pos[0].clone(), path: path, deactivate: deactivate, hook: hook } }
+        },
+        "deactivate" => {
+            require_pos(rest, 1, "vget shell deactivate <shell> [path]")?
+            let path: Option<str> = if rest.len() > 1 { .Some(rest[1].clone()) } else { .None }
+            .Shell { action: .Deactivate { shell: rest[0].clone(), path: path } }
+        },
+        "completion" | "completions" => {
+            require_pos(rest, 1, "vget shell completion <shell>")?
+            .Shell { action: .Completion { shell: rest[0].clone() } }
+        },
+        other => fail usage_err("unrecognized shell subcommand '$other'"),
+    }
+}
+
+priv fn parse_command(pos: [str]) -> Command fails { UsageError } {
+    let cmd = pos[0]
+    let rest = pos[1..pos.len()]
+    match cmd {
+        "apply" => parse_apply(rest)?,
+        "resume" => parse_resume(rest)?,
+        "status" => {
+            let id: Option<str> = if rest.is_empty() { .None } else { .Some(rest[0].clone()) }
+            .Status { run_id: id }
+        },
+        "drift" | "check" => {
+            let profile: Option<str> = .None
+            let vars: Vec<str> = []
+            let section: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--var" => { let (v, n) = take_flag_value(rest, i, "--var")?; vars.push(v); i = n },
+                    "--section" => { let (v, n) = take_flag_value(rest, i, "--section")?; section = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, cmd)?,
+                    a => { profile = .Some(a.clone()); i += 1 },
+                }
+            }
+            .Drift { profile: profile, vars: vars, section: section }
+        },
+        "keygen" => {
+            let out: Option<str> = .None
+            let pub_out: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "-o" | "--out" => { let (v, n) = take_flag_value(rest, i, rest[i])?; out = .Some(v); i = n },
+                    "--pub-out" => { let (v, n) = take_flag_value(rest, i, "--pub-out")?; pub_out = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "keygen")?,
+                    a => {
+                        if out.is_some() { reject_unknown_flag(a, "keygen")? }
+                        out = .Some(a.clone())
+                        i += 1
+                    },
+                }
+            }
+            let .Some(o) = out else { fail usage_err("missing --out; usage: vget keygen --out <path> [--pub-out <path>]") }
+            .Keygen { out: o, pub_out: pub_out }
+        },
+        "sign" => {
+            let artifact: Option<str> = .None
+            let key: Option<str> = .None
+            let output: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--key" => { let (v, n) = take_flag_value(rest, i, "--key")?; key = .Some(v); i = n },
+                    "-o" | "--output" => { let (v, n) = take_flag_value(rest, i, rest[i])?; output = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "sign")?,
+                    a => { artifact = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(art) = artifact else { fail usage_err("missing artifact; usage: vget sign <artifact> --key <key>") }
+            let .Some(k) = key else { fail usage_err("missing --key; usage: vget sign <artifact> --key <key>") }
+            .Sign { artifact: art, key: k, output: output }
+        },
+        "verify-sig" => {
+            let artifact: Option<str> = .None
+            let sig: Option<str> = .None
+            let pubkeys: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--sig" => { let (v, n) = take_flag_value(rest, i, "--sig")?; sig = .Some(v); i = n },
+                    "--pubkey" => { let (v, n) = take_flag_value(rest, i, "--pubkey")?; pubkeys.push(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "verify-sig")?,
+                    a => { artifact = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(art) = artifact else { fail usage_err("missing artifact; usage: vget verify-sig <artifact> [--sig <sig>] [--pubkey <key>]") }
+            .VerifySig { artifact: art, sig: sig, pubkeys: pubkeys }
+        },
+        "init" => {
+            let dir: Option<str> = .None
+            let id: Option<str> = .None
+            let version = "0.1.0"
+            let kind: InitKindArg = .Package
+            let format: InitFormatArg = .Ts
+            let no_types = false
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--id" => { let (v, n) = take_flag_value(rest, i, "--id")?; id = .Some(v); i = n },
+                    "--version" => { let (v, n) = take_flag_value(rest, i, "--version")?; version = v; i = n },
+                    "--kind" => { let (v, n) = take_flag_value(rest, i, "--kind")?; kind = parse_init_kind(v)?; i = n },
+                    "--format" => { let (v, n) = take_flag_value(rest, i, "--format")?; format = parse_init_format(v)?; i = n },
+                    "--no-types" => { no_types = true; i += 1 },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "init")?,
+                    a => { dir = .Some(a.clone()); i += 1 },
+                }
+            }
+            .Init { dir: dir, id: id, version: version, kind: kind, format: format, no_types: no_types }
+        },
+        "render" | "gen" | "generate" => parse_render(rest)?,
+        "types" => {
+            let output: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "-o" | "--output" => { let (v, n) = take_flag_value(rest, i, rest[i])?; output = .Some(v); i = n },
+                    a => reject_unknown_flag(a, "types")?,
+                }
+            }
+            .Types { output: output }
+        },
+        "pack" => parse_pack(rest)?,
+        "pack-bin" => {
+            let binary: Option<str> = .None
+            let id: Option<str> = .None
+            let version = "0.1.0"
+            let name: Option<str> = .None
+            let output: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--id" => { let (v, n) = take_flag_value(rest, i, "--id")?; id = .Some(v); i = n },
+                    "--version" => { let (v, n) = take_flag_value(rest, i, "--version")?; version = v; i = n },
+                    "--name" => { let (v, n) = take_flag_value(rest, i, "--name")?; name = .Some(v); i = n },
+                    "-o" | "--output" => { let (v, n) = take_flag_value(rest, i, rest[i])?; output = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "pack-bin")?,
+                    a => { binary = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(b) = binary else { fail usage_err("missing binary; usage: vget pack-bin <binary> --id <id>") }
+            let .Some(pkg_id) = id else { fail usage_err("missing --id; usage: vget pack-bin <binary> --id <id>") }
+            .PackBin { binary: b, id: pkg_id, version: version, name: name, output: output }
+        },
+        "install-bin" => {
+            let binary: Option<str> = .None
+            let id: Option<str> = .None
+            let version = "0.1.0"
+            let name: Option<str> = .None
+            let side_by_side = false
+            let no_activate = false
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--id" => { let (v, n) = take_flag_value(rest, i, "--id")?; id = .Some(v); i = n },
+                    "--version" => { let (v, n) = take_flag_value(rest, i, "--version")?; version = v; i = n },
+                    "--name" => { let (v, n) = take_flag_value(rest, i, "--name")?; name = .Some(v); i = n },
+                    "--side-by-side" | "--sbs" | "--versioned" | "--multi" => { side_by_side = true; i += 1 },
+                    "--no-activate" => { no_activate = true; i += 1 },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "install-bin")?,
+                    a => { binary = .Some(a.clone()); i += 1 },
+                }
+            }
+            let .Some(b) = binary else { fail usage_err("missing binary; usage: vget install-bin <binary>") }
+            .InstallBin { binary: b, id: id, version: version, name: name, side_by_side: side_by_side, no_activate: no_activate }
+        },
+        "demands" => {
+            require_pos(rest, 1, "vget demands <target>")?
+            .Demands { target: rest[0].clone() }
+        },
+        "inspect" => {
+            require_pos(rest, 1, "vget inspect <file>")?
+            .Inspect { file: rest[0].clone() }
+        },
+        "validate" => parse_validate(rest)?,
+        "plan" => parse_plan(rest)?,
+        "install" | "i" | "add" => parse_install(rest)?,
+        "uninstall" | "rm" | "remove" => parse_uninstall(rest)?,
+        "upgrade" | "up" | "update" => parse_upgrade(rest)?,
+        "outdated" => {
+            let allow_major = false
+            for a in rest {
+                if a == "--allow-major" { allow_major = true } else { reject_unknown_flag(a, "outdated")? }
+            }
+            .Outdated { allow_major: allow_major }
+        },
+        "autoremove" => {
+            let deny_scripts = false
+            let accept_script_modules: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--deny-scripts" => { deny_scripts = true; i += 1 },
+                    "--accept-script-module" | "--accept-demand" => {
+                        let (v, n) = take_flag_value(rest, i, rest[i])?
+                        accept_script_modules.push(v)
+                        i = n
+                    },
+                    a => reject_unknown_flag(a, "autoremove")?,
+                }
+            }
+            .Autoremove { deny_scripts: deny_scripts, accept_script_modules: accept_script_modules }
+        },
+        "list" | "ls" => {
+            let compact = false
+            for a in rest {
+                if a == "-z" || a == "--compact" { compact = true } else { reject_unknown_flag(a, "list")? }
+            }
+            .List { compact: compact }
+        },
+        "info" | "show" => {
+            require_pos(rest, 1, "vget info <target>")?
+            .Info { target: rest[0].clone() }
+        },
+        "search" | "find" => {
+            let query = ""
+            let tags: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--tag" => { let (v, n) = take_flag_value(rest, i, "--tag")?; tags.push(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "search")?,
+                    a => { query = a.clone(); i += 1 },
+                }
+            }
+            .Search { query: query, tags: tags }
+        },
+        "pin" => {
+            require_pos(rest, 1, "vget pin <package>...")?
+            let pkgs: Vec<str> = []
+            for a in rest { pkgs.push(a.clone()) }
+            .Pin { packages: pkgs }
+        },
+        "unpin" => {
+            require_pos(rest, 1, "vget unpin <package>...")?
+            let pkgs: Vec<str> = []
+            for a in rest { pkgs.push(a.clone()) }
+            .Unpin { packages: pkgs }
+        },
+        "pins" => {
+            if !rest.is_empty() && rest[0] != "list" && rest[0] != "ls" {
+                reject_unknown_flag(rest[0], "pins")?
+            }
+            .Pins
+        },
+        "use" => {
+            require_pos(rest, 1, "vget use <id@version | id version>")?
+            let ver: Option<str> = if rest.len() > 1 { .Some(rest[1].clone()) } else { .None }
+            .Use { target: rest[0].clone(), version: ver }
+        },
+        "versions" => {
+            let pkg: Option<str> = if rest.is_empty() { .None } else { .Some(rest[0].clone()) }
+            .Versions { package_id: pkg }
+        },
+        "verify" => {
+            require_pos(rest, 1, "vget verify <package-id>")?
+            .Verify { package_id: rest[0].clone() }
+        },
+        "which" => {
+            require_pos(rest, 1, "vget which <binary>")?
+            .Which { binary: rest[0].clone() }
+        },
+        "exec" | "x" => {
+            require_pos(rest, 1, "vget exec <binary> [args...]")?
+            let fwd: Vec<str> = []
+            for i in 1..rest.len() {
+                fwd.push(rest[i].clone())
+            }
+            .Exec { binary: rest[0].clone(), args: fwd }
+        },
+        "env" => {
+            if rest.is_empty() {
+                return .Env { action: .Show { shell: .None } }
+            }
+            match rest[0] {
+                "show" => .Env { action: .Show { shell: .None } },
+                "export" => {
+                    let sh: Option<str> = if rest.len() > 1 { .Some(rest[1].clone()) } else { .None }
+                    .Env { action: .Export { shell: sh } }
+                },
+                "--shell" => {
+                    let (v, _) = take_flag_value(rest, 0, "--shell")?
+                    .Env { action: .Show { shell: .Some(v) } }
+                },
+                other => fail usage_err("unrecognized env subcommand '$other' (expected show or export)"),
+            }
+        },
+        "config" => {
+            if rest.is_empty() {
+                fail usage_err("missing subcommand for config (expected init, show, path, or validate)")
+            }
+            match rest[0] {
+                "path" => .Config { action: .Path },
+                "show" => .Config { action: .Show },
+                "init" => {
+                    let force = false
+                    for a in rest[1..rest.len()] {
+                        if a == "--force" { force = true } else { reject_unknown_flag(a, "config init")? }
+                    }
+                    .Config { action: .Init { force: force } }
+                },
+                "validate" | "check" => {
+                    let f: Option<str> = if rest.len() > 1 { .Some(rest[1].clone()) } else { .None }
+                    .Config { action: .Validate { file: f } }
+                },
+                other => fail usage_err("unrecognized config subcommand '$other' (expected init, show, path, or validate)"),
+            }
+        },
+        "sources" | "source" | "registry" | "feed" => parse_sources(rest)?,
+        "shell" => parse_shell(rest)?,
+        "completion" | "completions" => {
+            require_pos(rest, 1, "vget completion <shell>")?
+            .Completion { shell: rest[0].clone() }
+        },
+        "doctor" | "dr" => .Doctor,
+        other => fail usage_err("unrecognized subcommand '$other'"),
+    }
+}
+
+/// Parses `vget` CLI arguments (without `argv[0]`, matching `std.os.args()`).
+pub fn parse_cli(args: [str]) -> ParseOutcome {
+    let (opts, pos, help, version) = extract_global_flags(args) catch {
+        err => return .Error { message: err.message },
+    }
+    if version {
+        return .Version
+    }
+    if help {
+        if !pos.is_empty() {
+            return .Help { text: subcommand_help_text(pos[0]) }
+        }
+        return .Help { text: help_text() }
+    }
+    if pos.is_empty() {
+        return .Error { message: "missing subcommand; run 'vget --help' for usage" }
+    }
+    if pos[0] == "help" {
+        if pos.len() == 1 {
+            return .Help { text: help_text() }
+        }
+        return .Help { text: subcommand_help_text(pos[1]) }
+    }
+    let command = parse_command(pos.view_of()) catch {
+        err => return .Error { message: err.message },
+    }
+    .Run { cli: ParsedCli { options: opts, command: command } }
+}
+
+/// Top-level `vget --help` text.
+pub fn help_text() -> str {
+    let lines: Vec<str> = [
+        "Cross-platform .vpkg package manager and application installer",
+        "",
+        "Usage: vget [OPTIONS] <COMMAND>",
+        "",
+        "Commands:",
+        "  install       Install a .vpkg, manifest, or registry package [aliases: i, add]",
+        "  uninstall     Uninstall an installed package [aliases: rm, remove]",
+        "  upgrade       Upgrade package(s) [aliases: up, update]",
+        "  outdated      List installed packages with newer compatible versions",
+        "  autoremove    Remove orphaned automatic dependencies",
+        "  list          List installed packages [aliases: ls]",
+        "  info          Show package details [aliases: show]",
+        "  search        Search active registry/feed [aliases: find]",
+        "  verify        Verify installed package SHA-256 digests",
+        "  pin           Pin installed package(s) against upgrade",
+        "  unpin         Remove upgrade pin(s)",
+        "  pins          List pinned packages",
+        "  use           Switch active side-by-side version",
+        "  versions      List installed side-by-side versions",
+        "  which         Locate an installed binary",
+        "  exec          Run an installed binary [alias: x]",
+        "  demands       Inspect capability demands report",
+        "  init          Initialize a new package manifest/config",
+        "  types         Emit TypeScript declarations for config scripts",
+        "  pack          Pack a package directory or script into .vpkg",
+        "  pack-bin      Pack a standalone binary into .vpkg",
+        "  install-bin   Directly install a standalone binary",
+        "  inspect       Inspect a .vpkg archive without extracting",
+        "  keygen        Generate an Ed25519 signing key pair",
+        "  sign          Sign an artifact with a private key",
+        "  verify-sig    Verify a detached artifact signature",
+        "  registry      Manage local/remote registries and feeds [aliases: feed, sources]",
+        "  validate      Validate a manifest, config script, or machine profile",
+        "  render        Render a config script or machine profile [aliases: gen]",
+        "  plan          Preview installation or DSC convergence plan",
+        "  apply         Apply a desired machine profile (DSC)",
+        "  resume        Resume a checkpointed DSC run",
+        "  status        Show DSC convergence run status",
+        "  drift         Check machine profile drift [alias: check]",
+        "  env           Show or export managed environment variables",
+        "  shell         Shell integration hooks and activation",
+        "  config        Manage Vaelget config.toml (init, show, path, validate)",
+        "  doctor        Diagnose Vaelget installation and setup [alias: dr]",
+        "",
+        "Options:",
+        "      --scope <SCOPE>          project, user, global|machine|system|host",
+        "      --root <ROOT>            Isolated sandbox installation & state root",
+        "      --project-root <DIR>     Project directory [alias: --project]",
+        "      --config <FILE>          Explicit config.toml path",
+        "      --registry <SOURCE>      Feed path, name, or URL [aliases: --feed, --source]",
+        "      --target <TRIPLE>        Override target triple (os-arch[-abi])",
+        "      --os <OS>                Override target OS (linux, macos, windows)",
+        "      --arch <ARCH>            Override target architecture",
+        "      --abi <ABI>              Override target ABI",
+        "      --json                   Emit machine-readable JSON output",
+        "  -y, --yes                    Accept all prompts/demands [alias: --accept-demands]",
+        "      --dry-run                Preview without modifying state",
+        "      --force                  Overwrite existing files",
+        "      --color <MODE>           auto, always, never",
+        "  -h, --help                   Print help",
+        "  -V, --version                Print version",
+    ]
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+priv fn subcommand_help_text(sub: str) -> str {
+    match sub {
+        "install" | "i" | "add" => "Usage: vget install [OPTIONS] <target>...\n",
+        "uninstall" | "rm" | "remove" => "Usage: vget uninstall [OPTIONS] <package-id>...\n",
+        "upgrade" | "up" | "update" => "Usage: vget upgrade [OPTIONS] <package-id>|--all\n",
+        "list" | "ls" => "Usage: vget list [-z|--compact] [--json]\n",
+        "info" | "show" => "Usage: vget info [OPTIONS] <target>\n",
+        "search" | "find" => "Usage: vget search [OPTIONS] [query] [--tag TAG]...\n",
+        "validate" => "Usage: vget validate [OPTIONS] <manifest> [--section PATH]\n",
+        "render" | "gen" | "generate" => "Usage: vget render [OPTIONS] [source] [--format toml|yaml|json] [--section PATH]\n",
+        "plan" => "Usage: vget plan [OPTIONS] <target> [--section PATH]\n",
+        "apply" => "Usage: vget apply [OPTIONS] [profile] [--diff] [--section PATH] [--resume [ID]] [--status [ID]]\n",
+        "registry" | "feed" | "sources" | "source" => "Usage: vget registry <init|publish|sign|verify|index|yank|unyank|prune|alias|set-latest|list|show|search|add|remove|set-default>\n",
+        "config" => "Usage: vget config <init|show|path|validate>\n",
+        "shell" => "Usage: vget shell <init|hook|activate|deactivate|completion> <shell> [OPTIONS]\n",
+        "env" => "Usage: vget env [show|export] [--shell SHELL]\n",
+        _ => help_text(),
+    }
+}
+
+/// Returns shell completion script text.
+pub fn completion_text(shell: vaelget.env.ShellKind) -> str {
+    let words = "install i add uninstall rm remove upgrade up update outdated autoremove list ls info show search find verify pin unpin pins use versions which exec x demands init types pack pack-bin install-bin inspect keygen sign verify-sig registry feed sources source validate render gen plan apply resume status drift check env shell config doctor dr"
+    match shell {
+        .Bash | .Sh => "complete -W \"$words\" vget\n",
+        .Zsh => "#compdef vget\n_arguments '1:command:($words)'\n",
+        .Fish => "complete -c vget -f -a '$words'\n",
+        .PowerShell => "Register-ArgumentCompleter -Native -CommandName vget -ScriptBlock { param($$w) 'install','uninstall','upgrade','list','info','search','verify','pin','unpin','pins','use','versions','pack','inspect','sign','keygen','verify-sig','registry','feed','validate','render','plan','apply','resume','status','env','shell','config','doctor' }\n",
+        .Nushell => "export extern \"vget\" [ command: string ]\n",
+    }
+}

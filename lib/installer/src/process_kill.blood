@@ -1,0 +1,453 @@
+namespace vaelget.installer;
+
+/// Persisted metadata for `kind = "process_kill"` journal artifacts.
+@derive(Eq, Show, std.Json)
+pub struct ProcessKillRecord {
+    pub os: str,
+    pub name: str,
+    pub matched_pids: Vec<u32>,
+    pub terminated_pids: Vec<u32>,
+    pub forced: bool,
+    pub executed: bool,
+}
+
+/// Returns `true` when `raw_name` names a critical OS process that must never be terminated.
+pub fn is_critical_process_name(raw_name: str) -> bool {
+    let lower = ascii_lower(raw_name.trim())
+    let stem = match strip_suffix_opt(lower, ".exe") {
+        .Some(s) => s,
+        .None => lower,
+    }
+    match stem {
+        "init" | "systemd" | "launchd" | "kernel_task" | "kernel" | "kthreadd"
+        | "sshd" | "login" | "dbus-daemon" | "csrss" | "lsass" | "smss"
+        | "wininit" | "winlogon" | "services" | "svchost" | "explorer"
+        | "system" | "ntoskrnl" | "dwm" => true,
+        _ => false,
+    }
+}
+
+/// Validates `raw_name` against wildcards, path traversal, and critical OS process
+/// blocklists. Returns immediately with `executed = false` under `sandboxed = true`
+/// or cross-OS targeting.
+pub fn kill_matching_processes(
+    raw_name: str,
+    graceful_timeout_ms: u64,
+    force: bool,
+    target_os: vaelget.core.TargetOs,
+    sandboxed: bool,
+) -> ProcessKillRecord needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let name = vaelget.core.validate_process_name(raw_name)?
+    if is_critical_process_name(name) {
+        fail vaelget.core.CoreError.InvalidPath {
+            message: "refusing to target critical OS system process \"$raw_name\"",
+        }
+    }
+    let _ = min_u64(graceful_timeout_ms, 60_000)
+    if sandboxed || target_os != vaelget.core.TargetOs.current() {
+        return ProcessKillRecord {
+            os: target_os.as_str(),
+            name: name,
+            matched_pids: [],
+            terminated_pids: [],
+            forced: force,
+            executed: false,
+        }
+    }
+
+    match target_os {
+        .Linux | .Any => kill_linux(name, min_u64(graceful_timeout_ms, 60_000), force),
+        .Macos => kill_macos(name, min_u64(graceful_timeout_ms, 60_000), force),
+        .Windows => kill_windows(name, min_u64(graceful_timeout_ms, 60_000), force),
+    }
+}
+
+priv fn read_self_pid_linux() -> u32 needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text("/proc/self/stat")
+    let .Some(text) = text_opt else { return 0 }
+    let space = try text.find(" ")
+    match space {
+        .Ok(idx) => {
+            let pid_str = text[0..idx].trim()
+            let parsed = std.num.parse_u64(pid_str) catch {
+                std.Malformed {} => return 0,
+                std.Overflow {} => return 0,
+            }
+            if parsed <= std.u32.MAX.to_u64() { parsed.to_u32() } else { 0 }
+        },
+        .Err(_) => 0,
+    }
+}
+
+priv fn is_linux_pid_alive(proc_dir: str) -> bool needs { std.sys.Fs } {
+    let stat_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(proc_dir, "stat"))
+    let .Some(stat) = stat_opt else { return false }
+    let rparen: Option<u64> = .None
+    for i in 0..stat.len() {
+        if stat.byte(i) == ')' {
+            rparen = .Some(i)
+        }
+    }
+    let .Some(idx) = rparen else { return false }
+    let after = stat[idx + 1..stat.len()].trim()
+    if after.is_empty() {
+        return false
+    }
+    let state = after.byte(0)
+    state != 'Z' && state != 'X'
+}
+
+priv fn linux_proc_matches(proc_dir: str, target_name: str, target_stem: str) -> bool needs { std.sys.Fs } {
+    let comm_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(proc_dir, "comm"))
+    if comm_opt is .Some(comm) {
+        let trimmed = comm.trim()
+        if trimmed == target_name || ascii_lower(trimmed) == target_stem {
+            return true
+        }
+    }
+    if (try std.sys.Fs.read_link(std.path.join(proc_dir, "exe"))) is .Ok(exe_path) {
+        let base = path_basename(exe_path)
+        if base == target_name || ascii_lower(base) == target_stem {
+            return true
+        }
+    }
+    if (try std.sys.Fs.read(std.path.join(proc_dir, "cmdline"))) is .Ok(raw) {
+        let end = raw.len()
+        for i in 0..raw.len() {
+            if raw[i] == 0u8 {
+                end = i
+                break
+            }
+        }
+        if end > 0 {
+            if (try std.text.from_utf8_slice(raw.view_of()[0..end])) is .Ok(arg0) {
+                let base = path_basename(arg0)
+                if base == target_name || ascii_lower(base) == target_stem {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn find_linux_matching_pids(target_name: str) -> Vec<u32> needs { std.sys.Fs } {
+    let self_pid = read_self_pid_linux()
+    let lower = ascii_lower(target_name)
+    let target_stem = match strip_suffix_opt(lower, ".exe") {
+        .Some(s) => s,
+        .None => lower,
+    }
+    let pids: Vec<u32> = []
+    let Ok(entries) = (try std.sys.Fs.list("/proc")) else { return pids }
+    for entry in entries {
+        let parsed = std.num.parse_u64(entry.name) catch {
+            std.Malformed {} => continue,
+            std.Overflow {} => continue,
+        }
+        if parsed <= 1 || parsed > std.u32.MAX.to_u64() {
+            continue
+        }
+        let pid = parsed.to_u32()
+        if pid == self_pid {
+            continue
+        }
+        let proc_dir = std.path.join("/proc", entry.name)
+        if is_linux_pid_alive(proc_dir) && linux_proc_matches(proc_dir, target_name, target_stem) {
+            pids.push(pid)
+        }
+    }
+    pids.sort()
+    dedup_u32(pids)
+}
+
+priv fn kill_linux(
+    name: str,
+    timeout_ms: u64,
+    force: bool,
+) -> ProcessKillRecord needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let matched = find_linux_matching_pids(name)
+    if matched.is_empty() {
+        return ProcessKillRecord {
+            os: vaelget.core.TargetOs.Linux.as_str(),
+            name: name.clone(),
+            matched_pids: [],
+            terminated_pids: [],
+            forced: force,
+            executed: true,
+        }
+    }
+    for pid in matched {
+        let _ = neotales.exec.Command.new("kill")
+            .args(["-TERM", "$pid"])
+            .stdin_text("")
+            .stdout(.Null)
+            .stderr(.Null)
+            .status_ok() ?? false
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), sat_mul_u64(timeout_ms, 1_000_000))
+    let alive = matched.clone()
+    while !alive.is_empty() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        alive = filter_alive_linux(alive)
+    }
+    if !alive.is_empty() && force {
+        for pid in alive {
+            let _ = neotales.exec.Command.new("kill")
+                .args(["-KILL", "$pid"])
+                .stdin_text("")
+                .stdout(.Null)
+                .stderr(.Null)
+                .status_ok() ?? false
+        }
+        let kill_deadline = sat_add_u64(std.sys.Clock.now(), 500_000_000)
+        while !alive.is_empty() && std.sys.Clock.now() < kill_deadline {
+            std.sys.Clock.sleep(std.time.millis(25))
+            alive = filter_alive_linux(alive)
+        }
+    }
+    let terminated: Vec<u32> = []
+    for pid in matched {
+        if !alive.contains(pid) {
+            terminated.push(pid)
+        }
+    }
+    ProcessKillRecord {
+        os: vaelget.core.TargetOs.Linux.as_str(),
+        name: name.clone(),
+        matched_pids: matched,
+        terminated_pids: terminated,
+        forced: force,
+        executed: true,
+    }
+}
+
+priv fn filter_alive_linux(pids: Vec<u32>) -> Vec<u32> needs { std.sys.Fs } {
+    let still: Vec<u32> = []
+    for pid in pids {
+        if is_linux_pid_alive("/proc/$pid") {
+            still.push(pid)
+        }
+    }
+    still
+}
+
+priv fn kill_macos(
+    name: str,
+    timeout_ms: u64,
+    force: bool,
+) -> ProcessKillRecord needs { std.sys.Clock, std.sys.Process } {
+    let matched: Vec<u32> = []
+    if (try neotales.exec.Command.new("pgrep").args(["-x", name.clone()]).text()) is .Ok(out) {
+        for line in out.lines() {
+            let parsed = std.num.parse_u64(line.trim()) catch {
+                std.Malformed {} => continue,
+                std.Overflow {} => continue,
+            }
+            if parsed > 1 && parsed <= std.u32.MAX.to_u64() {
+                matched.push(parsed.to_u32())
+            }
+        }
+    }
+    if matched.is_empty() {
+        return ProcessKillRecord {
+            os: vaelget.core.TargetOs.Macos.as_str(),
+            name: name.clone(),
+            matched_pids: [],
+            terminated_pids: [],
+            forced: force,
+            executed: true,
+        }
+    }
+    for pid in matched {
+        let _ = neotales.exec.Command.new("kill").args(["-TERM", "$pid"]).stdin_text("").stdout(.Null).stderr(.Null).status_ok() ?? false
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), sat_mul_u64(timeout_ms, 1_000_000))
+    let alive = matched.clone()
+    while !alive.is_empty() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        alive = filter_alive_unix(alive)
+    }
+    if !alive.is_empty() && force {
+        for pid in alive {
+            let _ = neotales.exec.Command.new("kill").args(["-KILL", "$pid"]).stdin_text("").stdout(.Null).stderr(.Null).status_ok() ?? false
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        alive = filter_alive_unix(alive)
+    }
+    let terminated: Vec<u32> = []
+    for pid in matched {
+        if !alive.contains(pid) {
+            terminated.push(pid)
+        }
+    }
+    ProcessKillRecord {
+        os: vaelget.core.TargetOs.Macos.as_str(),
+        name: name.clone(),
+        matched_pids: matched,
+        terminated_pids: terminated,
+        forced: force,
+        executed: true,
+    }
+}
+
+priv fn filter_alive_unix(pids: Vec<u32>) -> Vec<u32> needs { std.sys.Process } {
+    let still: Vec<u32> = []
+    for pid in pids {
+        let ok = neotales.exec.Command.new("kill")
+            .args(["-0", "$pid"])
+            .stdin_text("")
+            .stdout(.Null)
+            .stderr(.Null)
+            .status_ok() ?? false
+        if ok {
+            still.push(pid)
+        }
+    }
+    still
+}
+
+/// Parses Windows `tasklist /FO CSV /NH` output, matching `image_name` ASCII
+/// case-insensitively and excluding PIDs `<= 1` and `self_pid`.
+pub fn parse_windows_tasklist_pids(csv_output: str, image_name: str, self_pid: u32) -> Vec<u32> {
+    let target_lower = ascii_lower(image_name)
+    let pids: Vec<u32> = []
+    for line in csv_output.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("\"") {
+            continue
+        }
+        let fields = split_csv_row(trimmed)
+        if fields.len() < 2 {
+            continue
+        }
+        if ascii_lower(fields[0]) != target_lower {
+            continue
+        }
+        let parsed = std.num.parse_u64(fields[1].trim()) catch {
+            std.Malformed {} => continue,
+            std.Overflow {} => continue,
+        }
+        if parsed > 1 && parsed <= std.u32.MAX.to_u64() {
+            let pid = parsed.to_u32()
+            if pid != self_pid {
+                pids.push(pid)
+            }
+        }
+    }
+    pids.sort()
+    dedup_u32(pids)
+}
+
+priv fn split_csv_row(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_quotes {
+            if b == '"' {
+                if i + 1 < line.len() && line.byte(i + 1) == '"' {
+                    cur.push_byte('"')
+                    i += 2
+                    continue
+                }
+                in_quotes = false
+            } else {
+                cur.push_byte(b)
+            }
+        } else if b == '"' {
+            in_quotes = true
+        } else if b == ',' {
+            let s = cur.to_str() catch { std.Malformed {} => "<non-utf8>" }
+            fields.push(s)
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    let last = cur.to_str() catch { std.Malformed {} => "<non-utf8>" }
+    fields.push(last)
+    fields
+}
+
+priv fn kill_windows(
+    name: str,
+    timeout_ms: u64,
+    force: bool,
+) -> ProcessKillRecord needs { std.sys.Clock, std.sys.Process } {
+    let image = if ascii_lower(name).ends_with(".exe") { name.clone() } else { "$name.exe" }
+    let matched = find_windows_matching_pids(image)
+    if matched.is_empty() {
+        return ProcessKillRecord {
+            os: vaelget.core.TargetOs.Windows.as_str(),
+            name: name.clone(),
+            matched_pids: [],
+            terminated_pids: [],
+            forced: force,
+            executed: true,
+        }
+    }
+    for pid in matched {
+        let _ = neotales.exec.Command.new("taskkill").args(["/PID", "$pid", "/T"]).stdin_text("").stdout(.Null).stderr(.Null).status_ok() ?? false
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), sat_mul_u64(timeout_ms, 1_000_000))
+    let alive = matched.clone()
+    while !alive.is_empty() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        let running = find_windows_matching_pids(image)
+        alive = intersect_u32(alive, running)
+    }
+    if !alive.is_empty() && force {
+        for pid in alive {
+            let _ = neotales.exec.Command.new("taskkill").args(["/F", "/PID", "$pid", "/T"]).stdin_text("").stdout(.Null).stderr(.Null).status_ok() ?? false
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let running = find_windows_matching_pids(image)
+        alive = intersect_u32(alive, running)
+    }
+    let terminated: Vec<u32> = []
+    for pid in matched {
+        if !alive.contains(pid) {
+            terminated.push(pid)
+        }
+    }
+    ProcessKillRecord {
+        os: vaelget.core.TargetOs.Windows.as_str(),
+        name: name.clone(),
+        matched_pids: matched,
+        terminated_pids: terminated,
+        forced: force,
+        executed: true,
+    }
+}
+
+priv fn find_windows_matching_pids(image: str) -> Vec<u32> needs { std.sys.Process } {
+    let filter = "IMAGENAME eq $image"
+    let Ok(text) = (try neotales.exec.Command.new("tasklist").args(["/FI", filter, "/FO", "CSV", "/NH"]).text()) else {
+        return []
+    }
+    parse_windows_tasklist_pids(text, image, 0)
+}
+
+priv fn dedup_u32(sorted: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in sorted {
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn intersect_u32(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in a {
+        if b.contains(v) {
+            out.push(v)
+        }
+    }
+    out
+}

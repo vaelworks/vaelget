@@ -1,0 +1,371 @@
+namespace vaelget.manifest;
+
+/// Target selection preference for `kind = "meta"` manifests when both non-OSPM
+/// (`package`/`url`) and OSPM (`ospm`) targets exist for a platform.
+@derive(Eq, Show)
+pub enum MetaTargetPreference {
+    /// Prefer non-OSPM targets (`package`/`url`); fall back to `ospm` only when no non-OSPM target matches.
+    NativeFirst,
+    /// Allow only non-OSPM (`package`/`url`) targets; never select `ospm`.
+    NativeOnly,
+    /// Prefer `ospm` targets; fall back to non-OSPM if no `ospm` target matches.
+    OspmFirst,
+    /// Require an `ospm` target matching this canonical provider name.
+    Provider { name: str },
+}
+
+priv fn normalize_meta_provider_name(provider: str) -> str {
+    match provider {
+        "choco" => "chocolatey",
+        "freebsd-ports" => "ports",
+        "dotnet-tool" => "dotnet",
+        "uv-tool" => "uv",
+        "ruby" => "gem",
+        "spinel" => "rv",
+        "swift" => "mint",
+        "php" => "composer",
+        "elixir" | "mix-escript" => "mix",
+        "haskell" => "cabal",
+        "lua" => "luarocks",
+        other => other.clone(),
+    }
+}
+
+/// Parses a `--provider` / `VAELGET_PROVIDER` preference string.
+pub fn parse_provider_preference(raw: str) -> MetaTargetPreference fails { vaelget.core.CoreError } {
+    let normalized = ascii_lower(raw.trim())
+    match normalized {
+        "" | "auto" | "default" => .NativeFirst,
+        "vpkg" | "native" => .NativeOnly,
+        "ospm" => .OspmFirst,
+        other => {
+            let canonical = normalize_meta_provider_name(other)
+            let _ = vaelget.core.ProviderId.new(canonical)?
+            MetaTargetPreference.Provider { name: canonical }
+        },
+    }
+}
+
+priv enum MetaSelectOutcome {
+    Matched { index: u64 },
+    NoMatch,
+    AmbiguousTied { indices: Vec<u64> },
+}
+
+/// Resolves the best-matching `MetaTarget` for `host` using `NativeFirst` preference.
+pub fn resolve_meta_target(
+    manifest: VaelManifest,
+    host: vaelget.core.TargetTriple,
+) -> MetaTarget fails { vaelget.core.CoreError } {
+    manifest.resolve_meta_target(host)?
+}
+
+/// Resolves the best-matching `MetaTarget` for `host` using specificity scoring.
+pub fn VaelManifest.resolve_meta_target(
+    m: VaelManifest,
+    host: vaelget.core.TargetTriple,
+) -> MetaTarget fails { vaelget.core.CoreError } {
+    m.resolve_meta_target_with_preference(host, .NativeFirst)?
+}
+
+/// Resolves the best-matching `MetaTarget` for `host` using `preference`.
+pub fn VaelManifest.resolve_meta_target_with_preference(
+    m: VaelManifest,
+    host: vaelget.core.TargetTriple,
+    preference: MetaTargetPreference,
+) -> MetaTarget fails { vaelget.core.CoreError } {
+    if m.package.kind != .Meta {
+        fail manifest_err("resolve_meta_target requires package.kind = \"meta\"")
+    }
+    let host_str = host.to_str()
+    match preference {
+        .NativeFirst => {
+            match select_meta_indices(m.targets.view_of(), host, 0, "") {
+                .Matched { index } => m.targets[index].clone(),
+                .AmbiguousTied { .. } => fail ambiguous_meta_error(host_str),
+                .NoMatch => {
+                    match select_meta_indices(m.targets.view_of(), host, 1, "") {
+                        .Matched { index } => m.targets[index].clone(),
+                        .AmbiguousTied { indices } => {
+                            let providers = tied_ospm_provider_names(m.targets.view_of(), indices.view_of())
+                            let list = std.text.join(providers, ", ")
+                            fail manifest_err("ambiguous metapackage OSPM target for target $host_str: multiple ospm targets match with equal specificity (providers: $list); pass `--provider <name>` or set `VAELGET_PROVIDER`")
+                        },
+                        .NoMatch => {
+                            let avail = available_meta_targets(m.targets.view_of())
+                            fail manifest_err("no metapackage target available for target $host_str (available: $avail)")
+                        },
+                    }
+                },
+            }
+        },
+        .NativeOnly => {
+            match select_meta_indices(m.targets.view_of(), host, 0, "") {
+                .Matched { index } => m.targets[index].clone(),
+                .AmbiguousTied { .. } => fail ambiguous_meta_error(host_str),
+                .NoMatch => {
+                    let avail = available_meta_targets(m.targets.view_of())
+                    fail manifest_err("no non-OSPM metapackage target available for target $host_str (available: $avail)")
+                },
+            }
+        },
+        .OspmFirst => {
+            match select_meta_indices(m.targets.view_of(), host, 1, "") {
+                .Matched { index } => m.targets[index].clone(),
+                .AmbiguousTied { indices } => {
+                    let providers = tied_ospm_provider_names(m.targets.view_of(), indices.view_of())
+                    let list = std.text.join(providers, ", ")
+                    fail manifest_err("ambiguous metapackage OSPM target for target $host_str: multiple ospm targets match with equal specificity (providers: $list); pass `--provider <name>` or set `VAELGET_PROVIDER`")
+                },
+                .NoMatch => {
+                    match select_meta_indices(m.targets.view_of(), host, 0, "") {
+                        .Matched { index } => m.targets[index].clone(),
+                        .AmbiguousTied { .. } => fail ambiguous_meta_error(host_str),
+                        .NoMatch => {
+                            let avail = available_meta_targets(m.targets.view_of())
+                            fail manifest_err("no metapackage target available for target $host_str (available: $avail)")
+                        },
+                    }
+                },
+            }
+        },
+        .Provider { name: wanted_raw } => {
+            let wanted = normalize_meta_provider_name(ascii_lower(wanted_raw))
+            match select_meta_indices(m.targets.view_of(), host, 2, wanted) {
+                .Matched { index } => m.targets[index].clone(),
+                .AmbiguousTied { .. } => fail ambiguous_meta_error(host_str),
+                .NoMatch => {
+                    let seen = Set.new<str>()
+                    let providers: Vec<str> = []
+                    for tgt in m.targets {
+                        if tgt.ospm is .Some(ospm) {
+                            let p = normalize_meta_provider_name(ospm.provider.as_str())
+                            if seen.insert(p.clone()) {
+                                providers.push(p)
+                            }
+                        }
+                    }
+                    providers.sort()
+                    let provider_list = if providers.is_empty() {
+                        "none"
+                    } else {
+                        std.text.join(providers, ", ")
+                    }
+                    let avail = available_meta_targets(m.targets.view_of())
+                    fail manifest_err("no metapackage OSPM target for provider `$wanted` matching target $host_str (available: $avail; providers: $provider_list)")
+                },
+            }
+        },
+    }
+}
+
+/// Resolves the best-matching `ExternalSource` for `host`.
+pub fn VaelManifest.resolve_external_source(
+    m: VaelManifest,
+    host: vaelget.core.TargetTriple,
+) -> ExternalSource fails { vaelget.core.CoreError } {
+    if m.package.kind != .External {
+        fail manifest_err("resolve_external_source requires package.kind = \"external\"")
+    }
+    let best_score: Option<u8> = .None
+    let best_idx: Option<u64> = .None
+    let tied: Vec<u64> = []
+    for i in 0..m.sources.len() {
+        let s = m.sources[i]
+        let triple = match try vaelget.core.TargetTriple.new(s.os, s.arch, s.abi) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let score = match triple.specificity(host) {
+            .Some(sc) => sc,
+            .None => continue,
+        }
+        match best_score {
+            .None => {
+                best_score = .Some(score)
+                best_idx = .Some(i)
+                tied.clear()
+            },
+            .Some(prev) if score > prev => {
+                best_score = .Some(score)
+                best_idx = .Some(i)
+                tied.clear()
+            },
+            .Some(prev) if score == prev => {
+                if tied.is_empty() {
+                    if best_idx is .Some(first) {
+                        tied.push(first)
+                    }
+                }
+                tied.push(i)
+            },
+            .Some(_) => {},
+        }
+    }
+    let host_str = host.to_str()
+    if tied.len() > 1 {
+        fail manifest_err("ambiguous external source for target $host_str (multiple sources match with equal specificity)")
+    }
+    match best_idx {
+        .Some(idx) => m.sources[idx].clone(),
+        .None => {
+            let avail = available_source_targets(m.sources.view_of())
+            fail manifest_err("no external source available for target $host_str (available: $avail)")
+        },
+    }
+}
+
+/// Returns dependencies applicable to `host`.
+pub fn VaelManifest.active_dependencies(
+    m: VaelManifest,
+    host: vaelget.core.TargetTriple,
+) -> Vec<DependencySpec> {
+    let out: Vec<DependencySpec> = []
+    for dep in m.dependencies {
+        let os_ok = match dep.os {
+            .None => true,
+            .Some(list) => for o in list {
+                if o.matches(host.os) {
+                    break true
+                }
+            } else {
+                false
+            },
+        }
+        let arch_ok = match dep.arch {
+            .None => true,
+            .Some(list) => for a in list {
+                if a.matches(host.arch) {
+                    break true
+                }
+            } else {
+                false
+            },
+        }
+        if os_ok && arch_ok {
+            out.push(dep.clone())
+        }
+    }
+    out
+}
+
+// mode: 0 = native (ospm.is_none), 1 = ospm (ospm.is_some), 2 = specific provider
+priv fn select_meta_indices(
+    targets: [MetaTarget],
+    host: vaelget.core.TargetTriple,
+    mode: u8,
+    wanted_provider: str,
+) -> MetaSelectOutcome {
+    let best_score: Option<u8> = .None
+    let best_idx: Option<u64> = .None
+    let tied: Vec<u64> = []
+    for i in 0..targets.len() {
+        let item = targets[i]
+        let ok = if mode == 0 {
+            item.ospm.is_none()
+        } else if mode == 1 {
+            item.ospm.is_some()
+        } else {
+            match item.ospm {
+                .Some(ospm) => normalize_meta_provider_name(ospm.provider.as_str()) == wanted_provider,
+                .None => false,
+            }
+        }
+        if !ok {
+            continue
+        }
+        let triple = match try vaelget.core.TargetTriple.new(item.os, item.arch, item.abi) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let score = match triple.specificity(host) {
+            .Some(sc) => sc,
+            .None => continue,
+        }
+        match best_score {
+            .None => {
+                best_score = .Some(score)
+                best_idx = .Some(i)
+                tied.clear()
+            },
+            .Some(prev) if score > prev => {
+                best_score = .Some(score)
+                best_idx = .Some(i)
+                tied.clear()
+            },
+            .Some(prev) if score == prev => {
+                if tied.is_empty() {
+                    if best_idx is .Some(first) {
+                        tied.push(first)
+                    }
+                }
+                tied.push(i)
+            },
+            .Some(_) => {},
+        }
+    }
+    if tied.len() > 1 {
+        MetaSelectOutcome.AmbiguousTied { indices: tied }
+    } else if best_idx is .Some(idx) {
+        MetaSelectOutcome.Matched { index: idx }
+    } else {
+        MetaSelectOutcome.NoMatch
+    }
+}
+
+priv fn tied_ospm_provider_names(targets: [MetaTarget], indices: [u64]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for idx in indices {
+        if targets[idx].ospm is .Some(ospm) {
+            let p = normalize_meta_provider_name(ospm.provider.as_str())
+            if seen.insert(p.clone()) {
+                out.push(p)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn ambiguous_meta_error(host_str: str) -> vaelget.core.CoreError {
+    manifest_err("ambiguous metapackage target for target $host_str (multiple targets match with equal specificity)")
+}
+
+priv fn available_meta_targets(targets: [MetaTarget]) -> str {
+    let seen = Set.new<str>()
+    let list: Vec<str> = []
+    for t in targets {
+        if (try vaelget.core.TargetTriple.new(t.os, t.arch, t.abi)) is .Ok(triple) {
+            let s = triple.to_str()
+            if seen.insert(s.clone()) {
+                list.push(s)
+            }
+        }
+    }
+    if list.is_empty() {
+        "none"
+    } else {
+        list.sort()
+        std.text.join(list, ", ")
+    }
+}
+
+priv fn available_source_targets(sources: [ExternalSource]) -> str {
+    let seen = Set.new<str>()
+    let list: Vec<str> = []
+    for s in sources {
+        if (try vaelget.core.TargetTriple.new(s.os, s.arch, s.abi)) is .Ok(triple) {
+            let text = triple.to_str()
+            if seen.insert(text.clone()) {
+                list.push(text)
+            }
+        }
+    }
+    if list.is_empty() {
+        "none"
+    } else {
+        list.sort()
+        std.text.join(list, ", ")
+    }
+}

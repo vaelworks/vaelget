@@ -1,0 +1,11 @@
+/// Managed environment resolution and diff-only activation for Vaelget embedders.
+Package {
+    name: "vaelget.env"
+    version: "0.0.0-alpha.0"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.config", caps: [.Env, .Fs] }
+    ]
+}

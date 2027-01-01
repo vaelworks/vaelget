@@ -1,0 +1,660 @@
+namespace vaelget.config;
+
+priv fn test_key(seed_byte: u8) -> vaelget.core.VerifyingKey {
+    let seed: [u8; 32] = [seed_byte; 32]
+    vaelget.core.SigningKeyPair.from_seed(seed).public_key()
+}
+
+priv fn make_temp_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+priv fn write_empty_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let empty: Vec<u8> = []
+    std.sys.Fs.write(path, empty)?
+}
+
+test "diagnostic redacts secrets and reports positions" {
+    assert(safe_reason("unknown field `foo_bar-1`") == "unknown field `foo_bar-1`")
+    assert(safe_reason("unknown field `SECRET_TOKEN`") == "unknown field")
+    assert(safe_reason("missing field `bad.key`") == "missing field")
+    assert(safe_reason("duplicate field `a_very_long_field_name_that_exceeds_sixty_four_characters_in_total_length`") == "duplicate field")
+    assert(safe_reason("duplicate key foo") == "duplicate configuration key")
+    assert(safe_reason("invalid type: integer 42") == "invalid value type (strings must not be null, numeric, or boolean)")
+    assert(safe_reason("mapping exceeds 1024 entries") == "mapping exceeds 1024 entries")
+    assert(safe_reason("missing value") == "missing required configuration component")
+    assert(safe_reason("expected `=`") == "unexpected syntax or value; expected the declared configuration shape")
+    assert(safe_reason("secret_value_here") == "invalid configuration syntax")
+
+    let input = "version = 1\ntoken = \"super-secret\"\nbad =\n"
+    let err = (try toml.parse(input)).err()
+    if err is .Some(e) {
+        let diag = parse_diagnostic(.Toml { err: e }, input)
+        assert(diag.line >= 1)
+        assert(diag.column >= 1)
+        assert(!diag.message.contains("super-secret"))
+    } else {
+        assert(false)
+    }
+
+    let yaml_input = "version: 1\nbad: [unclosed\n"
+    let yaml_opts = yaml.Options {}
+    let yerr = (try yaml.Doc.parse(yaml_input, yaml_opts)).err()
+    if yerr is .Some(ye) {
+        let ydiag = parse_diagnostic(.Yaml { err: ye }, yaml_input)
+        assert(ydiag.line >= 1)
+        assert(ydiag.column >= 1)
+        assert(!ydiag.message.contains("unclosed"))
+    } else {
+        assert(false)
+    }
+}
+
+test "policy default template, demands, network, and vpm validation" {
+    let default_cfg = parse_vaelget_config(VaelgetConfig.to_default_toml())?
+    assert(default_cfg.version == 1)
+    assert(!default_cfg.demands.auto_accept_all)
+    assert(default_cfg.demands.auto_accept_low_risk)
+    assert(default_cfg.features.xdg_integration)
+    assert(default_cfg.vpm == VpmConfig.default())
+    assert(default_cfg.vpm.default_driver == .None)
+    assert(default_cfg.vpm.winget_store == .None)
+
+    // Empty TOML defaults to version 1.
+    let empty_cfg = parse_vaelget_config("")?
+    assert(empty_cfg == VaelgetConfig.default())
+
+    let custom_cfg = parse_vaelget_config(
+        "version = 1\n[demands]\nauto_accept = [\"scheduler\", \"kill_processes\", \"reboot\"]\nauto_accept_script_modules = [\"vael:fs\"]\ndeny = [\"win_registry\"]\n[features]\ninstall_services = true\ndesktop_shortcuts = false\n[network]\nallowed_external_hosts = [\"github.com\", \"objects.githubusercontent.com\"]\n[vpm]\ndefault_driver = \"winget\"\nwinget_store = \"msstore\"\n"
+    )?
+    assert(custom_cfg.demands.auto_accept_script_modules == ["vael:fs"])
+    assert(!custom_cfg.features.desktop_shortcuts)
+    assert(custom_cfg.network.allowed_external_hosts.len() == 2)
+    assert(custom_cfg.vpm.default_driver == .Some("winget"))
+    assert(custom_cfg.vpm.winget_store == .Some("msstore"))
+
+    let valid_stores: Vec<str> = ["*", "all", "winget"]
+    for store in valid_stores {
+        let c = parse_vaelget_config("version = 1\n[vpm]\nwinget_store = \"$store\"\n")?
+        assert(c.vpm.winget_store == .Some(store.clone()))
+    }
+
+    let bad_configs: Vec<str> = [
+        "version = 2\n",
+        "version = 1\nunknown = true\n",
+        "version = 1\n[demands]\nauto_accept = [\"made_up\"]\n",
+        "version = 1\n[demands]\nauto_accept_script_modules = [\"not-vael\"]\n",
+        "version = 1\n[network]\nallowed_external_hosts = [\"https://github.com/bad\"]\n",
+        "version = 1\n[network]\nallowed_external_hosts = [\".bad.example\"]\n",
+        "version = 1\n[vpm]\nunknown = true\n",
+        "version = 1\n[vpm]\ndefault_driver = \"Apt\"\n",
+        "version = 1\n[vpm]\ndefault_driver = \"-evil\"\n",
+        "version = 1\n[vpm]\ndefault_driver = \"apt/x\"\n",
+        "version = 1\n[vpm]\nwinget_store = \"--bad\"\n",
+        "version = 1\n[vpm]\nwinget_store = \"\"\n",
+        "version = 1\n[vpm]\nwinget_store = \"bad/store\"\n",
+    ]
+    for bad in bad_configs {
+        assert((try parse_vaelget_config(bad)).is_err())
+    }
+}
+
+test "legacy vael:env deny maps and auto-accept is rejected" {
+    assert(is_legacy_vael_env_module("Vael:Env"))
+    assert(is_legacy_vael_env_module("  vael:env  "))
+    assert(!is_legacy_vael_env_module("vael:os/env"))
+    assert(canonical_legacy_policy_module("vael:env") == "vael:os/env")
+    assert(canonical_legacy_policy_module("vael:fs") == "vael:fs")
+
+    let cfg = parse_vaelget_config(
+        "version = 1\n[demands]\ndeny_script_modules = [\"vael:env\", \"VAEL:ENV\", \"vael:fs\"]\n"
+    )?
+    assert(cfg.demands.deny_script_modules == ["vael:os/env", "vael:fs"])
+
+    let res = try parse_vaelget_config(
+        "version = 1\n[demands]\nauto_accept_script_modules = [\"vael:env\"]\n"
+    )
+    match res {
+        .Err(err) => assert(err.display().contains("vael:os/env")),
+        .Ok(_) => assert(false),
+    }
+
+    let direct = VaelgetConfig.default()
+    direct.demands.auto_accept_script_modules.push("vael:env")
+    assert((try direct.validate()).is_err())
+}
+
+test "trust policy scopes packages and feeds" {
+    let key = test_key(1)
+    let corp = test_key(2)
+    let mirror = test_key(3)
+    let key_enc = key.to_encoded()
+    let corp_enc = corp.to_encoded()
+    let mirror_enc = mirror.to_encoded()
+
+    let pkg_toml = "version = 1\n[trust]\nrequire_signatures = true\n[[trust.trusted_keys]]\nname = \"release\"\npublic_key = \"$key_enc\"\npackages = [\"neotales/exact\", \"neotales/prefix-*\"]\n"
+    let cfg = parse_vaelget_config(pkg_toml)?
+    assert(cfg.trust.require_signatures)
+    assert(cfg.trust.keys_for_package("neotales/exact")? == [key.clone()])
+    assert(cfg.trust.keys_for_package("neotales/prefix-app")? == [key.clone()])
+    assert(cfg.trust.keys_for_package("other/x")?.is_empty())
+
+    let unrestricted = parse_vaelget_config(
+        "[trust]\ntrusted_keys = [{ name = \"test\", public_key = \"$key_enc\", packages = [] }]\n"
+    )?
+    assert(unrestricted.trust.keys_for_package("my-org/tool")?.len() == 1)
+
+    let wildcard = parse_vaelget_config(
+        "[trust]\ntrusted_keys = [{ name = \"test\", public_key = \"$key_enc\", packages = [\"*\", \"neotales/*\", \"neotales/v*\"] }]\n"
+    )?
+    assert(wildcard.trust.keys_for_package("other/pkg")?.len() == 1)
+
+    let bad_patterns: Vec<str> = ["neotales", "neotales/*/*", "*/vaelget", "neotales/v*extra*", "-bad/*"]
+    for pat in bad_patterns {
+        let bad = "[trust]\ntrusted_keys = [{ name = \"test\", public_key = \"$key_enc\", packages = [\"$pat\"] }]\n"
+        assert((try parse_vaelget_config(bad)).is_err())
+    }
+    assert((try parse_vaelget_config(pkg_toml.replace("vaelget-ed25519:", "invalid:"))).is_err())
+
+    let feed_toml = "version = 1\n[trust]\nrequire_signed_feeds = true\n[[trust.trusted_feed_keys]]\nname = \"corp\"\npublic_key = \"$corp_enc\"\nfeeds = [\"https://feeds.corp.example/*\", \"corp-main\"]\n[[trust.trusted_feed_keys]]\nname = \"mirror\"\npublic_key = \"$mirror_enc\"\n"
+    let fcfg = parse_vaelget_config(feed_toml)?
+    assert(fcfg.trust.require_signed_feeds)
+    assert(fcfg.trust.keys_for_feed("https://feeds.corp.example/vaelget/", .None)? == [corp.clone(), mirror.clone()])
+    assert(fcfg.trust.keys_for_feed("https://other.example/feed", .Some("corp-main"))? == [corp.clone(), mirror.clone()])
+    assert(fcfg.trust.keys_for_feed("https://other.example/feed", .Some("other"))? == [mirror.clone()])
+}
+
+test "feeds resolution, legacy aliases, and validation" {
+    let key = test_key(7)
+    let key_enc = key.to_encoded()
+    let default_cfg = parse_vaelget_config(VaelgetConfig.to_default_toml())?
+    let .Some(builtin) = default_cfg.resolve_feed(.None, true)? else {
+        assert(false)
+        return
+    }
+    assert(builtin.name == .Some(OFFICIAL_DEFAULT_FEED_NAME))
+    assert(builtin.location == OFFICIAL_DEFAULT_FEED_URL)
+    assert(builtin.require_signed)
+    assert(builtin.public_keys == [OFFICIAL_DEFAULT_FEED_PUBKEY])
+    assert(builtin.is_builtin_default)
+    assert(default_cfg.resolve_feed(.None, false)?.is_none())
+
+    let disabled = parse_vaelget_config("version = 1\ndisable_default_feed = true\n")?
+    assert(disabled.resolve_feed(.None, true)?.is_none())
+
+    let .Some(direct) = default_cfg.resolve_feed(.Some("https://feeds.example.com/vaelget"), true)? else {
+        assert(false)
+        return
+    }
+    assert(direct.name == .None)
+    assert(!direct.is_builtin_default)
+    assert(!direct.require_signed)
+    assert(direct.public_keys.is_empty())
+
+    let single_cfg = parse_vaelget_config(
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"https://feeds.corp.example/vaelget\"\nrequire_signed = true\npublic_keys = [\"$key_enc\"]\n"
+    )?
+    let .Some(single) = single_cfg.resolve_feed(.None, true)? else {
+        assert(false)
+        return
+    }
+    assert(single.name == .Some("corp"))
+    assert(single.require_signed)
+    assert(!single.is_builtin_default)
+    let .Some(named) = single_cfg.resolve_feed(.Some("corp"), false)? else {
+        assert(false)
+        return
+    }
+    assert(named.location == "https://feeds.corp.example/vaelget")
+
+    let marked = parse_vaelget_config(
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"https://feeds.corp.example/vaelget\"\ndefault = true\n[[feeds]]\nname = \"mirror\"\nlocation = \"file:///srv/vaelget-feed\"\n"
+    )?
+    let .Some(chosen) = marked.resolve_feed(.None, true)? else {
+        assert(false)
+        return
+    }
+    assert(chosen.name == .Some("corp"))
+
+    let by_name = parse_vaelget_config(
+        "version = 1\ndefault_feed = \"mirror\"\n[[feeds]]\nname = \"corp\"\nlocation = \"https://feeds.corp.example/vaelget\"\n[[feeds]]\nname = \"mirror\"\nlocation = \"file:///srv/vaelget-feed\"\n"
+    )?
+    let .Some(chosen_mirror) = by_name.resolve_feed(.None, true)? else {
+        assert(false)
+        return
+    }
+    assert(chosen_mirror.location == "file:///srv/vaelget-feed")
+
+    let builtin_named = parse_vaelget_config("version = 1\ndefault_feed = \"vaelget\"\n")?
+    let .Some(bn) = builtin_named.resolve_feed(.None, true)? else {
+        assert(false)
+        return
+    }
+    assert(bn.is_builtin_default)
+
+    let legacy = parse_vaelget_config(
+        "version = 1\ndefault_registry = \"corp\"\n[[registries]]\nname = \"corp\"\nlocation = \"https://feeds.corp.example/vaelget\"\n"
+    )?
+    assert(legacy.default_feed == .Some("corp"))
+    assert(legacy.feeds.len() == 1)
+
+    let ambiguous = parse_vaelget_config(
+        "version = 1\n[[feeds]]\nname = \"one\"\nlocation = \"https://one.example/feed\"\n[[feeds]]\nname = \"two\"\nlocation = \"https://two.example/feed\"\n"
+    )?
+    match try ambiguous.resolve_feed(.None, true) {
+        .Err(err) => assert(err.code() == "CONFIG_INVALID"),
+        .Ok(_) => assert(false),
+    }
+
+    let bad_feeds: Vec<str> = [
+        "version = 1\n[[feeds]]\nname = \"bad/name\"\nlocation = \"https://example.com/feed\"\n",
+        "version = 1\n[[feeds]]\nname = \"dup\"\nlocation = \"https://one.example/feed\"\n[[feeds]]\nname = \"dup\"\nlocation = \"https://two.example/feed\"\n",
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"http://insecure.example/feed\"\n",
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"https://example.com/bad space\"\n",
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"\"\n",
+        "version = 1\n[[feeds]]\nname = \"one\"\nlocation = \"https://one.example/feed\"\ndefault = true\n[[feeds]]\nname = \"two\"\nlocation = \"https://two.example/feed\"\ndefault = true\n",
+        "version = 1\ndefault_feed = \"corp\"\n[[feeds]]\nname = \"corp\"\nlocation = \"https://corp.example/feed\"\ndefault = true\n",
+        "version = 1\ndefault_feed = \"missing\"\n",
+        "version = 1\ndefault_feed = \"vaelget\"\ndisable_default_feed = true\n",
+        "version = 1\ndefault_feed = \"vaelget\"\ndefault_registry = \"vaelget\"\n",
+        "version = 1\n[[feeds]]\nname = \"corp\"\nlocation = \"https://feeds.corp.example/vaelget\"\npublic_keys = [\"not-a-key\"]\n",
+    ]
+    for bad in bad_feeds {
+        assert((try parse_vaelget_config(bad)).is_err())
+    }
+}
+
+test "load_vaelget_config handles missing and existing files" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("vg-cfg-load-")?
+        let root = tmp.path()
+        let missing = std.path.join(root, "does-not-exist.toml")
+        let res: Option<bool> = try {
+            let def = load_vaelget_config(missing)?
+            assert(def == VaelgetConfig.default())
+            let cfg_path = std.path.join(root, "config.toml")
+            std.sys.Fs.write(cfg_path, std.bytes.of_str("version = 1\n[features]\nmenu_entries = false\n"))?
+            let loaded = load_vaelget_config(cfg_path)?
+            assert(!loaded.features.menu_entries)
+            assert(loaded.features.install_services)
+            true
+        }
+        tmp.close_quiet()
+        assert(res.is_some())
+    }
+}
+
+test "platform roots across os, scope, sandbox, versioned, and xdg" {
+    provide { std.sys.Host } {
+        let pkg = vaelget.core.PackageId.new("neotales/hello-app")?
+        let bases = PlatformEnvBases {
+            home: .Some("/home/alice"),
+            local_app_data: .Some("/win/local"),
+            app_data: .Some("/win/roaming"),
+            program_data: .Some("/win/progdata"),
+        }
+
+        let linux_user = PlatformRoots.resolve(.User, .Linux, bases, pkg, .None)?
+        assert(linux_user.get(.Fonts) == "/home/alice/.local/share/fonts")
+        assert(linux_user.get(.Menu) == "/home/alice/.local/share/applications")
+        assert(!linux_user.is_versioned())
+        assert(linux_user.install_dir() == linux_user.get(.App))
+
+        let overridden = linux_user.with_override(.Tmp, "/custom/tmp")
+        assert(overridden.get(.Tmp) == "/custom/tmp")
+        assert(linux_user.get(.Tmp) != "/custom/tmp")
+
+        let linux_global = PlatformRoots.resolve(.Global, .Linux, bases, pkg, .None)?
+        assert(linux_global.get(.Completions) == "/usr/local/share/vaelget/completions")
+        assert(linux_global.get(.Man) == "/usr/local/share/man")
+        assert(linux_global.get(.Env) == "/etc/profile.d")
+
+        let mac_user = PlatformRoots.resolve(.User, .Macos, bases, pkg, .None)?
+        assert(mac_user.get(.Fonts) == "/home/alice/Library/Fonts")
+
+        let mac_global = PlatformRoots.resolve(.Global, .Macos, bases, pkg, .None)?
+        assert(mac_global.get(.Services) == "/Library/LaunchDaemons")
+
+        let win_user = PlatformRoots.resolve(.User, .Windows, bases, pkg, .None)?
+        assert(win_user.get(.Bin) == "/win/local/Programs/bin")
+        assert(win_user.get(.Menu) == "/win/roaming/Microsoft/Windows/Start Menu/Programs")
+
+        let win_fallback_bases = PlatformEnvBases { user_profile: .Some("/win/profile") }
+        let win_fallback = PlatformRoots.resolve(.User, .Windows, win_fallback_bases, pkg, .None)?
+        assert(win_fallback.get(.Bin) == "/win/profile/AppData/Local/Programs/bin")
+
+        let custom_bin_bases = PlatformEnvBases {
+            home: .Some("/home/alice"),
+            local_app_data: .Some("/win/local"),
+            xdg_bin_home: .Some("/custom/user/bin"),
+        }
+        let oses: Vec<vaelget.core.TargetOs> = [.Linux, .Macos, .Windows]
+        for os in oses {
+            assert(PlatformRoots.resolve(.User, os, custom_bin_bases, pkg, .None)?.get(.Bin) == "/custom/user/bin")
+        }
+
+        let rel_bin_bases = PlatformEnvBases {
+            home: .Some("/home/alice"),
+            local_app_data: .Some("/win/local"),
+            xdg_bin_home: .Some("relative/bin"),
+        }
+        assert(PlatformRoots.resolve(.User, .Linux, rel_bin_bases, pkg, .None)?.get(.Bin) == "/home/alice/.local/bin")
+        assert(PlatformRoots.resolve(.User, .Macos, rel_bin_bases, pkg, .None)?.get(.Bin) == "/home/alice/.local/bin")
+        assert(PlatformRoots.resolve(.User, .Windows, rel_bin_bases, pkg, .None)?.get(.Bin) == "/win/local/Programs/bin")
+
+        let sandbox = PlatformRoots.resolve(.User, .Linux, bases, pkg, .Some("/tmp/vg-sandbox"))?
+        assert(sandbox.get(.Bin) == "/tmp/vg-sandbox/user/bin")
+        assert(sandbox.get(.Mime) == "/tmp/vg-sandbox/user/mime")
+        assert(sandbox.get(.App) == "/tmp/vg-sandbox/user/apps/neotales/hello-app")
+        assert(sandbox.get(.Data) == "/tmp/vg-sandbox/user/data/neotales/hello-app")
+        assert(sandbox.get(.Config) == "/tmp/vg-sandbox/user/config/neotales/hello-app")
+        assert(sandbox.get(.Cache) == "/tmp/vg-sandbox/user/cache/neotales/hello-app")
+
+        let sbs_user = PlatformRoots.resolve_versioned(.User, .Linux, bases, pkg, "14.1.0", .Some("/tmp/sbs"))?
+        assert(sbs_user.is_versioned())
+        assert(sbs_user.get(.Bin) == "/tmp/sbs/vael/installs/vpkg/neotales/hello-app/14.1.0/bin")
+        assert(sbs_user.get(.Env) == "/tmp/sbs/vael/installs/vpkg/neotales/hello-app/14.1.0/env")
+        assert(sbs_user.install_dir() == "/tmp/sbs/vael/installs/vpkg/neotales/hello-app/14.1.0")
+
+        let sbs_global = PlatformRoots.resolve_versioned(.Global, .Linux, bases, pkg, "14.1.0", .Some("/tmp/sbs"))?
+        assert(sbs_global.install_dir() == "/tmp/sbs/global/installs/neotales/hello-app/14.1.0")
+
+        let sbs_proj = PlatformRoots.resolve_versioned_with_project(.Project, .Linux, bases, pkg, "14.1.0", .Some("/tmp/sbs"), .Some("/tmp/proj"))?
+        assert(sbs_proj.install_dir() == "/tmp/sbs/vael/installs/vpkg/neotales/hello-app/14.1.0")
+        assert(sbs_proj.get(.Fonts) == "/tmp/sbs/vael/installs/vpkg/neotales/hello-app/14.1.0/fonts")
+
+        assert(PlatformRoots.version_dir(.Global, .Windows, bases, pkg, "14.1.0", .None)? == "/win/progdata/Vaelget/installs/neotales/hello-app/14.1.0")
+        assert((try PlatformRoots.version_dir(.User, .Linux, bases, pkg, "../escape", .None)).is_err())
+
+        let bin_default = resolve_bin_root(.User, BinRootOverrides.default(), .Unix { home: .Some("/home/alice") }, "/work")?
+        assert(bin_default.path() == "/home/alice/.local/bin")
+        let bin_cfg = resolve_bin_root(.User, BinRootOverrides { user: .Some("tools/bin") }, .Unix { home: .Some("/home/alice") }, "/work")?
+        assert(bin_cfg.path() == "/work/tools/bin")
+        let bin_env = resolve_bin_root(.User, BinRootOverrides { environment: .Some("/env/bin"), user: .Some("tools/bin") }, .Unix { home: .Some("/home/alice") }, "/work")?
+        assert(bin_env.path() == "/env/bin")
+        let bin_exp = resolve_bin_root(.User, BinRootOverrides { explicit: .Some("/exp/bin"), environment: .Some("/env/bin") }, .Unix { home: .Some("/home/alice") }, "/work")?
+        assert(bin_exp.path() == "/exp/bin")
+        let bin_win = resolve_bin_root(.User, BinRootOverrides.default(), .Windows { local_app_data: .Some("/win/local"), program_data: .None }, "/work")?
+        assert(bin_win.path() == "/win/local/Programs/bin")
+
+        // XDG user-dirs parsing and relative XDG_* rejection.
+        let desktop = parse_xdg_user_dirs_desktop("# comment\nXDG_DOWNLOAD_DIR=\"$$HOME/Downloads\"\nXDG_DESKTOP_DIR=\"$$HOME/MyDesktop\"\n", "/home/alice")
+        assert(desktop == .Some("/home/alice/MyDesktop"))
+        let xdg_bases = PlatformEnvBases {
+            home: .Some("/home/alice"),
+            xdg_data_home: .Some("relative/data"),
+            xdg_config_home: .Some("/cfg"),
+            xdg_state_home: .Some("/state"),
+            xdg_runtime_dir: .Some("/run/1000"),
+            xdg_desktop_dir: desktop,
+        }
+        let xdg = xdg_bases.xdg_paths()?
+        assert(xdg.data_home == "/home/alice/.local/share")
+        assert(xdg.config_home == "/cfg")
+        assert(xdg.state_home == "/state")
+        assert(xdg.runtime_dir == .Some("/run/1000"))
+        assert(xdg.desktop_dir == "/home/alice/MyDesktop")
+        assert(xdg.applications_dir == "/home/alice/.local/share/applications")
+        assert(PlatformRoots.vaelget_config_path(.User, .Linux, xdg_bases, .None)? == "/cfg/vaelget/config.toml")
+        assert(PlatformRoots.vaelget_state_db_path(.User, .Linux, xdg_bases, .None)? == "/state/vaelget/state.sqlite")
+    }
+}
+
+test "vael_data_home precedence and shims dirs" {
+    provide { std.sys.Host } {
+        let explicit_bases = PlatformEnvBases {
+            home: .Some("/home/alice"),
+            xdg_data_home: .Some("/xdg"),
+            vael_data_home: .Some("/explicit"),
+            user_profile: .Some("/home/alice"),
+            local_app_data: .Some("/local"),
+        }
+        assert(PlatformRoots.vael_data_home(.Linux, explicit_bases, .None)? == "/explicit")
+        assert(PlatformRoots.installs_root(.User, .Linux, explicit_bases, .None)? == "/explicit/installs/vpkg")
+        assert(PlatformRoots.installs_root_with_project(.Project, .Linux, explicit_bases, .None, .Some("/proj"))? == "/explicit/installs/vpkg")
+        assert(PlatformRoots.shims_dir_with_project(.Project, .Linux, explicit_bases, .None, .Some("/proj"))? == "/explicit/shims")
+        assert(PlatformRoots.shims_dir_with_project(.User, .Linux, explicit_bases, .None, .Some("/proj"))? == "/home/alice/.local/bin")
+        assert(PlatformRoots.shims_dir_with_project(.Global, .Linux, explicit_bases, .None, .Some("/proj"))? == "/usr/local/bin")
+
+        assert(PlatformRoots.vael_data_home(.Linux, PlatformEnvBases { home: .Some("/home/alice"), xdg_data_home: .Some("/xdg") }, .None)? == "/xdg/vael")
+        assert(PlatformRoots.vael_data_home(.Linux, PlatformEnvBases { home: .Some("/home/alice") }, .None)? == "/home/alice/.local/share/vael")
+        assert(PlatformRoots.vael_data_home(.Windows, PlatformEnvBases { user_profile: .Some("/win/profile") }, .None)? == "/win/profile/.local/share/vael")
+        assert(PlatformRoots.vael_data_home(.Windows, PlatformEnvBases { local_app_data: .Some("/win/local") }, .None)? == "/win/local/vael")
+    }
+}
+
+test "vaelenv filenames, discovery, symlink rejection, and project root" {
+    provide { std.sys.Host } {
+        let shared = vaelenv.EntryNames.portable_v1()
+        assert(shared.len() == 10)
+        for i in 0..10 {
+            assert(shared.entries()[i].basename() == VAELENV_FILENAMES[i])
+            assert(is_vaelenv_filename(std.path.join("/project", VAELENV_FILENAMES[i])))
+            assert(is_vaelenv_filename(VAELENV_FILENAMES[i]))
+        }
+        let non_matches: Vec<str> = ["other.toml", "vaelenv.json", "vaelenv.ts.bak", ".vaelenv", "xvaelenv.ts", "vaelenv.mts"]
+        for nm in non_matches {
+            assert(!is_vaelenv_filename(std.path.join("/project", nm)))
+        }
+
+        let tmp = make_temp_dir("vg-cfg-env-")?
+        let root = tmp.path()
+        let res: Option<bool> = try {
+            let project = std.path.join(root, "repo")
+            let nested = std.path.join(project, "a/b/c")
+            std.sys.Fs.make_dir_all(nested)?
+            assert(discover_vaelenv_file(nested) == .None)
+
+            assert(is_vaelenv_filename("vaelenv.vsh"))
+            assert(is_vaelenv_filename(".vaelenv.vsh"))
+            assert(is_vaelenv_filename("vaelenv.vash"))
+            assert(is_vaelenv_filename(".vaelenv.vash"))
+            write_empty_file(std.path.join(project, "vaelenv.vsh"))?
+            assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, "vaelenv.vsh")))
+
+            write_empty_file(std.path.join(project, "vaelenv.yml"))?
+            assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, "vaelenv.yml")))
+            assert(discover_project_root(nested, .None)? == project)
+
+            write_empty_file(std.path.join(project, ".vaelenv.vts"))?
+            assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, ".vaelenv.vts")))
+
+            write_empty_file(std.path.join(project, "vaelenv.vts"))?
+            assert(discover_vaelenv_file(nested) == .Some(std.path.join(project, "vaelenv.vts")))
+
+            // Explicit & fallback project root (isolated from any host marker above TMPDIR).
+            let explicit = std.path.join(root, "explicit")
+            assert(discover_project_root(project, .Some(explicit.clone()))? == explicit)
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/isolated/fallback")?
+                assert(discover_project_root("/isolated/fallback", .None)? == "/isolated/fallback")
+            }
+            assert(discover_vaelenv_file("definitely-missing-vaelenv/subdir") == .None)
+
+            // Newer dotfile markers trigger project root discovery.
+            let other = std.path.join(root, "other")
+            let other_nested = std.path.join(other, "deep")
+            std.sys.Fs.make_dir_all(other_nested)?
+            write_empty_file(std.path.join(other, ".vaelenv.toml"))?
+            assert(discover_project_root(other_nested, .None)? == other)
+
+            // Symlinked leaf file must be skipped by discover_vaelenv_file.
+            let symlink_dir = std.path.join(root, "symlink-proj")
+            std.sys.Fs.make_dir_all(symlink_dir)?
+            std.sys.Fs.symlink(std.path.join(project, "vaelenv.vts"), std.path.join(symlink_dir, "vaelenv.vts"))?
+            assert(discover_vaelenv_file(symlink_dir) == .None)
+
+            // Legacy state.sqlite regular file fallback vs symlink rejection.
+            let xdg_home = std.path.join(root, "xdg-home")
+            let legacy_dir = std.path.join(xdg_home, ".local/share/vaelget/user")
+            std.sys.Fs.make_dir_all(legacy_dir)?
+            let legacy_db = std.path.join(legacy_dir, "state.sqlite")
+            let state_bases = PlatformEnvBases { home: .Some(xdg_home.clone()) }
+            assert(PlatformRoots.vaelget_state_db_path(.User, .Linux, state_bases, .None)? == std.path.join(xdg_home, ".local/state/vaelget/state.sqlite"))
+            write_empty_file(legacy_db)?
+            assert(PlatformRoots.vaelget_state_db_path(.User, .Linux, state_bases, .None)? == legacy_db)
+            std.sys.Fs.remove(legacy_db)?
+            std.sys.Fs.symlink(std.path.join(project, "vaelenv.vts"), legacy_db)?
+            assert(PlatformRoots.vaelget_state_db_path(.User, .Linux, state_bases, .None)? == std.path.join(xdg_home, ".local/state/vaelget/state.sqlite"))
+            true
+        }
+        tmp.close_quiet()
+        assert(res.is_some())
+    }
+}
+
+test "project_storage_key stability across creation and symlinked parent" {
+    provide { std.sys.Host } {
+        let tmp = make_temp_dir("vg-cfg-key-")?
+        let root = tmp.path()
+        let res: Option<bool> = try {
+            let missing = std.path.join(root, "nested/../project")
+            let before = project_storage_key(missing)?
+            assert(before.len() == 16)
+            std.sys.Fs.make_dir_all(std.path.join(root, "project"))?
+            let after = project_storage_key(missing)?
+            assert(before == after)
+
+            let deep = std.path.join(root, "a/b/c/project")
+            let deep_before = project_storage_key(deep)?
+            std.sys.Fs.make_dir_all(deep)?
+            assert(deep_before == project_storage_key(deep)?)
+
+            let real_parent = std.path.join(root, "real-parent")
+            std.sys.Fs.make_dir_all(real_parent)?
+            let link_parent = std.path.join(root, "link-parent")
+            std.sys.Fs.symlink(real_parent, link_parent)?
+            let linked_missing = std.path.join(link_parent, "sub/proj")
+            let link_before = project_storage_key(linked_missing)?
+            std.sys.Fs.make_dir_all(linked_missing)?
+            assert(link_before == project_storage_key(linked_missing)?)
+            assert(link_before == project_storage_key(std.path.join(real_parent, "sub/proj"))?)
+
+            let backslash = std.path.join(root, "a\\b")
+            let slash = std.path.join(root, "a/b")
+            assert(project_storage_key(backslash)? != project_storage_key(slash)?)
+
+            assert((try project_storage_key("relative/project")).is_err())
+            assert((try project_storage_key(std.path.join(root, "bad\nname"))).is_err())
+            assert((try project_storage_key(std.path.join(root, "bad\u{0085}name"))).is_err())
+
+            let state_proj = PlatformRoots.vaelget_state_db_path_with_project(
+                .Project,
+                .Linux,
+                PlatformEnvBases { home: .Some(root.clone()) },
+                .None,
+                .Some(deep),
+            )?
+            assert(state_proj.starts_with(std.path.join(root, ".local/share/vael/projects/")))
+            true
+        }
+        tmp.close_quiet()
+        assert(res.is_some())
+    }
+}
+
+test "bundle parses valid toml and yaml and rejects invalid shapes" {
+    let toml_cfg = r#"
+version = 1
+
+[bin]
+user = "tools/bin"
+
+[aliases]
+rg = "ripgrep"
+
+[tools.ripgrep]
+provider = "github"
+package = "BurntSushi/ripgrep"
+version = "14.1.0"
+aliases = ["grep-tool"]
+rename = "rg-owned"
+
+[tools.ripgrep.asset]
+template = "ripgrep-{version}-{arch}-unknown-{os}-musl.tar.gz"
+
+[tools.ripgrep.asset.member]
+basename = "rg"
+
+[sources.catalog]
+provider = "aqua"
+url = "https://example.org/catalog"
+
+[pins]
+ripgrep = "14.1.0"
+"#
+    let b = parse_bundle(toml_cfg, .Toml)?
+    assert(b.resolve_tool("rg")?.0 == "ripgrep")
+    assert(b.resolve_tool("grep-tool")?.0 == "ripgrep")
+    assert(b.resolve_tool("ripgrep")?.1.rename == .Some("rg-owned"))
+    assert((try b.resolve_tool("missing")).is_err())
+
+    let yaml_cfg = "version: 1\ntools:\n  jq:\n    provider: apt\n    package: jq\n    version: \"1.7\"\npins:\n  jq: \"1.7\"\n"
+    let yb = parse_bundle(yaml_cfg, .Yaml)?
+    assert(yb.resolve_tool("jq")?.1.version == .Some("1.7"))
+
+    let bad_toml: Vec<str> = [
+        "version = 2\n",
+        "version = 1\nextra = 1\n",
+        "version = 1\n[tools.jq]\nprovider = \"apt\"\npackage = \"jq\"\nversion = \"1.7\"\n[pins]\njq = \"1.6\"\n",
+        "version = 1\n[tools.gh]\nprovider = \"github\"\npackage = \"not-owner-repo\"\n[tools.gh.asset]\nexact = \"tool.tar.gz\"\n",
+        "version = 1\n[tools.gh]\nprovider = \"github\"\npackage = \"owner/repo\"\n",
+        "version = 1\n[tools.gh]\nprovider = \"github\"\npackage = \"owner/repo\"\n[tools.gh.asset]\ntemplate = \"bad-{unknown}.tar.gz\"\n",
+        "version = 1\n[tools.jq]\nprovider = \"apt\"\npackage = \"jq\"\nrename = \"jq2\"\n",
+        "version = 1\n[sources.s]\nprovider = \"aqua\"\nurl = \"https://user:pass@example.org/cat\"\n",
+        "version = 1\n[tools.jq]\nprovider = \"apt\"\npackage = \"jq\"\naliases = [\"a\"]\n[aliases]\na = \"jq\"\n",
+    ]
+    for bad in bad_toml {
+        assert((try parse_bundle(bad, .Toml)).is_err())
+    }
+
+    let bad_yaml: Vec<str> = [
+        "version: 1\ntools:\n  jq:\n    provider: apt\n    package: null\n",
+        "version: 1\ntools:\n  jq:\n    provider: apt\n    package: 123\n",
+        "version: 1\ntools:\n  jq:\n    provider: apt\n    package: jq\n    version: 1.7\n",
+        "version: 1\ntools:\n  jq:\n    provider: apt\n    package: jq\n  jq:\n    provider: apt\n    package: jq\n",
+    ]
+    for bad in bad_yaml {
+        assert((try parse_bundle(bad, .Yaml)).is_err())
+    }
+}
+
+test "neoenv parses valid profiles and enforces bounds and strictness" {
+    let toml_cfg = r#"
+format_version = 1
+[[tools]]
+id = "demo"
+version = "v1.2.3"
+provider = "github-release"
+binaries = ["demo"]
+[tools.github_release]
+repository = "owner/demo"
+asset = "demo-{os}-{arch}.tar.gz"
+[[tools]]
+id = "gl"
+version = "1.0.0"
+[tools.gitlab_release]
+namespace = "org"
+project = "tool"
+asset = "tool.tar.gz"
+"#
+    let tools = parse_neoenv_tools(toml_cfg, .Toml)?
+    assert(tools.len() == 2)
+    assert(tools[0].id == "demo")
+    if tools[1].gitlab_release is .Some(gl) {
+        assert(gl.host == "gitlab.com")
+    } else {
+        assert(false)
+    }
+
+    let yaml_cfg = "format_version: 1\ntools:\n  - id: aqua-tool\n    version: \"2.0.0\"\n    aqua:\n      endpoint: \"https://example.org\"\n      registry_revision: \"abc\"\n      package: \"org/pkg\"\n      manifest_sha256: \"0000\"\n    platforms:\n      - os: linux\n        arch: amd64\n        binaries: [\"aqua-tool\"]\n"
+    let ytools = parse_neoenv_tools(yaml_cfg, .Yaml)?
+    assert(ytools.len() == 1)
+    assert(ytools[0].id == "aqua-tool")
+    assert(ytools[0].aqua.is_some())
+
+    assert((try parse_neoenv_tools("format_version = 2\n", .Toml)).is_err())
+    assert((try parse_neoenv_tools("format_version = 1\nextra = true\n", .Toml)).is_err())
+    assert((try parse_neoenv_tools("format_version = 1\n[[tools]]\nid = \"dup\"\nversion = \"1\"\n[[tools]]\nid = \"dup\"\nversion = \"2\"\n", .Toml)).is_err())
+    assert((try parse_neoenv_tools("format_version: 1\ntools:\n  - id: demo\n    version: 1\n", .Yaml)).is_err())
+}

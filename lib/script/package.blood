@@ -1,0 +1,13 @@
+/// Installer scripting and dynamic config evaluation runtime for Vaelget.
+Package {
+    name: "vaelget.script"
+    version: "0.0.0-alpha.0"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vaelget.core", caps: [.Env, .Fs] }
+        Dep { name: "vaelget.manifest", caps: [.Env, .Fs] }
+        Dep { name: "vaelenv", source: .Git { url: "https://github.com/vaelworks/vaelenv.git", rev: "625596b142b68982f9c4a4c71651de3173e6d776", path: "lib/vaelenv" }, caps: [.Fs] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/exec" }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+    ]
+}

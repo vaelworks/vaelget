@@ -1,0 +1,832 @@
+namespace vaelget.config;
+
+/// Name of the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_NAME: str = "vaelget"
+/// Location of the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_URL: str = "https://raw.githubusercontent.com/vaelworks/vaelget-feed/dev/feed"
+/// Verification public key for the built-in official Vaelget feed.
+pub const OFFICIAL_DEFAULT_FEED_PUBKEY: str = "vaelget-ed25519:82W3q2unD2L8tZpy7PZJRL5zIb3GyCMfxifLOqQnlxo="
+
+/// Legacy host-environment script module name, renamed to `vael:os/env`.
+pub const LEGACY_VAEL_ENV_MODULE: str = "vael:env"
+/// Canonical privileged host-environment script module name.
+pub const HOST_ENV_MODULE: str = "vael:os/env"
+
+/// Returns `true` for the deprecated `vael:env` name (ASCII case-insensitive).
+pub fn is_legacy_vael_env_module(entry: str) -> bool {
+    eq_ascii_ignore_case(entry.trim(), LEGACY_VAEL_ENV_MODULE)
+}
+
+/// Maps a legacy `vael:env` policy entry to `vael:os/env`; returns every
+/// other entry unchanged. Used so a legacy deny entry keeps denying.
+pub fn canonical_legacy_policy_module(entry: str) -> str {
+    if is_legacy_vael_env_module(entry) {
+        HOST_ENV_MODULE
+    } else {
+        entry.clone()
+    }
+}
+
+priv fn is_known_category(cat: str) -> bool {
+    match cat {
+        "*" | "reboot" | "scope" | "service" | "scheduler" | "script"
+        | "script_modules" | "kill_processes" | "network" | "win_registry"
+        | "folder_permissions" | "nested_archive" | "tmp" | "env"
+        | "desktop_integration" => true,
+        _ => false,
+    }
+}
+
+/// Persistent Vaelget CLI & installer configuration (`config.toml`).
+@derive(Eq, Show)
+pub struct VaelgetConfig {
+    /// Configuration schema version (must be `1`).
+    pub version: u32 = 1,
+    /// User demand acceptance and auto-accept / deny policy.
+    pub demands: DemandsPolicy = DemandsPolicy.default(),
+    /// Feature enablement toggles (all enabled by default).
+    pub features: FeatureFlags = FeatureFlags.default(),
+    /// Network download policies for external upstream sources.
+    pub network: NetworkPolicy = NetworkPolicy.default(),
+    /// Signature requirements and trusted signing keys.
+    pub trust: TrustPolicy = TrustPolicy.default(),
+    /// Named feed selected by default when none is passed explicitly.
+    pub default_feed: Option<str> = .None,
+    /// When `true`, the built-in official feed is disabled entirely.
+    pub disable_default_feed: bool = false,
+    /// Configured package feeds (legacy alias: `registries`).
+    pub feeds: Vec<FeedConfig> = [],
+    /// Defaults for the `vpm` OS package-manager wrapper (`[vpm]`).
+    pub vpm: VpmConfig = VpmConfig.default(),
+}
+
+/// Returns the default [[VaelgetConfig]] (`version = 1`).
+pub fn VaelgetConfig.default() -> VaelgetConfig {
+    VaelgetConfig {
+        version: 1,
+        demands: DemandsPolicy.default(),
+        features: FeatureFlags.default(),
+        network: NetworkPolicy.default(),
+        trust: TrustPolicy.default(),
+        default_feed: .None,
+        disable_default_feed: false,
+        feeds: [],
+        vpm: VpmConfig.default(),
+    }
+}
+
+/// Defaults for the `vpm` OS package-manager wrapper (`[vpm]` in `config.toml`).
+@derive(Eq, Show)
+pub struct VpmConfig {
+    /// Provider driver used when neither `-D`, a `<driver>:` prefix, nor `VPM_DRIVER` selects one.
+    pub default_driver: Option<str> = .None,
+    /// `winget` source filter passed as `--source` (`"*"` or `"all"` omits the filter). Must not start with `-`.
+    pub winget_store: Option<str> = .None,
+}
+
+/// Returns the default empty [[VpmConfig]].
+pub fn VpmConfig.default() -> VpmConfig {
+    VpmConfig { default_driver: .None, winget_store: .None }
+}
+
+/// Declared package feed entry in `config.toml`.
+@derive(Eq, Show)
+pub struct FeedConfig {
+    /// Unique feed name (validated as a `PackageAlias`).
+    pub name: str,
+    /// Feed location: an `https://` or `file://` URL or a local path.
+    pub location: str,
+    /// Marks this feed as the default when `default_feed` is unset.
+    pub default: bool = false,
+    /// Overrides `trust.require_signed_feeds` for this feed.
+    pub require_signed: Option<bool> = .None,
+    /// Feed-specific verification public keys.
+    pub public_keys: Vec<str> = [],
+}
+
+/// Fully resolved feed descriptor ready for opening a feed source.
+@derive(Eq, Show)
+pub struct ResolvedFeed {
+    /// Configured or built-in feed name, absent for direct locations.
+    pub name: Option<str>,
+    /// Feed URL or filesystem path.
+    pub location: str,
+    /// Whether feed signatures are required.
+    pub require_signed: bool,
+    /// Verification public keys bound to this feed.
+    pub public_keys: Vec<str>,
+    /// True when this is the built-in official feed.
+    pub is_builtin_default: bool,
+}
+
+priv fn builtin_default_feed() -> ResolvedFeed {
+    ResolvedFeed {
+        name: .Some(OFFICIAL_DEFAULT_FEED_NAME),
+        location: OFFICIAL_DEFAULT_FEED_URL,
+        require_signed: true,
+        public_keys: [OFFICIAL_DEFAULT_FEED_PUBKEY],
+        is_builtin_default: true,
+    }
+}
+
+priv fn validate_feed_location(location: str) fails { vaelget.core.CoreError } {
+    if location.is_empty() || location.len() > 4096 || has_ws_or_control(location) {
+        fail invalid("feed location must be a non-empty path or URL without whitespace")
+    }
+    if location.contains("://") && !location.starts_with("https://") && !location.starts_with("file://") {
+        fail invalid("feed location must use https:// or file://")
+    }
+}
+
+priv fn validate_feed_public_keys(keys: [str]) fails { vaelget.core.CoreError } {
+    for key in keys {
+        vaelget.core.VerifyingKey.parse(key)?
+    }
+}
+
+/// Package and feed signature trust policy.
+@derive(Eq, Show)
+pub struct TrustPolicy {
+    /// Whether unsigned packages are forbidden.
+    pub require_signatures: bool = false,
+    /// Whether unsigned feeds are forbidden when opening registries.
+    pub require_signed_feeds: bool = false,
+    /// Trusted public keys and their package scopes.
+    pub trusted_keys: Vec<TrustedKeyEntry> = [],
+    /// Trusted public keys and their registry/feed scopes.
+    pub trusted_feed_keys: Vec<TrustedFeedKeyEntry> = [],
+}
+
+/// Returns the default [[TrustPolicy]].
+pub fn TrustPolicy.default() -> TrustPolicy {
+    TrustPolicy {
+        require_signatures: false,
+        require_signed_feeds: false,
+        trusted_keys: [],
+        trusted_feed_keys: [],
+    }
+}
+
+/// Named public key with exact or trailing-wildcard package scopes.
+@derive(Eq, Show)
+pub struct TrustedKeyEntry {
+    /// Safe descriptive key name.
+    pub name: str,
+    /// Encoded Ed25519 public key.
+    pub public_key: str,
+    /// Exact package IDs or prefixes ending in `*`; empty trusts all packages.
+    pub packages: Vec<str> = [],
+}
+
+/// Named public key with exact or trailing-wildcard registry/feed scopes.
+@derive(Eq, Show)
+pub struct TrustedFeedKeyEntry {
+    /// Safe descriptive feed key name.
+    pub name: str,
+    /// Encoded Ed25519 public key.
+    pub public_key: str,
+    /// Exact feed URLs/paths/names or prefixes ending in `*`; empty trusts all feeds.
+    pub feeds: Vec<str> = [],
+}
+
+priv fn matches_scope_pattern(pattern: str, candidate: str) -> bool {
+    if strip_suffix_str(pattern, "*") is .Some(prefix) {
+        candidate.starts_with(prefix)
+    } else {
+        candidate == pattern
+    }
+}
+
+priv fn validate_trusted_key(entry: TrustedKeyEntry) fails { vaelget.core.CoreError } {
+    vaelget.core.validate_safe_label(entry.name, "trusted key name", 128)?
+    for pattern in entry.packages {
+        if strip_suffix_str(pattern, "*") is .Some(prefix) {
+            if !prefix.is_empty() {
+                if prefix.contains("*") {
+                    fail invalid("invalid trusted key package scope pattern")
+                }
+                vaelget.core.PackageId.new("${prefix}x") catch {
+                    _ => fail invalid("invalid trusted key package scope pattern"),
+                }
+            }
+        } else {
+            vaelget.core.PackageId.new(pattern) catch {
+                _ => fail invalid("invalid trusted key package scope pattern"),
+            }
+        }
+    }
+    let _ = vaelget.core.VerifyingKey.parse(entry.public_key)?
+}
+
+priv fn validate_trusted_feed_key(entry: TrustedFeedKeyEntry) fails { vaelget.core.CoreError } {
+    vaelget.core.validate_safe_label(entry.name, "trusted feed key name", 128)?
+    for pattern in entry.feeds {
+        let trimmed = pattern.trim()
+        if trimmed.is_empty() || trimmed.len() > 512 || has_ws_or_control(trimmed) {
+            fail invalid("invalid trusted feed scope pattern")
+        }
+    }
+    let _ = vaelget.core.VerifyingKey.parse(entry.public_key)?
+}
+
+/// Returns keys whose scopes match a valid package ID.
+pub fn TrustPolicy.keys_for_package(policy: TrustPolicy, package_id: str) -> Vec<vaelget.core.VerifyingKey> fails { vaelget.core.CoreError } {
+    vaelget.core.PackageId.new(package_id)?
+    let keys: Vec<vaelget.core.VerifyingKey> = []
+    for entry in policy.trusted_keys {
+        validate_trusted_key(entry)?
+        let matched = if entry.packages.is_empty() {
+            true
+        } else {
+            for pattern in entry.packages {
+                if matches_scope_pattern(pattern, package_id) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if matched {
+            keys.push(vaelget.core.VerifyingKey.parse(entry.public_key)?)
+        }
+    }
+    keys
+}
+
+/// Returns feed verification keys whose scopes match `feed_location` or optional `feed_name`.
+pub fn TrustPolicy.keys_for_feed(policy: TrustPolicy, feed_location: str, feed_name: Option<str>) -> Vec<vaelget.core.VerifyingKey> fails { vaelget.core.CoreError } {
+    let normalized_location = trim_trailing_slashes(feed_location)
+    let keys: Vec<vaelget.core.VerifyingKey> = []
+    for entry in policy.trusted_feed_keys {
+        validate_trusted_feed_key(entry)?
+        let matched = if entry.feeds.is_empty() {
+            true
+        } else {
+            for raw_pattern in entry.feeds {
+                let pattern = trim_trailing_slashes(raw_pattern)
+                if matches_scope_pattern(pattern, normalized_location) {
+                    break true
+                }
+                if feed_name is .Some(name) {
+                    if matches_scope_pattern(pattern, name) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        if matched {
+            keys.push(vaelget.core.VerifyingKey.parse(entry.public_key)?)
+        }
+    }
+    keys
+}
+
+/// Network security policies governing external software downloads.
+@derive(Eq, Show)
+pub struct NetworkPolicy {
+    /// Optional hostname allowlist for `kind = "external"` downloads and redirects.
+    pub allowed_external_hosts: Vec<str> = [],
+}
+
+/// Returns the default [[NetworkPolicy]].
+pub fn NetworkPolicy.default() -> NetworkPolicy {
+    NetworkPolicy { allowed_external_hosts: [] }
+}
+
+/// Policy controlling automatic acceptance or denial of package `[demands]`.
+@derive(Eq, Show)
+pub struct DemandsPolicy {
+    /// Automatically accept ALL demands (including privileged script modules and machine scope).
+    pub auto_accept_all: bool = false,
+    /// Automatically accept low-risk demands (`user` scope, desktop integration, `tmp`).
+    pub auto_accept_low_risk: bool = true,
+    /// Demand category labels automatically accepted without interactive prompt.
+    pub auto_accept: Vec<str> = [],
+    /// Privileged `vael:*` script modules automatically accepted without prompt.
+    pub auto_accept_script_modules: Vec<str> = [],
+    /// Demand category labels unconditionally denied before script execution.
+    pub deny: Vec<str> = [],
+    /// Specific `vael:*` script modules unconditionally denied.
+    pub deny_script_modules: Vec<str> = [],
+    /// When `true`, prompt for non-sandbox-elevated demands even under `--root`.
+    pub prompt_in_sandbox: bool = false,
+}
+
+/// Returns the default [[DemandsPolicy]].
+pub fn DemandsPolicy.default() -> DemandsPolicy {
+    DemandsPolicy {
+        auto_accept_all: false,
+        auto_accept_low_risk: true,
+        auto_accept: [],
+        auto_accept_script_modules: [],
+        deny: [],
+        deny_script_modules: [],
+        prompt_in_sandbox: false,
+    }
+}
+
+/// Enablement flags for installer capabilities (all enabled by default).
+@derive(Copy, Eq, Show)
+pub struct FeatureFlags {
+    pub install_services: bool = true,
+    pub install_scheduled_tasks: bool = true,
+    pub kill_processes: bool = true,
+    pub register_file_extensions: bool = true,
+    pub xdg_integration: bool = true,
+    pub desktop_shortcuts: bool = true,
+    pub menu_entries: bool = true,
+}
+
+/// Returns the default [[FeatureFlags]] (all enabled).
+pub fn FeatureFlags.default() -> FeatureFlags {
+    FeatureFlags {
+        install_services: true,
+        install_scheduled_tasks: true,
+        kill_processes: true,
+        register_file_extensions: true,
+        xdg_integration: true,
+        desktop_shortcuts: true,
+        menu_entries: true,
+    }
+}
+
+priv fn validate_vpm_winget_store(store: str) fails { vaelget.core.CoreError } {
+    if store.is_empty() || store.len() > 64 || store.starts_with("-") || has_ws_or_control(store) {
+        fail invalid("vpm.winget_store must be a store name such as `winget`, `msstore`, `*`, or `all`")
+    }
+    for i in 0..store.len() {
+        let b = store.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '*' {
+            fail invalid("vpm.winget_store must be a store name such as `winget`, `msstore`, `*`, or `all`")
+        }
+    }
+}
+
+priv fn is_valid_host_pattern(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.starts_with(".")
+        || trimmed.ends_with(".")
+        || trimmed.contains("..")
+        || trimmed.contains("://")
+        || trimmed.contains("/")
+        || trimmed.contains("@")
+        || has_ws_or_control(trimmed)
+    {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_script_module_entry(module: str) fails { vaelget.core.CoreError } {
+    if module == "*" {
+        return
+    }
+    let lower = to_ascii_lower(module)
+    if !lower.starts_with("vael:") || has_ws_or_control(module) {
+        fail invalid("script module policy entries must be `*` or `vael:<module>`")
+    }
+}
+
+/// Validates configuration version, category names, trust keys, feeds, and script module entries.
+pub fn VaelgetConfig.validate(cfg: VaelgetConfig) fails { vaelget.core.CoreError } {
+    for entry in cfg.trust.trusted_keys {
+        validate_trusted_key(entry)?
+    }
+    for entry in cfg.trust.trusted_feed_keys {
+        validate_trusted_feed_key(entry)?
+    }
+    if cfg.version != 1 {
+        fail invalid("vaelget config version must equal 1")
+    }
+    for cat in cfg.demands.auto_accept {
+        if !is_known_category(cat) {
+            fail invalid("unknown category in demands policy")
+        }
+    }
+    for cat in cfg.demands.deny {
+        if !is_known_category(cat) {
+            fail invalid("unknown category in demands policy")
+        }
+    }
+    for module in cfg.demands.auto_accept_script_modules {
+        if is_legacy_vael_env_module(module) {
+            fail invalid("demands.auto_accept_script_modules entry `vael:env` is deprecated and rejected; it must never silently grant host environment access — use `vael:os/env` instead")
+        }
+    }
+    for module in cfg.demands.auto_accept_script_modules {
+        validate_script_module_entry(module)?
+    }
+    for module in cfg.demands.deny_script_modules {
+        validate_script_module_entry(module)?
+    }
+    for host in cfg.network.allowed_external_hosts {
+        if !is_valid_host_pattern(host) {
+            fail invalid("network.allowed_external_hosts entries must be plain hostnames without schemes, paths, or credentials")
+        }
+    }
+    if cfg.vpm.default_driver is .Some(drv) {
+        if drv.starts_with("-") || drv.contains("/") || drv.contains("\\") || has_ws_or_control(drv) {
+            fail invalid("vpm.default_driver must be a plain provider identifier")
+        }
+        vaelget.core.ProviderId.new(drv)?
+    }
+    if cfg.vpm.winget_store is .Some(store) {
+        validate_vpm_winget_store(store)?
+    }
+    let feed_names: Set<str> = Set.new()
+    let default_feed_count: u64 = 0
+    for feed in cfg.feeds {
+        vaelget.core.PackageAlias.new(feed.name) catch {
+            _ => fail invalid("invalid feed name"),
+        }
+        if !feed_names.insert(feed.name.clone()) {
+            fail invalid("duplicate feed name")
+        }
+        validate_feed_location(feed.location)?
+        if feed.default {
+            default_feed_count += 1
+        }
+        validate_feed_public_keys(feed.public_keys.view_of())?
+    }
+    if default_feed_count > 1 {
+        fail invalid("at most one feed may set `default = true`")
+    }
+    if cfg.default_feed is .Some(name) {
+        if default_feed_count > 0 {
+            fail invalid("`default_feed` conflicts with a feed marked `default = true`")
+        }
+        let configured = feed_names.contains(name)
+        let builtin = name == OFFICIAL_DEFAULT_FEED_NAME && !cfg.disable_default_feed
+        if !configured && !builtin {
+            fail invalid("`default_feed` must name a configured feed or the built-in official feed")
+        }
+    }
+}
+
+priv fn resolve_configured_feed(cfg: VaelgetConfig, feed: FeedConfig) -> ResolvedFeed {
+    let require_signed = match feed.require_signed {
+        .Some(flag) => flag,
+        .None => cfg.trust.require_signed_feeds,
+    }
+    ResolvedFeed {
+        name: .Some(feed.name.clone()),
+        location: feed.location.clone(),
+        require_signed: require_signed,
+        public_keys: feed.public_keys.clone(),
+        is_builtin_default: false,
+    }
+}
+
+priv fn find_feed_by_name(feeds: [FeedConfig], name: str) -> Option<FeedConfig> {
+    for feed in feeds {
+        if feed.name == name {
+            return .Some(feed.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves the feed to open from an optional explicit spec and the config.
+pub fn VaelgetConfig.resolve_feed(cfg: VaelgetConfig, explicit: Option<str>, allow_builtin_default: bool) -> Option<ResolvedFeed> fails { vaelget.core.CoreError } {
+    let builtin_allowed = allow_builtin_default && !cfg.disable_default_feed
+    if explicit is .Some(spec) {
+        if find_feed_by_name(cfg.feeds.view_of(), spec) is .Some(feed) {
+            return .Some(resolve_configured_feed(cfg, feed))
+        }
+        if spec == OFFICIAL_DEFAULT_FEED_NAME && builtin_allowed {
+            return .Some(builtin_default_feed())
+        }
+        validate_feed_location(spec)?
+        return .Some(ResolvedFeed {
+            name: .None,
+            location: spec.clone(),
+            require_signed: cfg.trust.require_signed_feeds,
+            public_keys: [],
+            is_builtin_default: false,
+        })
+    }
+    if cfg.default_feed is .Some(default_name) {
+        if find_feed_by_name(cfg.feeds.view_of(), default_name) is .Some(feed) {
+            return .Some(resolve_configured_feed(cfg, feed))
+        }
+        if default_name == OFFICIAL_DEFAULT_FEED_NAME && builtin_allowed {
+            return .Some(builtin_default_feed())
+        }
+        fail invalid("`default_feed` must name a configured feed or the built-in official feed")
+    }
+    for feed in cfg.feeds {
+        if feed.default {
+            return .Some(resolve_configured_feed(cfg, feed))
+        }
+    }
+    if cfg.feeds.is_empty() {
+        return if builtin_allowed { .Some(builtin_default_feed()) } else { .None }
+    }
+    if cfg.feeds.len() == 1 {
+        return .Some(resolve_configured_feed(cfg, cfg.feeds[0]))
+    }
+    fail invalid("multiple feeds are configured without a default; set `default_feed` or pass `--registry`")
+}
+
+/// Renders a clean commented TOML template representing default configuration.
+pub fn VaelgetConfig.to_default_toml() -> str {
+    r#"version = 1
+
+# default_feed = "vaelget"
+# disable_default_feed = false
+
+# [[feeds]]
+# name = "corp"
+# location = "https://feeds.example.com/vaelget"
+# default = true
+# require_signed = true
+# public_keys = []
+
+[demands]
+auto_accept_all = false
+auto_accept_low_risk = true
+# auto_accept = ["service", "scheduler", "kill_processes", "script", "env", "win_registry"]
+auto_accept = []
+# auto_accept_script_modules = ["vael:fs", "vael:os/env"]
+auto_accept_script_modules = []
+deny = []
+deny_script_modules = []
+prompt_in_sandbox = false
+
+[features]
+install_services = true
+install_scheduled_tasks = true
+kill_processes = true
+register_file_extensions = true
+xdg_integration = true
+desktop_shortcuts = true
+menu_entries = true
+
+[network]
+# allowed_external_hosts = ["github.com", "objects.githubusercontent.com"]
+allowed_external_hosts = []
+
+[vpm]
+# default_driver = "winget"
+# winget_store = "winget"
+
+# [trust]
+# require_signatures = false
+# require_signed_feeds = false
+# trusted_keys = []
+# trusted_feed_keys = []
+"#
+}
+
+priv fn decode_demands_policy(val: ConfigVal) -> DemandsPolicy fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = DemandsPolicy.default()
+    for entry in entries {
+        match entry.key {
+            "auto_accept_all" => out.auto_accept_all = expect_bool(entry.value)?,
+            "auto_accept_low_risk" => out.auto_accept_low_risk = expect_bool(entry.value)?,
+            "auto_accept" => out.auto_accept = expect_str_list(entry.value)?,
+            "auto_accept_script_modules" => out.auto_accept_script_modules = expect_str_list(entry.value)?,
+            "deny" => out.deny = expect_str_list(entry.value)?,
+            "deny_script_modules" => out.deny_script_modules = expect_str_list(entry.value)?,
+            "prompt_in_sandbox" => out.prompt_in_sandbox = expect_bool(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_feature_flags(val: ConfigVal) -> FeatureFlags fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = FeatureFlags.default()
+    for entry in entries {
+        match entry.key {
+            "install_services" => out.install_services = expect_bool(entry.value)?,
+            "install_scheduled_tasks" => out.install_scheduled_tasks = expect_bool(entry.value)?,
+            "kill_processes" => out.kill_processes = expect_bool(entry.value)?,
+            "register_file_extensions" => out.register_file_extensions = expect_bool(entry.value)?,
+            "xdg_integration" => out.xdg_integration = expect_bool(entry.value)?,
+            "desktop_shortcuts" => out.desktop_shortcuts = expect_bool(entry.value)?,
+            "menu_entries" => out.menu_entries = expect_bool(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_network_policy(val: ConfigVal) -> NetworkPolicy fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = NetworkPolicy.default()
+    for entry in entries {
+        match entry.key {
+            "allowed_external_hosts" => out.allowed_external_hosts = expect_str_list(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_vpm_config(val: ConfigVal) -> VpmConfig fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = VpmConfig.default()
+    for entry in entries {
+        match entry.key {
+            "default_driver" => out.default_driver = .Some(expect_strict_str(entry.value)?),
+            "winget_store" => out.winget_store = .Some(expect_strict_str(entry.value)?),
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_trusted_key_entry(val: ConfigVal) -> TrustedKeyEntry fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let name: Option<str> = .None
+    let public_key: Option<str> = .None
+    let packages: Vec<str> = []
+    for entry in entries {
+        match entry.key {
+            "name" => name = .Some(expect_strict_str(entry.value)?),
+            "public_key" => public_key = .Some(expect_strict_str(entry.value)?),
+            "packages" => packages = expect_str_list(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(n) = name else { fail missing_field_err("name") }
+    let .Some(pk) = public_key else { fail missing_field_err("public_key") }
+    TrustedKeyEntry { name: n, public_key: pk, packages: packages }
+}
+
+priv fn decode_trusted_feed_key_entry(val: ConfigVal) -> TrustedFeedKeyEntry fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let name: Option<str> = .None
+    let public_key: Option<str> = .None
+    let feeds: Vec<str> = []
+    for entry in entries {
+        match entry.key {
+            "name" => name = .Some(expect_strict_str(entry.value)?),
+            "public_key" => public_key = .Some(expect_strict_str(entry.value)?),
+            "feeds" => feeds = expect_str_list(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(n) = name else { fail missing_field_err("name") }
+    let .Some(pk) = public_key else { fail missing_field_err("public_key") }
+    TrustedFeedKeyEntry { name: n, public_key: pk, feeds: feeds }
+}
+
+priv fn decode_trust_policy(val: ConfigVal) -> TrustPolicy fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = TrustPolicy.default()
+    for entry in entries {
+        match entry.key {
+            "require_signatures" => out.require_signatures = expect_bool(entry.value)?,
+            "require_signed_feeds" => out.require_signed_feeds = expect_bool(entry.value)?,
+            "trusted_keys" => {
+                match entry.value {
+                    .Array { items } => {
+                        for item in items {
+                            out.trusted_keys.push(decode_trusted_key_entry(item)?)
+                        }
+                    },
+                    _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+                }
+            },
+            "trusted_feed_keys" => {
+                match entry.value {
+                    .Array { items } => {
+                        for item in items {
+                            out.trusted_feed_keys.push(decode_trusted_feed_key_entry(item)?)
+                        }
+                    },
+                    _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+                }
+            },
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+priv fn decode_feed_config(val: ConfigVal) -> FeedConfig fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let name: Option<str> = .None
+    let location: Option<str> = .None
+    let is_default: bool = false
+    let require_signed: Option<bool> = .None
+    let public_keys: Vec<str> = []
+    for entry in entries {
+        match entry.key {
+            "name" => name = .Some(expect_strict_str(entry.value)?),
+            "location" => location = .Some(expect_strict_str(entry.value)?),
+            "default" => is_default = expect_bool(entry.value)?,
+            "require_signed" => require_signed = .Some(expect_bool(entry.value)?),
+            "public_keys" => public_keys = expect_str_list(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    let .Some(n) = name else { fail missing_field_err("name") }
+    let .Some(loc) = location else { fail missing_field_err("location") }
+    FeedConfig {
+        name: n,
+        location: loc,
+        default: is_default,
+        require_signed: require_signed,
+        public_keys: public_keys,
+    }
+}
+
+priv fn decode_vaelget_config(val: ConfigVal) -> VaelgetConfig fails { vaelget.core.CoreError } {
+    let entries = expect_table(val)?
+    let out = VaelgetConfig.default()
+    let saw_default_feed = false
+    let saw_feeds = false
+    for entry in entries {
+        match entry.key {
+            "version" => out.version = expect_u32(entry.value)?,
+            "demands" => out.demands = decode_demands_policy(entry.value)?,
+            "features" => out.features = decode_feature_flags(entry.value)?,
+            "network" => out.network = decode_network_policy(entry.value)?,
+            "trust" => out.trust = decode_trust_policy(entry.value)?,
+            "default_feed" | "default_registry" => {
+                if saw_default_feed {
+                    fail duplicate_field_err("default_feed")
+                }
+                saw_default_feed = true
+                out.default_feed = .Some(expect_strict_str(entry.value)?)
+            },
+            "disable_default_feed" => out.disable_default_feed = expect_bool(entry.value)?,
+            "feeds" | "registries" => {
+                if saw_feeds {
+                    fail duplicate_field_err("feeds")
+                }
+                saw_feeds = true
+                match entry.value {
+                    .Array { items } => {
+                        let decoded: Vec<FeedConfig> = []
+                        for item in items {
+                            decoded.push(decode_feed_config(item)?)
+                        }
+                        out.feeds = decoded
+                    },
+                    _ => fail syntax_err("unexpected syntax or value; expected the declared configuration shape"),
+                }
+            },
+            "vpm" => out.vpm = decode_vpm_config(entry.value)?,
+            _ => fail unknown_field_err(entry.key),
+        }
+    }
+    out
+}
+
+/// Parses and validates a [[VaelgetConfig]] from TOML text.
+pub fn parse_vaelget_config(input: str) -> VaelgetConfig fails { vaelget.core.CoreError } {
+    let raw = parse_config_val(input, .Toml)?
+    let cfg = decode_vaelget_config(raw)?
+    // Legacy `vael:env` deny entries keep denying: map them to the canonical
+    // `vael:os/env` host-module name. A legacy auto-accept entry is rejected
+    // by `validate` below instead of silently granting host environment access.
+    let has_legacy_deny = for entry in cfg.demands.deny_script_modules {
+        if is_legacy_vael_env_module(entry) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_legacy_deny {
+        let mapped: Vec<str> = []
+        for entry in cfg.demands.deny_script_modules {
+            let canonical = canonical_legacy_policy_module(entry)
+            if !str_slice_contains(mapped.view_of(), canonical) {
+                mapped.push(canonical)
+            }
+        }
+        cfg.demands.deny_script_modules = mapped
+    }
+    cfg.validate()?
+    cfg
+}
+
+/// Loads [[VaelgetConfig]] from `path`, returning [[VaelgetConfig.default]] if `path` does not exist.
+pub fn load_vaelget_config(path: str) -> VaelgetConfig needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed {} => fail invalid("config file is not valid UTF-8"),
+        err => {
+            if err.kind == .NotFound {
+                return VaelgetConfig.default()
+            }
+            fail vaelget.core.io_error(err)
+        },
+    }
+    parse_vaelget_config(raw)?
+}

@@ -1,0 +1,1951 @@
+namespace vaelget.ospm;
+
+/// Default `winget` source/store filter when no explicit store is configured.
+pub const DEFAULT_WINGET_STORE: str = "winget"
+
+/// Maximum AUR RPC v5 JSON payload size (4 MiB).
+pub const MAX_AUR_JSON_BYTES: u64 = 4194304
+
+/// Maximum GitHub Release API JSON payload size (4 MiB).
+pub const MAX_GITHUB_JSON_BYTES: u64 = 4194304
+
+/// Base HTTPS URL for AUR RPC v5 package searches.
+pub const AUR_RPC_SEARCH_URL: str = "https://aur.archlinux.org/rpc/v5/search/"
+
+/// Base HTTPS URL for GitHub repository release lookups.
+pub const GITHUB_API_REPOS_URL: str = "https://api.github.com/repos/"
+
+/// Failure returned by extended OSPM CLI and HTTPS/RPC adapters.
+@derive(Eq, Show)
+pub enum AdapterError {
+    /// Process startup, timeout, cancellation, delegation, or output-limit error.
+    Process { error: ProcessError },
+    /// Empty, flag-like, oversized, or metacharacter-containing query input.
+    InvalidQuery { message: str },
+    /// Invalid provider store/source filter (fails closed against flag injection).
+    InvalidStore { message: str },
+    /// Unsupported option key or extra flag.
+    UnsupportedOption { key: str },
+    /// Operation intentionally refused by safety policy (e.g. automated AUR PKGBUILDs).
+    Unsupported { message: str },
+    /// HTTPS/RPC transport or JSON parsing error.
+    Http { message: str },
+    /// Package manager exited with a non-zero status code.
+    CommandFailed { code: i32, stderr: str },
+}
+
+/// Formats `err` as a human-readable diagnostic message.
+pub fn AdapterError.display(err: AdapterError) -> str {
+    match err {
+        .Process { error } => error.message.clone(),
+        .InvalidQuery { message } => "invalid query: $message",
+        .InvalidStore { message } => "invalid winget store: $message",
+        .UnsupportedOption { key } => "unsupported option: $key",
+        .Unsupported { message } => "unsupported operation: $message",
+        .Http { message } => "HTTP error: $message",
+        .CommandFailed { code, stderr } => {
+            let clean = sanitize_display_text(stderr)
+            "command exited with $code: $clean"
+        },
+    }
+}
+
+/// Converts an `AdapterError` into a `vaelget.core.CoreError`.
+pub fn AdapterError.to_core_error(err: AdapterError) -> vaelget.core.CoreError {
+    match err {
+        .Process { error } => error.to_core_error(),
+        .InvalidQuery { message } => vaelget.core.CoreError.InvalidIdentity { message: message.clone() },
+        .InvalidStore { message } => vaelget.core.CoreError.InvalidIdentity { message: message.clone() },
+        .UnsupportedOption { key } => vaelget.core.CoreError.Unsupported { op: "option:$key" },
+        .Unsupported { message } => vaelget.core.CoreError.Unsupported { op: message.clone() },
+        .Http { message } => vaelget.core.CoreError.provider_failure("PROVIDER_HTTP", message),
+        .CommandFailed { code, stderr } => {
+            let clean = sanitize_display_text(stderr)
+            vaelget.core.CoreError.provider_failure("PROVIDER_EXIT", "exit $code: $clean")
+        },
+    }
+}
+
+/// Maps a `neotales.ospm.core.OspmError` into an `AdapterError`.
+pub fn AdapterError.from_ospm_error(err: neotales.ospm.core.OspmError) -> AdapterError {
+    match err {
+        neotales.ospm.core.OspmError.InvalidPackageName => AdapterError.InvalidQuery { message: "invalid package name" },
+        neotales.ospm.core.OspmError.InvalidVersion => AdapterError.InvalidQuery { message: "invalid version specification" },
+        neotales.ospm.core.OspmError.InvalidUrl => AdapterError.Http { message: "invalid HTTPS URL" },
+        neotales.ospm.core.OspmError.BlockedHost => AdapterError.Http { message: "blocked non-global host" },
+        neotales.ospm.core.OspmError.NotAvailable => AdapterError.Unsupported { message: "operation not available" },
+        neotales.ospm.core.OspmError.NotFound => AdapterError.CommandFailed { code: 1, stderr: "not found" },
+        neotales.ospm.core.OspmError.PermissionDenied => AdapterError.CommandFailed { code: 13, stderr: "permission denied" },
+        neotales.ospm.core.OspmError.CommandFailed { code, detail, .. } => AdapterError.CommandFailed { code: code, stderr: detail.clone() },
+        neotales.ospm.core.OspmError.ChecksumMismatch => AdapterError.Http { message: "checksum mismatch" },
+        neotales.ospm.core.OspmError.IoError => AdapterError.Process { error: ProcessError.new(.Io, "I/O error") },
+        neotales.ospm.core.OspmError.ParseError => AdapterError.Http { message: "output parse error" },
+    }
+}
+
+/// Normalized package entry emitted by extended adapters.
+@derive(Eq, Show)
+pub struct AdapterPackage {
+    pub name: str,
+    pub version: str,
+    pub description: str,
+    pub source: str,
+}
+
+/// Options passed to extended adapters.
+@derive(Eq, Show)
+pub struct AdapterOptions {
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub exact_version: Option<str> = .None,
+    pub source: Option<str> = .None,
+    pub flags: Vec<str> = [],
+    pub delegation_hop: Option<str> = .None,
+}
+
+/// Returns default empty adapter options.
+pub fn AdapterOptions.default() -> AdapterOptions {
+    AdapterOptions {
+        scope: .None,
+        exact_version: .None,
+        source: .None,
+        flags: [],
+        delegation_hop: .None,
+    }
+}
+
+/// Metadata for one GitHub release asset.
+@derive(Eq, Show)
+pub struct GitHubReleaseAsset {
+    pub name: str,
+    pub download_url: str,
+    pub size: u64,
+    pub digest: Option<str>,
+}
+
+/// Parsed metadata for a GitHub repository release.
+@derive(Eq, Show)
+pub struct GitHubReleaseInfo {
+    pub tag_name: str,
+    pub name: str,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub html_url: str,
+    pub assets: Vec<GitHubReleaseAsset>,
+}
+
+/// Scoped HTTPS JSON transport service (enables deterministic offline tests).
+pub service HttpTransport {
+    fn get_json(url: str, max_bytes: u64) -> str fails { AdapterError }
+}
+
+/// Live HTTPS JSON transport powered by `http.Client` and URL/host validation.
+pub layer HttpTransport.Live: HttpTransport needs { http.Client } {
+    fn get_json(url: str, max_bytes: u64) -> str fails { AdapterError } {
+        let _ = try {
+            neotales.ospm.core.validate_https_url(url)?
+        } catch {
+            err => fail AdapterError.from_ospm_error(err),
+        }
+        let opts = http.RequestOptions {
+            headers: [
+                ("Accept", "application/json"),
+                ("User-Agent", "vaelget-ospm"),
+            ],
+            max_response_bytes: .Some(max_bytes),
+        }
+        let resp = try {
+            http.Client.get(url, opts)?
+        } catch {
+            err => fail AdapterError.Http { message: sanitize_display_text(err.describe()) },
+        }
+        if !resp.is_ok() {
+            fail AdapterError.Http { message: "HTTPS request returned non-success status" }
+        }
+        if resp.bytes().len() > max_bytes {
+            fail AdapterError.Http { message: "HTTPS JSON response exceeded byte limit" }
+        }
+        try {
+            resp.text()?
+        } catch {
+            err => fail AdapterError.Http { message: sanitize_display_text(err.describe()) },
+        }
+    }
+}
+
+/// Offline fail-closed transport layer for pure/sandboxed contexts.
+pub layer HttpTransport.Denied: HttpTransport {
+    fn get_json(url: str, _max_bytes: u64) -> str fails { AdapterError } {
+        let _ = url
+        fail AdapterError.Http { message: "network transport disabled in this context" }
+    }
+}
+
+// --- Validation helpers ---
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_control_or_ws(c: u32) -> bool {
+    c <= 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+}
+
+priv fn is_cmd_meta(c: u32) -> bool {
+    c == '&' || c == '|' || c == '^' || c == '%' || c == '<'
+        || c == '>' || c == '"' || c == ';' || c == '`' || c == '$'
+}
+
+/// Validates a provider store/source filter (such as a `winget` `--source` value).
+///
+/// Trims surrounding whitespace and rejects empty, over-long (`> 64`), leading `-`,
+/// control/whitespace, or out-of-charset values. Returns `.None` for `"*"` or
+/// ASCII case-insensitive `"all"` (meaning explicitly omit `--source`), otherwise
+/// `.Some(trimmed)`.
+pub fn validate_winget_store(store: str) -> Option<str> fails { vaelget.core.CoreError } {
+    let trimmed = store.trim()
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.starts_with("-") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid winget store name" }
+    }
+    for c in trimmed.chars() {
+        if c <= 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid winget store name" }
+        }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '*' {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid winget store name" }
+        }
+    }
+    if trimmed == "*" || std.text.eq_ignore_ascii_case(trimmed, "all") {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Validates a search query (or optional filter), rejecting leading `-`,
+/// NUL/control characters, and shell/`cmd.exe` metacharacters.
+pub fn validate_safe_query(q: str, allow_empty: bool) fails { AdapterError } {
+    if q.is_empty() {
+        if allow_empty {
+            return ()
+        }
+        fail AdapterError.InvalidQuery { message: "query must not be empty" }
+    }
+    if q.len() > 256 || q.starts_with("-") {
+        fail AdapterError.InvalidQuery { message: "query is over-long or starts with '-'" }
+    }
+    for c in q.chars() {
+        if c == 0 || c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) || is_cmd_meta(c) {
+            fail AdapterError.InvalidQuery { message: "query contains forbidden control or shell characters" }
+        }
+    }
+}
+
+/// Validates a reverse-DNS Flatpak application ID (e.g. `org.mozilla.firefox`).
+///
+/// Mirrors `neotales.ospm.linux.Flatpak.is_valid_app_id`: rejects empty/over-long IDs,
+/// leading `-`, `.flatpak`/`.flatpakref` bundle paths, missing `.`, empty segments,
+/// or bytes outside `[A-Za-z0-9_-]`.
+pub fn validate_flatpak_app_id(id: str) fails { AdapterError } {
+    if id.is_empty() || id.len() > 255 || id.starts_with("-") {
+        fail AdapterError.InvalidQuery { message: "invalid reverse-DNS flatpak app id" }
+    }
+    let lower = std.text.ascii_lower_str(id)
+    if lower.ends_with(".flatpak") || lower.ends_with(".flatpakref") {
+        fail AdapterError.InvalidQuery { message: "flatpak bundle paths are not app ids" }
+    }
+    let has_dot = false
+    let seg_len: u64 = 0
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b == '.' {
+            if seg_len == 0 {
+                fail AdapterError.InvalidQuery { message: "invalid reverse-DNS flatpak app id" }
+            }
+            has_dot = true
+            seg_len = 0
+        } else if is_ascii_alnum(b) || b == '_' || b == '-' {
+            seg_len += 1
+        } else {
+            fail AdapterError.InvalidQuery { message: "invalid reverse-DNS flatpak app id" }
+        }
+    }
+    if !has_dot || seg_len == 0 {
+        fail AdapterError.InvalidQuery { message: "invalid reverse-DNS flatpak app id" }
+    }
+}
+
+/// Validates a FreeBSD port origin (`<category>/<port>`).
+pub fn validate_port_origin(origin: str) fails { AdapterError } {
+    if origin.is_empty() || origin.len() > 128 || origin.starts_with("-") || origin.contains("..") {
+        fail AdapterError.InvalidQuery { message: "invalid FreeBSD port origin" }
+    }
+    let parts = origin.split("/")
+    if parts.len() != 2 {
+        fail AdapterError.InvalidQuery { message: "expected <category>/<port> origin" }
+    }
+    for seg in parts {
+        if seg.is_empty() || seg.starts_with("-") || seg.starts_with(".") {
+            fail AdapterError.InvalidQuery { message: "invalid port origin segment" }
+        }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '+' && b != '.' {
+                fail AdapterError.InvalidQuery { message: "invalid character in port origin" }
+            }
+        }
+    }
+}
+
+/// Validates a Go module target (`host/path[@version]`).
+pub fn validate_go_module_target(raw: str) fails { vaelget.core.CoreError } {
+    if raw.is_empty() || raw.len() > 256 || raw.starts_with("-") || raw.contains("..") || !raw.contains("/") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Go module target" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) || is_cmd_meta(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Go module target" }
+        }
+    }
+}
+
+/// Validates an npm/pnpm/bun package name (supports `@scope/name`).
+pub fn validate_js_pkg(raw: str) fails { vaelget.core.CoreError } {
+    if raw.is_empty() || raw.len() > 214 || raw.starts_with("-") || raw.contains("..") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid JS package name" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) || is_cmd_meta(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid JS package name" }
+        }
+    }
+    if raw.starts_with("@") {
+        let rest = raw[1..raw.len()]
+        let slash = rest.find("/") catch {
+            NotFound {} => fail vaelget.core.CoreError.InvalidIdentity { message: "invalid scoped JS package name" },
+        }
+        let scope = rest[0..slash]
+        let name = rest[slash + 1..rest.len()]
+        if scope.is_empty() || name.is_empty() || name.contains("/") {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid scoped JS package name" }
+        }
+    }
+}
+
+/// Validates a Composer `vendor/package` identifier (with optional `:constraint`).
+pub fn validate_composer_pkg(raw: str) fails { vaelget.core.CoreError } {
+    let base = match try raw.find(":") {
+        .Ok(idx) => raw[0..idx].clone(),
+        .Err(_) => raw.clone(),
+    }
+    let parts = base.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || raw.starts_with("-") || raw.contains("..") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Composer package (expected vendor/package)" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) || is_cmd_meta(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Composer package" }
+        }
+    }
+}
+
+/// Validates a Mint package identifier (`owner/repo[@version]`).
+pub fn validate_mint_pkg(raw: str) fails { vaelget.core.CoreError } {
+    let base = match try raw.find("@") {
+        .Ok(idx) => raw[0..idx].clone(),
+        .Err(_) => raw.clone(),
+    }
+    let parts = base.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || raw.starts_with("-") || raw.contains("..") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Mint package (expected owner/repo[@ver])" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) || is_cmd_meta(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid Mint package" }
+        }
+    }
+}
+
+/// Validates a JBang app reference.
+pub fn validate_jbang_ref(raw: str) fails { vaelget.core.CoreError } {
+    if raw.is_empty() || raw.len() > 256 || raw.starts_with("-") || raw.contains("..") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid JBang app reference" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) || is_cmd_meta(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid JBang app reference" }
+        }
+    }
+}
+
+/// Validates a `vget` target reference.
+pub fn validate_vget_target(raw: str) fails { vaelget.core.CoreError } {
+    if raw.trim().is_empty() || raw.len() > 512 || raw.starts_with("-") {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "invalid vget package target" }
+    }
+    for c in raw.chars() {
+        if is_control_or_ws(c) {
+            fail vaelget.core.CoreError.InvalidIdentity { message: "invalid vget package target" }
+        }
+    }
+}
+
+/// Validates a GitHub `owner/repo` slug and returns `(owner, repo)`.
+pub fn validate_github_repo(raw: str) -> (str, str) fails { AdapterError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 200 || trimmed.contains("..") {
+        fail AdapterError.InvalidQuery { message: "invalid GitHub repository slug" }
+    }
+    let parts = trimmed.split("/")
+    if parts.len() != 2 {
+        fail AdapterError.InvalidQuery { message: "expected owner/repo GitHub slug" }
+    }
+    let owner = parts[0].clone()
+    let repo = parts[1].clone()
+    for seg in [owner.clone(), repo.clone()] {
+        if seg.is_empty() || seg.len() > 100 || seg.starts_with("-") || seg.starts_with(".") || seg.ends_with(".") {
+            fail AdapterError.InvalidQuery { message: "invalid GitHub owner or repo name" }
+        }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+                fail AdapterError.InvalidQuery { message: "invalid character in GitHub repository slug" }
+            }
+        }
+    }
+    (owner, repo)
+}
+
+/// Validates a package name using `neotales.ospm.core.PackageName`.
+pub fn validate_package_name(name: str) -> neotales.ospm.core.PackageName fails { AdapterError } {
+    try {
+        neotales.ospm.core.PackageName.new(name)?
+    } catch {
+        err => fail AdapterError.from_ospm_error(err),
+    }
+}
+
+priv fn validate_flags(flags: Vec<str>) fails { AdapterError } {
+    for flag in flags {
+        if flag.is_empty() {
+            fail AdapterError.UnsupportedOption { key: "" }
+        }
+        for c in flag.chars() {
+            if c == 0 || c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+                fail AdapterError.UnsupportedOption { key: "control-char-flag" }
+            }
+        }
+    }
+}
+
+priv fn run_adapter_invocation(
+    inv: Invocation,
+    delegation_hop: Option<str>,
+) -> str needs { ProcessRunner } fails { AdapterError } {
+    let out = try {
+        ProcessRunner.capture(inv, delegation_hop)?
+    } catch {
+        err => fail AdapterError.Process { error: err },
+    }
+    if !out.is_ok_or_reboot() {
+        fail AdapterError.CommandFailed { code: out.code, stderr: out.stderr }
+    }
+    out.stdout
+}
+
+// --- Output parsing helpers ---
+
+priv fn is_rule_line(trimmed: str) -> bool {
+    if trimmed.is_empty() {
+        return false
+    }
+    for c in trimmed.chars() {
+        if c != '-' && c != '=' && c != ' ' && c != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_with_any(s: str, prefixes: Vec<str>) -> bool {
+    for prefix in prefixes {
+        if s.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_ws_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r'
+        if is_ws {
+            if start is .Some(st) {
+                out.push(s[st..i].clone())
+                start = .None
+            }
+        } else if start.is_none() {
+            start = .Some(i)
+        }
+    }
+    if start is .Some(st) {
+        out.push(s[st..s.len()].clone())
+    }
+    out
+}
+
+priv fn matches_query_ci(name: str, q_lower: str) -> bool {
+    if q_lower.is_empty() {
+        true
+    } else {
+        std.text.ascii_lower_str(name).contains(q_lower)
+    }
+}
+
+/// Parses whitespace-separated `name version ...` tables, skipping separator rules
+/// and lines matching `skip_prefixes`.
+pub fn parse_whitespace_table(
+    stdout: str,
+    query: str,
+    skip_prefixes: Vec<str>,
+) -> Vec<AdapterPackage> {
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let pkgs: Vec<AdapterPackage> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || is_rule_line(trimmed) || starts_with_any(trimmed, skip_prefixes) {
+            continue
+        }
+        let cols = split_ws_fields(trimmed)
+        if cols.is_empty() {
+            continue
+        }
+        let name = cols[0].clone()
+        if !matches_query_ci(name, q_lower) {
+            continue
+        }
+        let version = if cols.len() > 1 { cols[1].clone() } else { "" }
+        let source = if cols.len() > 2 { cols[2].clone() } else { "" }
+        pkgs.push(AdapterPackage { name: name, version: version, description: "", source: source })
+    }
+    pkgs
+}
+
+/// Parses `name|version` pipe-delimited output (e.g. `choco list -r`).
+pub fn parse_pipe_delimited(stdout: str, query: str) -> Vec<AdapterPackage> {
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let pkgs: Vec<AdapterPackage> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let sep = match try trimmed.find("|") {
+            .Ok(idx) => idx,
+            .Err(_) => continue,
+        }
+        let name = trimmed[0..sep].trim()
+        let version = trimmed[sep + 1..trimmed.len()].trim()
+        if name.is_empty() || !matches_query_ci(name, q_lower) {
+            continue
+        }
+        pkgs.push(AdapterPackage { name: name, version: version, description: "", source: "" })
+    }
+    pkgs
+}
+
+/// Parses tab-delimited `name\tversion[\tdescription]` output (e.g. `flatpak`, `dpkg-query`).
+pub fn parse_tab_delimited(stdout: str, query: str) -> Vec<AdapterPackage> {
+    let q_lower = std.text.ascii_lower_str(query.trim())
+    let pkgs: Vec<AdapterPackage> = []
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let cols = trimmed.split("\t")
+        if cols.is_empty() {
+            continue
+        }
+        let name = cols[0].trim()
+        if name.is_empty() || !matches_query_ci(name, q_lower) {
+            continue
+        }
+        let version = if cols.len() > 1 { cols[1].trim() } else { "" }
+        let desc = if cols.len() > 2 { cols[2].trim() } else { "" }
+        pkgs.push(AdapterPackage { name: name, version: version, description: desc, source: "" })
+    }
+    pkgs
+}
+
+priv fn percent_encode_query(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 128 && (is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+priv fn format_adapter_packages(pkgs: Vec<AdapterPackage>) -> str {
+    let lines: Vec<str> = []
+    for p in pkgs {
+        lines.push("${p.name}\t${p.version}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Maps `vaelget.ospm` canonical provider ID to `neotales.ospm.Manager`, when backed upstream.
+pub fn manager_for_provider(provider: str) -> Option<neotales.ospm.Manager> {
+    match provider {
+        "apt" => .Some(.Apt),
+        "pacman" => .Some(.Pacman),
+        "dnf" => .Some(.Dnf),
+        "yum" => .Some(.Yum),
+        "apk" => .Some(.Apk),
+        "zypper" => .Some(.Zypper),
+        "flatpak" => .Some(.Flatpak),
+        "brew" => .Some(.Brew),
+        "macports" => .Some(.MacPorts),
+        "freebsd-pkg" => .Some(.FreeBsdPkg),
+        "ports" => .Some(.FreeBsdPorts),
+        "pkgin" => .Some(.Pkgin),
+        "winget" => .Some(.Winget),
+        "chocolatey" => .Some(.Chocolatey),
+        "scoop" => .Some(.Scoop),
+        "cargo" => .Some(.Cargo),
+        "uv" => .Some(.Uv),
+        "pipx" => .Some(.Pipx),
+        "npm" => .Some(.Npm),
+        "pnpm" => .Some(.Pnpm),
+        "bun" => .Some(.Bun),
+        "deno" => .Some(.Deno),
+        "go" => .Some(.Go),
+        "dotnet" => .Some(.Dotnet),
+        "gem" => .Some(.Gem),
+        "composer" => .Some(.Composer),
+        "cabal" => .Some(.Cabal),
+        "luarocks" => .Some(.Luarocks),
+        "jbang" => .Some(.Jbang),
+        "mint" => .Some(.Mint),
+        "mix" => .Some(.Mix),
+        "rv" => .Some(.Rv),
+        _ => .None,
+    }
+}
+
+/// Converts a `neotales.exec.Command` into a Vaelget `Invocation`.
+pub fn command_to_invocation(cmd: neotales.exec.Command) -> Invocation {
+    Invocation.new(cmd.program(), cmd.get_args())
+}
+
+// --- Winget adapter (with --source filtering) ---
+
+/// Windows Package Manager (`winget`) CLI backend with `--source` filtering.
+@derive(Eq, Show)
+pub struct WingetAdapter {
+    pub executable: str,
+    pub scope: Option<vaelget.core.InstallScope>,
+    pub source: Option<str>,
+}
+
+/// Creates a `WingetAdapter` targeting `winget` from `PATH`.
+pub fn WingetAdapter.new() -> WingetAdapter {
+    WingetAdapter { executable: "winget", scope: .None, source: .None }
+}
+
+/// Sets the executable name or path.
+pub fn WingetAdapter.with_executable(move w: WingetAdapter, exe: str) -> WingetAdapter {
+    WingetAdapter { executable: exe.clone(), scope: w.scope, source: w.source }
+}
+
+/// Sets the installation scope (`user` vs `global`/`machine`).
+pub fn WingetAdapter.with_scope(move w: WingetAdapter, scope: Option<vaelget.core.InstallScope>) -> WingetAdapter {
+    WingetAdapter { executable: w.executable, scope: scope, source: w.source }
+}
+
+/// Sets the `--source` filter (`None` defaults to `"winget"`, `"*"`/`"all"` omits `--source`).
+pub fn WingetAdapter.with_source(move w: WingetAdapter, source: Option<str>) -> WingetAdapter {
+    WingetAdapter { executable: w.executable, scope: w.scope, source: source.clone() }
+}
+
+/// Resolves and validates the effective `--source` value (fails closed on invalid names).
+pub fn WingetAdapter.effective_store(w: WingetAdapter) -> Option<str> fails { AdapterError } {
+    match w.source {
+        .Some(raw) => try {
+            validate_winget_store(raw)?
+        } catch {
+            err => fail AdapterError.InvalidStore { message: err.display() },
+        },
+        .None => .Some(DEFAULT_WINGET_STORE),
+    }
+}
+
+priv fn winget_scope_flag(scope: Option<vaelget.core.InstallScope>) -> Option<str> fails { AdapterError } {
+    match scope {
+        .Some(.User) => .Some("user"),
+        .Some(.Global) => .Some("machine"),
+        .Some(.Project) => fail AdapterError.Unsupported { message: "winget does not support project scope" },
+        .None => .None,
+    }
+}
+
+/// Builds a `winget install` invocation.
+pub fn WingetAdapter.install_invocation(
+    w: WingetAdapter,
+    package: str,
+    exact_version: Option<str>,
+    flags: Vec<str> = [],
+) -> Invocation fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(flags)?
+    let args: Vec<str> = [
+        "install",
+        "--exact",
+        "--id",
+        pkg.as_str(),
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]
+    if winget_scope_flag(w.scope)? is .Some(sc) {
+        args.push("--scope")
+        args.push(sc)
+    }
+    if exact_version is .Some(ver) {
+        let _ = sanitize_argument(ver) catch {
+            _ => fail AdapterError.InvalidQuery { message: "invalid winget version" },
+        }
+        args.push("--version")
+        args.push(ver.clone())
+    }
+    if w.effective_store()? is .Some(store) {
+        args.push("--source")
+        args.push(store)
+    }
+    for flag in flags {
+        args.push(flag.clone())
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Builds a `winget uninstall` invocation.
+pub fn WingetAdapter.remove_invocation(
+    w: WingetAdapter,
+    package: str,
+    flags: Vec<str> = [],
+) -> Invocation fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(flags)?
+    let args: Vec<str> = [
+        "uninstall",
+        "--exact",
+        "--id",
+        pkg.as_str(),
+        "--disable-interactivity",
+    ]
+    for flag in flags {
+        args.push(flag.clone())
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Builds a `winget upgrade` invocation.
+pub fn WingetAdapter.update_invocation(
+    w: WingetAdapter,
+    package: str,
+    flags: Vec<str> = [],
+) -> Invocation fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(flags)?
+    let args: Vec<str> = [
+        "upgrade",
+        "--exact",
+        "--id",
+        pkg.as_str(),
+        "--accept-package-agreements",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]
+    for flag in flags {
+        args.push(flag.clone())
+    }
+    if w.effective_store()? is .Some(store) {
+        args.push("--source")
+        args.push(store)
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Builds a `winget list` invocation.
+pub fn WingetAdapter.list_invocation(
+    w: WingetAdapter,
+    query: str,
+    flags: Vec<str> = [],
+) -> Invocation fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(flags)?
+    let args: Vec<str> = ["list", "--accept-source-agreements"]
+    for flag in flags {
+        args.push(flag.clone())
+    }
+    if !query.is_empty() {
+        args.push("--query")
+        args.push(query.clone())
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Builds a `winget search` invocation.
+pub fn WingetAdapter.search_invocation(
+    w: WingetAdapter,
+    query: str,
+    flags: Vec<str> = [],
+) -> Invocation fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(flags)?
+    let args: Vec<str> = ["search"]
+    for flag in flags {
+        args.push(flag.clone())
+    }
+    args.push(query.clone())
+    args.push("--accept-source-agreements")
+    if w.effective_store()? is .Some(store) {
+        args.push("--source")
+        args.push(store)
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Builds a `winget show` invocation for package metadata.
+pub fn WingetAdapter.info_invocation(w: WingetAdapter, package: str) -> Invocation fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    let args: Vec<str> = ["show", "--exact", "--id", pkg.as_str(), "--accept-source-agreements"]
+    if w.effective_store()? is .Some(store) {
+        args.push("--source")
+        args.push(store)
+    }
+    Invocation.new(w.executable, args)
+}
+
+/// Executes `winget install`.
+pub fn WingetAdapter.install(w: WingetAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let inv = w.install_invocation(package, opts.exact_version, opts.flags)?
+    let _ = run_adapter_invocation(inv, opts.delegation_hop)?
+}
+
+/// Executes `winget uninstall`.
+pub fn WingetAdapter.remove(w: WingetAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let inv = w.remove_invocation(package, opts.flags)?
+    let _ = run_adapter_invocation(inv, opts.delegation_hop)?
+}
+
+/// Executes `winget upgrade`.
+pub fn WingetAdapter.update(w: WingetAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let inv = w.update_invocation(package, opts.flags)?
+    let _ = run_adapter_invocation(inv, opts.delegation_hop)?
+}
+
+/// Executes `winget list` and parses table rows.
+pub fn WingetAdapter.list(w: WingetAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    let inv = w.list_invocation(query, opts.flags)?
+    let stdout = run_adapter_invocation(inv, opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Name "])
+}
+
+/// Executes `winget search` and parses table rows.
+pub fn WingetAdapter.search(w: WingetAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    let inv = w.search_invocation(query, opts.flags)?
+    let stdout = run_adapter_invocation(inv, opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Name "])
+}
+
+/// Executes `winget source update`.
+pub fn WingetAdapter.refresh(w: WingetAdapter, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["source", "update"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let _ = run_adapter_invocation(Invocation.new(w.executable, args), opts.delegation_hop)?
+}
+
+// --- Chocolatey adapter (v2+: `choco list -r` without `--local-only`) ---
+
+/// Chocolatey v2+ (`choco`) CLI backend.
+@derive(Eq, Show)
+pub struct ChocolateyAdapter {
+    pub executable: str,
+}
+
+/// Creates a `ChocolateyAdapter` targeting `choco`.
+pub fn ChocolateyAdapter.new() -> ChocolateyAdapter {
+    ChocolateyAdapter { executable: "choco" }
+}
+
+/// Executes `choco install`.
+pub fn ChocolateyAdapter.install(c: ChocolateyAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["install"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    if opts.exact_version is .Some(v) {
+        args.push("--version")
+        args.push(v.clone())
+    }
+    args.push("-y")
+    let _ = run_adapter_invocation(Invocation.new(c.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `choco uninstall`.
+pub fn ChocolateyAdapter.remove(c: ChocolateyAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["uninstall"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    args.push("-y")
+    let _ = run_adapter_invocation(Invocation.new(c.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `choco upgrade`.
+pub fn ChocolateyAdapter.update(c: ChocolateyAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["upgrade"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    args.push("-y")
+    let _ = run_adapter_invocation(Invocation.new(c.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `choco list -r` (Chocolatey v2+ removed `--local-only`).
+pub fn ChocolateyAdapter.list(c: ChocolateyAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["list", "-r"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    if !query.is_empty() {
+        args.push(query.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(c.executable, args), opts.delegation_hop)?
+    parse_pipe_delimited(stdout, query)
+}
+
+/// Executes `choco search -r`.
+pub fn ChocolateyAdapter.search(c: ChocolateyAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["search", "-r"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(query.clone())
+    let stdout = run_adapter_invocation(Invocation.new(c.executable, args), opts.delegation_hop)?
+    parse_pipe_delimited(stdout, query)
+}
+
+// --- Scoop adapter ---
+
+/// Windows user/global `scoop` CLI backend.
+@derive(Eq, Show)
+pub struct ScoopAdapter {
+    pub executable: str,
+    pub scope: Option<vaelget.core.InstallScope>,
+}
+
+/// Creates a `ScoopAdapter` targeting `scoop`.
+pub fn ScoopAdapter.new() -> ScoopAdapter {
+    ScoopAdapter { executable: "scoop", scope: .None }
+}
+
+/// Sets the installation scope (`Global` passes `--global`).
+pub fn ScoopAdapter.with_scope(move s: ScoopAdapter, scope: Option<vaelget.core.InstallScope>) -> ScoopAdapter {
+    ScoopAdapter { executable: s.executable, scope: scope }
+}
+
+/// Executes `scoop install`.
+pub fn ScoopAdapter.install(s: ScoopAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["install"]
+    if s.scope == .Some(.Global) || opts.scope == .Some(.Global) {
+        args.push("--global")
+    }
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `scoop uninstall`.
+pub fn ScoopAdapter.remove(s: ScoopAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["uninstall"]
+    if s.scope == .Some(.Global) || opts.scope == .Some(.Global) {
+        args.push("--global")
+    }
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `scoop update <package>`.
+pub fn ScoopAdapter.update(s: ScoopAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["update"]
+    if s.scope == .Some(.Global) || opts.scope == .Some(.Global) {
+        args.push("--global")
+    }
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `scoop list`.
+pub fn ScoopAdapter.list(s: ScoopAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["list"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    if !query.is_empty() {
+        args.push(query.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Installed apps:", "Name "])
+}
+
+/// Executes `scoop search`.
+pub fn ScoopAdapter.search(s: ScoopAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["search"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push(query.clone())
+    let stdout = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Results from", "Name "])
+}
+
+/// Executes `scoop update` (refreshes buckets).
+pub fn ScoopAdapter.refresh(s: ScoopAdapter, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["update"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let _ = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+}
+
+// --- DNF / YUM adapters ---
+
+/// Fedora/RHEL `dnf` CLI backend (with `--` operand separator for extended runner calls;
+/// note upstream `neotales.ospm.linux.Dnf` omits `--` for DNF5 compatibility).
+@derive(Eq, Show)
+pub struct DnfAdapter {
+    pub executable: str,
+}
+
+/// Creates a `DnfAdapter` targeting `dnf`.
+pub fn DnfAdapter.new() -> DnfAdapter {
+    DnfAdapter { executable: "dnf" }
+}
+
+/// Executes `dnf install -y [flags...] -- <pkg>`.
+pub fn DnfAdapter.install(d: DnfAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["install", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `dnf remove -y [flags...] -- <pkg>`.
+pub fn DnfAdapter.remove(d: DnfAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["remove", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `dnf upgrade -y [flags...] -- <pkg>`.
+pub fn DnfAdapter.update(d: DnfAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["upgrade", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `dnf list --installed [flags...] [-- <query>]`.
+pub fn DnfAdapter.list(d: DnfAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["list", "--installed"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    if !query.is_empty() {
+        args.push("--")
+        args.push(query.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Installed Packages", "Installed packages", "Updating"])
+}
+
+/// Executes `dnf search [flags...] -- <query>`.
+pub fn DnfAdapter.search(d: DnfAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["search"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(query.clone())
+    let stdout = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["===", "Updating", "Matched"])
+}
+
+/// Executes `dnf makecache`.
+pub fn DnfAdapter.refresh(d: DnfAdapter, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["makecache"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let _ = run_adapter_invocation(Invocation.new(d.executable, args), opts.delegation_hop)?
+}
+
+/// Enterprise Linux `yum` CLI backend.
+@derive(Eq, Show)
+pub struct YumAdapter {
+    pub executable: str,
+}
+
+/// Creates a `YumAdapter` targeting `yum`.
+pub fn YumAdapter.new() -> YumAdapter {
+    YumAdapter { executable: "yum" }
+}
+
+/// Executes `yum install -y [flags...] -- <pkg>`.
+pub fn YumAdapter.install(y: YumAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["install", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `yum remove -y [flags...] -- <pkg>`.
+pub fn YumAdapter.remove(y: YumAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["remove", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `yum update -y [flags...] -- <pkg>`.
+pub fn YumAdapter.update(y: YumAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["update", "-y"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `yum list installed [flags...] [-- <query>]`.
+pub fn YumAdapter.list(y: YumAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["list", "installed"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    if !query.is_empty() {
+        args.push("--")
+        args.push(query.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Installed Packages", "Loaded plugins"])
+}
+
+/// Executes `yum search [flags...] -- <query>`.
+pub fn YumAdapter.search(y: YumAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["search"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(query.clone())
+    let stdout = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["===", "Loaded plugins"])
+}
+
+/// Executes `yum makecache`.
+pub fn YumAdapter.refresh(y: YumAdapter, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["makecache"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let _ = run_adapter_invocation(Invocation.new(y.executable, args), opts.delegation_hop)?
+}
+
+// --- Flatpak adapter ---
+
+/// Linux `flatpak` CLI backend (user/system scoped, enforces reverse-DNS app IDs).
+@derive(Eq, Show)
+pub struct FlatpakAdapter {
+    pub executable: str,
+    pub scope: Option<vaelget.core.InstallScope>,
+}
+
+/// Creates a `FlatpakAdapter` targeting `flatpak`.
+pub fn FlatpakAdapter.new() -> FlatpakAdapter {
+    FlatpakAdapter { executable: "flatpak", scope: .None }
+}
+
+/// Sets the installation scope (`Global` -> `--system`, otherwise `--user`).
+pub fn FlatpakAdapter.with_scope(move f: FlatpakAdapter, scope: Option<vaelget.core.InstallScope>) -> FlatpakAdapter {
+    FlatpakAdapter { executable: f.executable, scope: scope }
+}
+
+priv fn merge_scope(
+    override_scope: Option<vaelget.core.InstallScope>,
+    default_scope: Option<vaelget.core.InstallScope>,
+) -> Option<vaelget.core.InstallScope> {
+    match override_scope {
+        .Some(v) => .Some(v),
+        .None => default_scope,
+    }
+}
+
+priv fn flatpak_scope_flag(scope: Option<vaelget.core.InstallScope>) -> str fails { AdapterError } {
+    match scope {
+        .Some(.Global) => "--system",
+        .Some(.User) => "--user",
+        .None => "--user",
+        .Some(.Project) => fail AdapterError.Unsupported { message: "flatpak does not support project scope" },
+    }
+}
+
+/// Executes `flatpak install <scope> --noninteractive -- <app-id>`.
+pub fn FlatpakAdapter.install(f: FlatpakAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flatpak_app_id(pkg.as_str())?
+    validate_flags(opts.flags)?
+    let sc = merge_scope(opts.scope, f.scope)
+    let args: Vec<str> = ["install", flatpak_scope_flag(sc)?, "--noninteractive"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `flatpak uninstall <scope> --noninteractive -- <app-id>`.
+pub fn FlatpakAdapter.remove(f: FlatpakAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flatpak_app_id(pkg.as_str())?
+    validate_flags(opts.flags)?
+    let sc = merge_scope(opts.scope, f.scope)
+    let args: Vec<str> = ["uninstall", flatpak_scope_flag(sc)?, "--noninteractive"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `flatpak update <scope> --noninteractive -- <app-id>`.
+pub fn FlatpakAdapter.update(f: FlatpakAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flatpak_app_id(pkg.as_str())?
+    validate_flags(opts.flags)?
+    let sc = merge_scope(opts.scope, f.scope)
+    let args: Vec<str> = ["update", flatpak_scope_flag(sc)?, "--noninteractive"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+}
+
+/// Executes `flatpak list <scope> --app --columns=application,version`.
+pub fn FlatpakAdapter.list(f: FlatpakAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let sc = merge_scope(opts.scope, f.scope)
+    let args: Vec<str> = ["list", flatpak_scope_flag(sc)?, "--app", "--columns=application,version"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+    parse_tab_delimited(stdout, query)
+}
+
+/// Executes `flatpak search --columns=application,version -- <query>`.
+pub fn FlatpakAdapter.search(f: FlatpakAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["search", "--columns=application,version"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(query.clone())
+    let stdout = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+    parse_tab_delimited(stdout, query)
+}
+
+/// Executes `flatpak update <scope> --appstream --noninteractive`.
+pub fn FlatpakAdapter.refresh(f: FlatpakAdapter, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    validate_flags(opts.flags)?
+    let sc = merge_scope(opts.scope, f.scope)
+    let args: Vec<str> = ["update", flatpak_scope_flag(sc)?, "--appstream", "--noninteractive"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let _ = run_adapter_invocation(Invocation.new(f.executable, args), opts.delegation_hop)?
+}
+
+// --- Snap adapter ---
+
+/// Linux `snap` CLI backend.
+@derive(Eq, Show)
+pub struct SnapAdapter {
+    pub executable: str,
+}
+
+/// Creates a `SnapAdapter` targeting `snap`.
+pub fn SnapAdapter.new() -> SnapAdapter {
+    SnapAdapter { executable: "snap" }
+}
+
+/// Executes `snap list`.
+pub fn SnapAdapter.list(s: SnapAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["list"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Name "])
+}
+
+/// Executes `snap find <query>`.
+pub fn SnapAdapter.search(s: SnapAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, false)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["find", query.clone()]
+    let stdout = run_adapter_invocation(Invocation.new(s.executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, ["Name "])
+}
+
+// --- AUR adapter (read-only RPC v5 + pacman -Qm; automated PKGBUILDs refused) ---
+
+/// Arch User Repository (`aur`) read-only RPC v5 + `pacman -Qm` backend.
+///
+/// Automated `install` and `update` fail closed because AUR `PKGBUILD` and
+/// `.install` scripts are unreviewed shell code.
+@derive(Eq, Show)
+pub struct AurAdapter {
+    pub pacman_executable: str,
+}
+
+/// Creates an `AurAdapter` using `pacman`.
+pub fn AurAdapter.new() -> AurAdapter {
+    AurAdapter { pacman_executable: "pacman" }
+}
+
+/// Always fails closed with `AdapterError.Unsupported`.
+pub fn AurAdapter.install(_a: AurAdapter, _package: str, _opts: AdapterOptions) fails { AdapterError } {
+    fail AdapterError.Unsupported {
+        message: "AUR automated install is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
+    }
+}
+
+/// Always fails closed with `AdapterError.Unsupported`.
+pub fn AurAdapter.update(_a: AurAdapter, _package: str, _opts: AdapterOptions) fails { AdapterError } {
+    fail AdapterError.Unsupported {
+        message: "AUR automated upgrade is disabled: PKGBUILDs are unreviewed scripts; inspect and build manually",
+    }
+}
+
+/// Executes `pacman -R --noconfirm -- <package>`.
+pub fn AurAdapter.remove(a: AurAdapter, package: str, opts: AdapterOptions) needs { ProcessRunner } fails { AdapterError } {
+    let pkg = validate_package_name(package)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["-R", "--noconfirm"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    args.push("--")
+    args.push(pkg.as_str())
+    let _ = run_adapter_invocation(Invocation.new(a.pacman_executable, args), opts.delegation_hop)?
+}
+
+/// Executes `pacman -Qm`.
+pub fn AurAdapter.list(a: AurAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { ProcessRunner } fails { AdapterError } {
+    validate_safe_query(query, true)?
+    validate_flags(opts.flags)?
+    let args: Vec<str> = ["-Qm"]
+    for flag in opts.flags {
+        args.push(flag.clone())
+    }
+    let stdout = run_adapter_invocation(Invocation.new(a.pacman_executable, args), opts.delegation_hop)?
+    parse_whitespace_table(stdout, query, [])
+}
+
+/// Builds a validated AUR RPC v5 search URL.
+pub fn aur_search_url(query: str) -> str fails { AdapterError } {
+    validate_safe_query(query, false)?
+    let encoded = percent_encode_query(query)
+    let url = "${AUR_RPC_SEARCH_URL}${encoded}"
+    let _ = try {
+        neotales.ospm.core.validate_https_url(url)?
+    } catch {
+        err => fail AdapterError.from_ospm_error(err),
+    }
+    url
+}
+
+/// Parses an AUR RPC v5 search JSON response body using `std.json.Cursor`.
+pub fn parse_aur_rpc_search_json(body: str) -> Vec<AdapterPackage> fails { AdapterError } {
+    let raw_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+    let results_opt = try {
+        root.opt_field("results")?
+    } catch {
+        _ => fail AdapterError.Http { message: "invalid AUR RPC JSON" },
+    }
+    let out: Vec<AdapterPackage> = []
+    if results_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let elem_opt = try {
+                cur.next_elem()?
+            } catch {
+                _ => fail AdapterError.Http { message: "invalid AUR RPC results array" },
+            }
+            let .Some(item) = elem_opt else { break }
+            let name = try {
+                item.opt_str("Name")? ?? ""
+            } catch {
+                _ => fail AdapterError.Http { message: "invalid AUR RPC package Name" },
+            }
+            let version = try {
+                item.opt_str("Version")? ?? ""
+            } catch {
+                _ => fail AdapterError.Http { message: "invalid AUR RPC package Version" },
+            }
+            let desc = try {
+                item.opt_str("Description")? ?? ""
+            } catch {
+                _ => fail AdapterError.Http { message: "invalid AUR RPC package Description" },
+            }
+            if !name.is_empty() {
+                out.push(AdapterPackage {
+                    name: name,
+                    version: version,
+                    description: desc,
+                    source: "aur",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Searches AUR RPC v5 over HTTPS via `HttpTransport`.
+pub fn AurAdapter.search(_a: AurAdapter, query: str, opts: AdapterOptions) -> Vec<AdapterPackage> needs { HttpTransport } fails { AdapterError } {
+    if !opts.flags.is_empty() {
+        fail AdapterError.UnsupportedOption { key: opts.flags[0].clone() }
+    }
+    let url = aur_search_url(query)?
+    let body = HttpTransport.get_json(url, MAX_AUR_JSON_BYTES)?
+    parse_aur_rpc_search_json(body)?
+}
+
+// --- GitHub Release metadata adapter ---
+
+/// Builds the validated GitHub Releases API URL for `owner/repo` (`latest` or `tag`).
+pub fn github_release_url(repo_slug: str, tag: Option<str>) -> str fails { AdapterError } {
+    let (owner, repo) = validate_github_repo(repo_slug)?
+    let url = match tag {
+        .Some(t) => {
+            validate_safe_query(t, false)?
+            let enc = percent_encode_query(t)
+            "${GITHUB_API_REPOS_URL}${owner}/${repo}/releases/tags/${enc}"
+        },
+        .None => "${GITHUB_API_REPOS_URL}${owner}/${repo}/releases/latest",
+    }
+    let _ = try {
+        neotales.ospm.core.validate_https_url(url)?
+    } catch {
+        err => fail AdapterError.from_ospm_error(err),
+    }
+    url
+}
+
+/// Parses a GitHub Release API JSON document using `std.json.Cursor`.
+pub fn parse_github_release_json(body: str) -> GitHubReleaseInfo fails { AdapterError } {
+    let raw_bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+    let tag_name = try {
+        root.opt_str("tag_name")? ?? ""
+    } catch {
+        _ => fail AdapterError.Http { message: "invalid GitHub release JSON" },
+    }
+    if tag_name.is_empty() {
+        fail AdapterError.Http { message: "GitHub release JSON missing tag_name" }
+    }
+    let name = try {
+        root.opt_str("name")? ?? tag_name.clone()
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release name field" },
+    }
+    let draft = try {
+        root.bool_or("draft", false)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release draft field" },
+    }
+    let prerelease = try {
+        root.bool_or("prerelease", false)?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release prerelease field" },
+    }
+    let html_url = try {
+        root.opt_str("html_url")? ?? ""
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release html_url field" },
+    }
+    let assets: Vec<GitHubReleaseAsset> = []
+    let assets_opt = try {
+        root.opt_field("assets")?
+    } catch {
+        std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release assets field" },
+    }
+    if assets_opt is .Some(arr) {
+        let cur = arr
+        while true {
+            let elem_opt = try {
+                cur.next_elem()?
+            } catch {
+                std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub release assets array" },
+            }
+            let .Some(item) = elem_opt else { break }
+            let aname = try {
+                item.opt_str("name")? ?? ""
+            } catch {
+                std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub asset name field" },
+            }
+            let aurl = try {
+                item.opt_str("browser_download_url")? ?? ""
+            } catch {
+                std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub asset browser_download_url field" },
+            }
+            let asize = try {
+                item.opt_u64("size")? ?? 0
+            } catch {
+                std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub asset size field" },
+            }
+            let adigest = try {
+                item.opt_str("digest")?
+            } catch {
+                std.json.Bad { .. } => fail AdapterError.Http { message: "invalid GitHub asset digest field" },
+            }
+            if !aname.is_empty() && !aurl.is_empty() {
+                assets.push(GitHubReleaseAsset {
+                    name: aname,
+                    download_url: aurl,
+                    size: asize,
+                    digest: adigest,
+                })
+            }
+        }
+    }
+    GitHubReleaseInfo {
+        tag_name: tag_name,
+        name: name,
+        draft: draft,
+        prerelease: prerelease,
+        html_url: html_url,
+        assets: assets,
+    }
+}
+
+/// Fetches GitHub release metadata over HTTPS via `HttpTransport`.
+pub fn fetch_github_release(
+    repo_slug: str,
+    tag: Option<str>,
+) -> GitHubReleaseInfo needs { HttpTransport } fails { AdapterError } {
+    let url = github_release_url(repo_slug, tag)?
+    let body = HttpTransport.get_json(url, MAX_GITHUB_JSON_BYTES)?
+    parse_github_release_json(body)?
+}
+
+// --- Dispatch helper for extended adapters ---
+
+priv fn require_adapter_target(t: Option<str>) -> str fails { vaelget.core.CoreError } {
+    match t {
+        .Some(v) => v.clone(),
+        .None => fail vaelget.core.CoreError.provider_failure("MISSING_TARGET", "operation requires a package target"),
+    }
+}
+
+priv fn map_adapter_err(err: AdapterError) -> vaelget.core.CoreError {
+    err.to_core_error()
+}
+
+priv fn run_winget_extended(
+    op: ProviderOp,
+    target: Option<str>,
+    ctx: ProviderContext,
+    opts: AdapterOptions,
+    query_str: str,
+) -> CommandOutput needs { ProcessRunner } fails { vaelget.core.CoreError } {
+    let w = WingetAdapter.new().with_scope(ctx.scope).with_source(ctx.source)
+    match op {
+        .Install => {
+            let t = require_adapter_target(target)?
+            try { w.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, "installed $t", "")
+        },
+        .Remove => {
+            let t = require_adapter_target(target)?
+            try { w.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, "removed $t", "")
+        },
+        .Update => {
+            let t = require_adapter_target(target)?
+            try { w.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, "updated $t", "")
+        },
+        .List => {
+            let pkgs = try { w.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, format_adapter_packages(pkgs), "")
+        },
+        .Search => {
+            let pkgs = try { w.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, format_adapter_packages(pkgs), "")
+        },
+        .Refresh => {
+            try { w.refresh(opts)? } catch { err => fail map_adapter_err(err) }
+            CommandOutput.new(0, "sources refreshed", "")
+        },
+        .Info => {
+            let t = require_adapter_target(target)?
+            let out = try {
+                let inv = w.info_invocation(t)?
+                run_adapter_invocation(inv, opts.delegation_hop)?
+            } catch {
+                err => fail map_adapter_err(err),
+            }
+            CommandOutput.new(0, out, "")
+        },
+    }
+}
+
+priv fn execute_extended_adapter(
+    provider: str,
+    op: ProviderOp,
+    target: Option<str>,
+    ctx: ProviderContext,
+    flags: Vec<str>,
+) -> CommandOutput needs { ProcessRunner, HttpTransport } fails { vaelget.core.CoreError } {
+    let opts = AdapterOptions {
+        scope: ctx.scope,
+        exact_version: ctx.exact_version.clone(),
+        source: ctx.source.clone(),
+        flags: flags.clone(),
+        delegation_hop: ctx.delegation_hop.clone(),
+    }
+    let query_str = match target { .Some(v) => v.clone(), .None => "" }
+    match provider {
+        "winget" => run_winget_extended(op, target, ctx, opts, query_str)?,
+        "chocolatey" => {
+            let c = ChocolateyAdapter.new()
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { c.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "installed $t", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { c.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { c.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "updated $t", "")
+                },
+                .List => {
+                    let pkgs = try { c.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { c.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => fail vaelget.core.CoreError.Unsupported { op: "chocolatey source refresh" },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "chocolatey info" },
+            }
+        },
+        "scoop" => {
+            let s = ScoopAdapter.new().with_scope(ctx.scope)
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { s.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "installed $t", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { s.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { s.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "updated $t", "")
+                },
+                .List => {
+                    let pkgs = try { s.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { s.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => {
+                    try { s.refresh(opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "sources refreshed", "")
+                },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "scoop info" },
+            }
+        },
+        "dnf" => {
+            let d = DnfAdapter.new()
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { d.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "installed $t", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { d.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { d.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "updated $t", "")
+                },
+                .List => {
+                    let pkgs = try { d.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { d.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => {
+                    try { d.refresh(opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "sources refreshed", "")
+                },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "dnf info" },
+            }
+        },
+        "yum" => {
+            let y = YumAdapter.new()
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { y.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "installed $t", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { y.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { y.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "updated $t", "")
+                },
+                .List => {
+                    let pkgs = try { y.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { y.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => {
+                    try { y.refresh(opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "sources refreshed", "")
+                },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "yum info" },
+            }
+        },
+        "flatpak" => {
+            let f = FlatpakAdapter.new().with_scope(ctx.scope)
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { f.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "installed $t", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { f.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { f.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "updated $t", "")
+                },
+                .List => {
+                    let pkgs = try { f.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { f.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => {
+                    try { f.refresh(opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "sources refreshed", "")
+                },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "flatpak info" },
+            }
+        },
+        "aur" => {
+            let a = AurAdapter.new()
+            match op {
+                .Install => {
+                    let t = require_adapter_target(target)?
+                    try { a.install(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "", "")
+                },
+                .Remove => {
+                    let t = require_adapter_target(target)?
+                    try { a.remove(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "removed $t", "")
+                },
+                .Update => {
+                    let t = require_adapter_target(target)?
+                    try { a.update(t, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "", "")
+                },
+                .List => {
+                    let pkgs = try { a.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { a.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Refresh => fail vaelget.core.CoreError.Unsupported { op: "aur has no local refresh" },
+                .Info => fail vaelget.core.CoreError.Unsupported { op: "aur info" },
+            }
+        },
+        "snap" => {
+            let s = SnapAdapter.new()
+            match op {
+                .List => {
+                    let pkgs = try { s.list(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                .Search => {
+                    let pkgs = try { s.search(query_str, opts)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, format_adapter_packages(pkgs), "")
+                },
+                _ => fail vaelget.core.CoreError.Unsupported { op: "snap extended adapter supports list/search; use plan_invocation for install/remove/update" },
+            }
+        },
+        "github" => {
+            let repo = require_adapter_target(target)?
+            match op {
+                .Search => {
+                    let rel = try { fetch_github_release(repo, ctx.exact_version)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "${repo}\t${rel.tag_name}", "")
+                },
+                .Info => {
+                    let rel = try { fetch_github_release(repo, ctx.exact_version)? } catch { err => fail map_adapter_err(err) }
+                    CommandOutput.new(0, "${repo}\t${rel.tag_name}\t${rel.html_url}", "")
+                },
+                _ => fail vaelget.core.CoreError.Unsupported { op: "github release adapter is metadata-only (search/info)" },
+            }
+        },
+        _ => fail vaelget.core.CoreError.provider_failure("UNKNOWN_PROVIDER", "unknown extended provider: $provider"),
+    }
+}

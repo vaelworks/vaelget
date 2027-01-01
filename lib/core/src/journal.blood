@@ -1,0 +1,457 @@
+namespace vaelget.core;
+
+/// The exact installed manifest and the SHA-256 of its UTF-8 bytes.
+@derive(Eq, Show, std.Json)
+pub struct StoredManifest {
+    pub package_id: str,
+    pub scope: str,
+    pub manifest_toml: str,
+    pub manifest_sha256: str,
+}
+
+/// Hashes the complete uninstall bundle using a versioned domain and four
+/// unsigned 64-bit big-endian length-prefixed byte strings in argument order.
+pub fn uninstall_bundle_sha256(
+    script_rel_path: str,
+    script_bytes: [u8],
+    helper_files_json: str,
+    manifest_toml: str,
+) -> str {
+    let hash = Sha256Hasher.new()
+    let domain = std.bytes.Bytes.new()
+    domain.push_str("vaelget.uninstall-bundle.v1")
+    domain.push_byte(0)
+    hash.update(domain.view_of())
+
+    let parts: Vec<Vec<u8>> = [
+        std.bytes.of_str(script_rel_path),
+        script_bytes.to_vec(),
+        std.bytes.of_str(helper_files_json),
+        std.bytes.of_str(manifest_toml),
+    ]
+    for part in parts {
+        let len_buf = std.bytes.Bytes.with_capacity(8)
+        len_buf.push_u64_be(part.len())
+        hash.update(len_buf.view_of())
+        hash.update(part.view_of())
+    }
+    hash.finalize_hex()
+}
+
+/// A dependency edge recorded for an installed package.
+@derive(Eq, Show, std.Json)
+pub struct InstalledDependency {
+    pub package_id: str,
+    pub scope: str,
+    pub dep_id: str,
+    pub version_req: Option<str>,
+    pub optional: bool,
+}
+
+/// Persisted uninstall script and its original execution context.
+@derive(Eq, Show)
+pub struct StoredUninstallScript {
+    pub package_id: str,
+    pub scope: InstallScope,
+    pub script_rel_path: str,
+    pub script_sha256: str,
+    pub script_bytes: Vec<u8>,
+    pub helper_files_json: str,
+    pub manifest_toml: str,
+}
+
+/// An installed Vaelget package record.
+@derive(Eq, Show, std.Json)
+pub struct InstalledPackage {
+    pub id: str,
+    pub scope: str,
+    pub version: str,
+    pub kind: str,
+    pub source: str,
+    pub manifest_sha256: str,
+    pub installed_at: str,
+}
+
+/// A versioned side-by-side package slot.
+@derive(Eq, Show, std.Json)
+pub struct InstalledVersion {
+    pub id: str,
+    pub version: str,
+    pub scope: str,
+    pub kind: str,
+    pub source: str,
+    pub manifest_sha256: str,
+    pub install_dir: str,
+    pub bins: Vec<str>,
+    pub active: bool,
+    pub installed_at: str,
+}
+
+/// A single recorded filesystem or OS artifact created during package installation.
+@derive(Eq, Show, std.Json)
+pub struct InstalledArtifact {
+    pub seq: i64,
+    pub kind: str,
+    pub path: str,
+    pub sha256: Option<str>,
+    pub metadata_json: str,
+}
+
+/// Complete replacement of one installation's journal metadata.
+@derive(Eq, Show)
+pub struct InstallBundleCommit {
+    pub package: InstalledPackage,
+    pub artifacts: Vec<InstalledArtifact>,
+    pub manifest_toml: Option<str>,
+    pub dependencies: Vec<InstalledDependency>,
+    pub explicit: bool,
+    pub uninstall_script: Option<StoredUninstallScript>,
+}
+
+priv fn pkg_key(id: PackageId, scope: InstallScope) -> str {
+    let sc = scope.as_str()
+    let s = id.as_str()
+    "$sc:$s"
+}
+
+priv fn ver_key(id: PackageId, version: str, scope: InstallScope) -> str {
+    let sc = scope.as_str()
+    let s = id.as_str()
+    "$sc:$s@$version"
+}
+
+priv fn sort_artifacts(mut list: Vec<InstalledArtifact>) {
+    list.sort_by { a, b =>
+        if a.seq < b.seq {
+            .Less
+        } else if a.seq > b.seq {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+/// Ephemeral in-memory installation journal for tests and standalone runtimes.
+@derive(Eq, Show)
+pub struct MemoryJournal {
+    priv packages: Map<str, InstalledPackage>,
+    priv artifacts: Map<str, Vec<InstalledArtifact>>,
+    priv versions: Map<str, InstalledVersion>,
+    priv version_artifacts: Map<str, Vec<InstalledArtifact>>,
+    priv dependencies: Map<str, Vec<InstalledDependency>>,
+    priv explicit: Map<str, bool>,
+    priv uninstall_scripts: Map<str, StoredUninstallScript>,
+    priv manifests: Map<str, StoredManifest>,
+    priv pinned: Set<str>,
+}
+
+/// Creates an empty in-memory installation journal.
+pub fn MemoryJournal.new() -> MemoryJournal {
+    MemoryJournal {
+        packages: Map.new(),
+        artifacts: Map.new(),
+        versions: Map.new(),
+        version_artifacts: Map.new(),
+        dependencies: Map.new(),
+        explicit: Map.new(),
+        uninstall_scripts: Map.new(),
+        manifests: Map.new(),
+        pinned: Set.new(),
+    }
+}
+
+/// Lists all recorded installed packages, optionally filtered by `scope`.
+pub fn MemoryJournal.list_installed(j: MemoryJournal, scope: Option<InstallScope>) -> Vec<InstalledPackage> {
+    let out: Vec<InstalledPackage> = []
+    let keys = j.packages.keys_view()
+    for k in keys {
+        if j.packages.lookup(k) is .Some(pkg) {
+            let matches = match scope {
+                .Some(wanted) => pkg.scope == wanted.as_str(),
+                .None => true,
+            }
+            if matches {
+                out.push(pkg)
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else if a.scope < b.scope { .Less }
+        else if a.scope > b.scope { .Greater }
+        else { .Equal }
+    }
+    out
+}
+
+/// Returns the installed package record for `(id, scope)` if present.
+pub fn MemoryJournal.get_installed(j: MemoryJournal, id: PackageId, scope: InstallScope) -> Option<InstalledPackage> {
+    j.packages.lookup(pkg_key(id, scope))
+}
+
+/// Returns recorded artifacts for `(id, scope)` ordered by `seq ASC`.
+pub fn MemoryJournal.get_artifacts(j: MemoryJournal, id: PackageId, scope: InstallScope) -> Vec<InstalledArtifact> {
+    let list = j.artifacts.lookup(pkg_key(id, scope)) ?? []
+    sort_artifacts(mut list)
+    list
+}
+
+/// Records or replaces an installed package and its ordered artifact journal.
+pub fn MemoryJournal.record_install(
+    mut j: MemoryJournal,
+    package: InstalledPackage,
+    artifacts: Vec<InstalledArtifact>,
+) fails { CoreError } {
+    let id = PackageId.new(package.id)?
+    let scope = InstallScope.parse(package.scope)?
+    let key = pkg_key(id, scope)
+    let sorted = artifacts.clone()
+    sort_artifacts(mut sorted)
+    j.packages.insert(key.clone(), package.clone())
+    j.artifacts.insert(key, sorted)
+}
+
+/// Atomically replaces all installation metadata for one package, rolling back on error.
+pub fn MemoryJournal.record_install_bundle(mut j: MemoryJournal, bundle: InstallBundleCommit) fails { CoreError } {
+    let id = PackageId.new(bundle.package.id)?
+    let scope = InstallScope.parse(bundle.package.scope)?
+    if bundle.uninstall_script is .Some(script) {
+        if script.package_id != bundle.package.id || script.scope != scope {
+            fail CoreError.InvalidIdentity { message: "uninstall script owner mismatch" }
+        }
+    }
+    let next = j.clone()
+    next.record_install(bundle.package, bundle.artifacts)?
+    next.record_dependencies(id, scope, bundle.dependencies)?
+    next.set_package_explicit(id, scope, bundle.explicit)
+    let key = pkg_key(id, scope)
+    let _ = next.manifests.remove(key.clone())
+    if bundle.manifest_toml is .Some(m) {
+        next.manifests.insert(key.clone(), StoredManifest {
+            package_id: id.as_str(),
+            scope: scope.as_str(),
+            manifest_toml: m.clone(),
+            manifest_sha256: sha256_hex(std.bytes.of_str(m).view_of()),
+        })
+    }
+    let _ = next.uninstall_scripts.remove(key.clone())
+    if bundle.uninstall_script is .Some(script) {
+        next.record_uninstall_script(script)?
+    }
+    j = next
+}
+
+/// Returns the installed manifest, if available.
+pub fn MemoryJournal.get_installed_manifest(j: MemoryJournal, id: PackageId, scope: InstallScope) -> Option<StoredManifest> {
+    j.manifests.lookup(pkg_key(id, scope))
+}
+
+/// Replaces dependency edges for a package.
+pub fn MemoryJournal.record_dependencies(
+    mut j: MemoryJournal,
+    id: PackageId,
+    scope: InstallScope,
+    deps: Vec<InstalledDependency>,
+) fails { CoreError } {
+    let seen = Set.new<str>()
+    let out: Vec<InstalledDependency> = []
+    for dep in deps {
+        if dep.package_id != id.as_str() || dep.scope != scope.as_str() {
+            fail CoreError.InvalidIdentity { message: "dependency owner mismatch" }
+        }
+        let dep_id = PackageId.new(dep.dep_id)?
+        if !seen.insert(dep_id.as_str()) {
+            fail CoreError.InvalidIdentity { message: "duplicate dependency" }
+        }
+        out.push(dep.clone())
+    }
+    out.sort_by { a, b =>
+        if a.dep_id < b.dep_id { .Less } else if a.dep_id > b.dep_id { .Greater } else { .Equal }
+    }
+    j.dependencies.insert(pkg_key(id, scope), out)
+}
+
+/// Lists dependency edges for a package.
+pub fn MemoryJournal.get_dependencies(j: MemoryJournal, id: PackageId, scope: InstallScope) -> Vec<InstalledDependency> {
+    j.dependencies.lookup(pkg_key(id, scope)) ?? []
+}
+
+/// Lists packages directly depending on `dep_id` in `scope`.
+pub fn MemoryJournal.get_dependents(j: MemoryJournal, dep_id: PackageId, scope: InstallScope) -> Vec<PackageId> {
+    let out: Vec<PackageId> = []
+    let keys = j.dependencies.keys_view()
+    for k in keys {
+        if j.dependencies.lookup(k) is .Some(deps) {
+            for d in deps {
+                if d.scope == scope.as_str() && d.dep_id == dep_id.as_str() {
+                    if (try PackageId.new(d.package_id)) is .Ok(owner) {
+                        out.push(owner)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sets whether a package was explicitly installed.
+pub fn MemoryJournal.set_package_explicit(mut j: MemoryJournal, id: PackageId, scope: InstallScope, explicit: bool) {
+    j.explicit.insert(pkg_key(id, scope), explicit)
+}
+
+/// Returns whether a package was explicitly installed (defaults to true).
+pub fn MemoryJournal.is_package_explicit(j: MemoryJournal, id: PackageId, scope: InstallScope) -> bool {
+    j.explicit.lookup(pkg_key(id, scope)) ?? true
+}
+
+/// Marks a package as update-pinned or unpinned for a scope.
+pub fn MemoryJournal.set_package_pinned(mut j: MemoryJournal, id: PackageId, scope: InstallScope, pinned: bool) {
+    let key = pkg_key(id, scope)
+    if pinned {
+        let _ = j.pinned.insert(key)
+    } else {
+        let _ = j.pinned.remove(key)
+    }
+}
+
+/// Returns whether a package is update-pinned for a scope.
+pub fn MemoryJournal.is_package_pinned(j: MemoryJournal, id: PackageId, scope: InstallScope) -> bool {
+    j.pinned.contains(pkg_key(id, scope))
+}
+
+/// Stores an uninstall script.
+pub fn MemoryJournal.record_uninstall_script(mut j: MemoryJournal, record: StoredUninstallScript) fails { CoreError } {
+    let id = PackageId.new(record.package_id)?
+    j.uninstall_scripts.insert(pkg_key(id, record.scope), record.clone())
+}
+
+/// Retrieves an uninstall script.
+pub fn MemoryJournal.get_uninstall_script(j: MemoryJournal, id: PackageId, scope: InstallScope) -> Option<StoredUninstallScript> {
+    j.uninstall_scripts.lookup(pkg_key(id, scope))
+}
+
+/// Removes an uninstall script.
+pub fn MemoryJournal.remove_uninstall_script(mut j: MemoryJournal, id: PackageId, scope: InstallScope) {
+    let _ = j.uninstall_scripts.remove(pkg_key(id, scope))
+}
+
+/// Removes the package and all associated metadata for `(id, scope)`.
+pub fn MemoryJournal.remove_installed(mut j: MemoryJournal, id: PackageId, scope: InstallScope) {
+    let key = pkg_key(id, scope)
+    let _ = j.packages.remove(key.clone())
+    let _ = j.artifacts.remove(key.clone())
+    let _ = j.dependencies.remove(key.clone())
+    let _ = j.explicit.remove(key.clone())
+    let _ = j.uninstall_scripts.remove(key.clone())
+    let _ = j.manifests.remove(key.clone())
+    let _ = j.pinned.remove(key)
+}
+
+/// Records or replaces a side-by-side `(id, version, scope)` installation.
+pub fn MemoryJournal.record_version(
+    mut j: MemoryJournal,
+    version: InstalledVersion,
+    artifacts: Vec<InstalledArtifact>,
+) fails { CoreError } {
+    let id = PackageId.new(version.id)?
+    let scope = InstallScope.parse(version.scope)?
+    let key = ver_key(id, version.version, scope)
+    let sorted = artifacts.clone()
+    sort_artifacts(mut sorted)
+    j.versions.insert(key.clone(), version.clone())
+    j.version_artifacts.insert(key, sorted)
+}
+
+/// Returns a specific side-by-side `(id, version, scope)` record if present.
+pub fn MemoryJournal.get_version(j: MemoryJournal, id: PackageId, version: str, scope: InstallScope) -> Option<InstalledVersion> {
+    j.versions.lookup(ver_key(id, version, scope))
+}
+
+/// Lists recorded side-by-side versions filtered optionally by `id` and/or `scope`.
+pub fn MemoryJournal.list_versions(
+    j: MemoryJournal,
+    id: Option<PackageId>,
+    scope: Option<InstallScope>,
+) -> Vec<InstalledVersion> {
+    let out: Vec<InstalledVersion> = []
+    let keys = j.versions.keys_view()
+    for k in keys {
+        if j.versions.lookup(k) is .Some(v) {
+            let id_ok = match id {
+                .Some(wanted) => v.id == wanted.as_str(),
+                .None => true,
+            }
+            let sc_ok = match scope {
+                .Some(wanted) => v.scope == wanted.as_str(),
+                .None => true,
+            }
+            if id_ok && sc_ok {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+/// Returns recorded artifacts for side-by-side `(id, version, scope)` ordered by `seq ASC`.
+pub fn MemoryJournal.get_version_artifacts(j: MemoryJournal, id: PackageId, version: str, scope: InstallScope) -> Vec<InstalledArtifact> {
+    let list = j.version_artifacts.lookup(ver_key(id, version, scope)) ?? []
+    sort_artifacts(mut list)
+    list
+}
+
+/// Marks `(id, version, scope)` as active while deactivating sibling versions for `(id, scope)`.
+pub fn MemoryJournal.set_active_version(
+    mut j: MemoryJournal,
+    id: PackageId,
+    version: str,
+    scope: InstallScope,
+) fails { CoreError } {
+    let target_key = ver_key(id, version, scope)
+    if !j.versions.contains(target_key) {
+        let id_s = id.as_str()
+        let sc_s = scope.as_str()
+        fail CoreError.Installer { message: "version $id_s $version ($sc_s) is not installed" }
+    }
+    let keys = j.versions.keys_view()
+    let updates: Vec<InstalledVersion> = []
+    for k in keys {
+        if j.versions.lookup(k) is .Some(v) {
+            if v.id == id.as_str() && v.scope == scope.as_str() {
+                let updated = InstalledVersion {
+                    id: v.id,
+                    version: v.version.clone(),
+                    scope: v.scope,
+                    kind: v.kind,
+                    source: v.source,
+                    manifest_sha256: v.manifest_sha256,
+                    install_dir: v.install_dir,
+                    bins: v.bins,
+                    active: v.version == version,
+                    installed_at: v.installed_at,
+                }
+                updates.push(updated)
+            }
+        }
+    }
+    for u in updates {
+        j.versions.insert(ver_key(id, u.version, scope), u.clone())
+    }
+}
+
+/// Removes side-by-side records for `(id, version, scope)`.
+pub fn MemoryJournal.remove_version(mut j: MemoryJournal, id: PackageId, version: str, scope: InstallScope) {
+    let key = ver_key(id, version, scope)
+    let _ = j.versions.remove(key.clone())
+    let _ = j.version_artifacts.remove(key)
+}
+
+/// Returns current UNIX epoch seconds as a decimal string.
+pub fn now_epoch_string() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let secs = if ts.ns > 0 { ts.ns / 1_000_000_000 } else { 0 }
+    "$secs"
+}

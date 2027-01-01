@@ -1,0 +1,3059 @@
+namespace vaelget.installer;
+
+priv const OWNERS_FILE: str = ".vaelget-owners.json"
+
+@derive(std.Json)
+priv struct SlotOwnersJson {
+    owners: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct SymlinkMetaJson {
+    target: str,
+    shared: bool = false,
+}
+
+@derive(std.Json)
+priv struct EnvRecordJson {
+    path: Option<str> = .None,
+    key: Option<str> = .None,
+    value: Option<str> = .None,
+    root_system: bool = false,
+    root_env: Option<str> = .None,
+    rel_path: Option<str> = .None,
+    op: str = "set",
+}
+
+/// Source package input accepted by [[prepare_package]], [[plan_package]], and [[install_package]].
+@derive(Eq, Show)
+pub enum PackageSource {
+    VpkgFile { path: str },
+    VpkgBytes {
+        bytes: Vec<u8>,
+        expected_sha256: Option<str>,
+        label: str,
+    },
+    ManifestFile { path: str },
+    Manifest {
+        manifest: vaelget.manifest.VaelManifest,
+        bin_dir: Option<str>,
+        files_dir: Option<str>,
+        scripts_dir: Option<str>,
+        source_label: str,
+    },
+}
+
+/// Standalone executable specification for [[prepare_binary]], [[install_binary]],
+/// and [[install_binary_side_by_side]].
+@derive(Eq, Show)
+pub struct BinaryInstall {
+    pub path: str,
+    pub id: vaelget.core.PackageId,
+    pub version: str,
+    pub bin_name: Option<str> = .None,
+}
+
+/// Options controlling package preparation and compilation into an `InstallPlan`.
+@derive(Eq, Show)
+pub struct PrepareOptions {
+    pub scope: vaelget.core.InstallScope = .User,
+    pub target: vaelget.core.TargetTriple,
+    pub allow_file_urls: bool = false,
+    pub expected_sha256: Option<str> = .None,
+    pub deny_scripts: bool = false,
+    pub deny_services: bool = false,
+    pub deny_scheduled_tasks: bool = false,
+    pub deny_kill_processes: bool = false,
+    pub accepted_script_modules: Set<str>,
+    pub features: vaelget.config.FeatureFlags,
+    pub allowed_external_hosts: Vec<str> = [],
+}
+
+/// Returns default [[PrepareOptions]] targeting the host triple in `User` scope.
+pub fn PrepareOptions.default() -> PrepareOptions {
+    PrepareOptions {
+        scope: .User,
+        target: vaelget.core.TargetTriple.current(),
+        allow_file_urls: false,
+        expected_sha256: .None,
+        deny_scripts: false,
+        deny_services: false,
+        deny_scheduled_tasks: false,
+        deny_kill_processes: false,
+        accepted_script_modules: Set.new(),
+        features: vaelget.config.FeatureFlags.default(),
+        allowed_external_hosts: [],
+    }
+}
+
+/// Prepared package metadata, validated `InstallPlan`, and origin provenance.
+@derive(Eq, Show)
+pub struct CompiledPackage {
+    pub manifest: vaelget.manifest.VaelManifest,
+    pub plan: vaelget.manifest.InstallPlan,
+    pub source_label: str,
+    pub manifest_sha256: str,
+    pub uninstall_script: Option<vaelget.core.StoredUninstallScript> = .None,
+}
+
+/// Returns the package kind (`package`, `external`, or `meta`).
+pub fn CompiledPackage.package_kind(c: CompiledPackage) -> vaelget.manifest.PackageKind {
+    c.manifest.package.kind
+}
+
+/// Builds [[InstallOptions]] matching this compiled package for plan execution.
+pub fn CompiledPackage.install_options(
+    c: CompiledPackage,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOptions {
+    c.install_options_with_features(force_overwrite, sandboxed, vaelget.config.FeatureFlags.default())
+}
+
+/// Builds [[InstallOptions]] with explicit `FeatureFlags`.
+pub fn CompiledPackage.install_options_with_features(
+    c: CompiledPackage,
+    force_overwrite: bool,
+    sandboxed: bool,
+    features: vaelget.config.FeatureFlags,
+) -> InstallOptions {
+    InstallOptions {
+        scope: c.plan.scope,
+        target_os: c.plan.target.os,
+        package_kind: c.manifest.package.kind.as_str(),
+        source_label: c.source_label.clone(),
+        manifest_sha256: c.manifest_sha256.clone(),
+        force_overwrite: force_overwrite,
+        sandboxed: sandboxed,
+        demands: c.plan.demands.clone(),
+        features: features,
+        allow_identical_existing: false,
+        shared_slot_dir: .None,
+        shared_slot_owner: .None,
+    }
+}
+
+/// Options controlling transactional package installation.
+@derive(Eq, Show)
+pub struct InstallOptions {
+    pub scope: vaelget.core.InstallScope = .User,
+    pub target_os: vaelget.core.TargetOs,
+    pub package_kind: str = "package",
+    pub source_label: str = "",
+    pub manifest_sha256: str = "",
+    pub force_overwrite: bool = false,
+    pub sandboxed: bool = false,
+    pub demands: vaelget.manifest.ManifestDemands,
+    pub features: vaelget.config.FeatureFlags,
+    pub allow_identical_existing: bool = false,
+    pub shared_slot_dir: Option<str> = .None,
+    pub shared_slot_owner: Option<str> = .None,
+}
+
+/// Returns default [[InstallOptions]] for `User` scope on the current host OS.
+pub fn InstallOptions.default() -> InstallOptions {
+    InstallOptions {
+        scope: .User,
+        target_os: vaelget.core.TargetOs.current(),
+        package_kind: "package",
+        source_label: "",
+        manifest_sha256: "",
+        force_overwrite: false,
+        sandboxed: false,
+        demands: vaelget.manifest.ManifestDemands.empty(),
+        features: vaelget.config.FeatureFlags.default(),
+        allow_identical_existing: false,
+        shared_slot_dir: .None,
+        shared_slot_owner: .None,
+    }
+}
+
+/// Outcome returned after a transactional package install commits.
+@derive(Eq, Show)
+pub struct InstallOutcome {
+    pub package_id: str,
+    pub version: str,
+    pub scope: str,
+    pub install_dir: Option<str>,
+    pub manifest_sha256: str,
+    pub source_label: str,
+    pub artifacts: Vec<vaelget.core.InstalledArtifact>,
+}
+
+/// Summary returned after an install transaction commits.
+@derive(Eq, Show, std.Json)
+pub struct InstallReport {
+    pub package_id: str,
+    pub version: str,
+    pub artifacts: Vec<vaelget.core.InstalledArtifact>,
+}
+
+/// Policy and execution context for uninstall scripts and shared-slot ownership.
+@derive(Show)
+pub struct UninstallOptions {
+    pub roots: Option<vaelget.config.PlatformRoots> = .None,
+    pub deny_scripts: bool = false,
+    pub accepted_script_modules: Set<str>,
+    pub features: vaelget.config.FeatureFlags,
+    pub sandboxed: bool = false,
+    pub target_os: vaelget.core.TargetOs,
+    pub target_arch: vaelget.core.TargetArch,
+    pub shared_slot_owner: Option<str> = .None,
+}
+
+/// Returns default [[UninstallOptions]] for the current host target.
+pub fn UninstallOptions.default() -> UninstallOptions {
+    UninstallOptions {
+        roots: .None,
+        deny_scripts: false,
+        accepted_script_modules: Set.new(),
+        features: vaelget.config.FeatureFlags.default(),
+        sandboxed: false,
+        target_os: vaelget.core.TargetOs.current(),
+        target_arch: vaelget.core.TargetArch.current(),
+        shared_slot_owner: .None,
+    }
+}
+
+/// Outcome returned after uninstalling a package.
+@derive(Eq, Show)
+pub struct UninstallOutcome {
+    pub package_id: str,
+    pub scope: str,
+    pub removed_artifacts: u64,
+    pub removed_slot: bool,
+}
+
+/// Integrity verification defect for one installed artifact.
+@derive(Eq, Show)
+pub enum VerifyIssue {
+    Missing { path: str },
+    ChecksumMismatch { path: str, expected: str, actual: str },
+    SymlinkTargetMismatch { path: str, expected: str, actual: str },
+    NotRegularFile { path: str },
+}
+
+/// Integrity verification summary for an installed package.
+@derive(Eq, Show)
+pub struct VerifyReport {
+    pub package_id: str,
+    pub scope: str,
+    pub checked_files: u64,
+    pub issues: Vec<VerifyIssue>,
+    pub missing: Vec<str>,
+    pub mismatched: Vec<str>,
+}
+
+/// Returns `true` if all recorded artifacts exist and match their digests / link targets.
+pub fn VerifyReport.is_ok(r: VerifyReport) -> bool {
+    r.issues.is_empty() && r.missing.is_empty() && r.mismatched.is_empty()
+}
+
+// ----- Shared slot ownership -----
+
+/// Returns the stable ownership identity used to reference-count a shared install slot.
+pub fn slot_owner_key(
+    scope: vaelget.core.InstallScope,
+    project_root: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    match scope {
+        .User => "user",
+        .Global => "global",
+        .Project => match project_root {
+            .Some(path) => "project:${vaelget.config.project_storage_key(path)?}",
+            .None => "project:default",
+        },
+    }
+}
+
+priv fn slot_owners_path(slot_dir: str) -> str {
+    std.path.join(slot_dir, OWNERS_FILE)
+}
+
+priv fn read_slot_owners(slot_dir: str) -> Set<str> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let path = slot_owners_path(slot_dir)
+    let Ok(st) = (try std.sys.Fs.lstat(path)) else {
+        return Set.new()
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail installer_err("shared slot owners file is not a regular file: $path")
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let text = raw.to_str() catch {
+        std.Malformed {} => fail installer_err("invalid UTF-8 in shared slot owners file"),
+    }
+    let parsed = std.json.decode<SlotOwnersJson>(text) catch {
+        e => fail installer_err("invalid shared slot owners: ${e.format()}"),
+    }
+    let out: Set<str> = Set.new()
+    for owner in parsed.owners {
+        let _ = out.insert(owner.clone())
+    }
+    out
+}
+
+priv fn write_slot_owners(slot_dir: str, owners: Set<str>) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let created: Vec<str> = []
+    ensure_root_dir(slot_dir, mut created)?
+    let list: Vec<str> = []
+    for o in owners.items_view() {
+        list.push(o.clone())
+    }
+    list.sort()
+    let encoded = std.json.encode<SlotOwnersJson>(SlotOwnersJson { owners: list })
+    let path = slot_owners_path(slot_dir)
+    let _ = atomic_write_bytes(path, std.bytes.of_str(encoded).view_of(), false, true)?
+}
+
+priv fn slot_lock_path(slot_dir: str) -> str fails { vaelget.core.CoreError } {
+    let parent = std.path.parent(slot_dir) catch {
+        NotFound {} => fail installer_err("shared slot has no parent: $slot_dir"),
+    }
+    let installs_root = match try std.path.parent(parent) {
+        .Ok(p2) => match try std.path.parent(p2) {
+            .Ok(p3) => p3,
+            .Err(_) => p2,
+        },
+        .Err(_) => parent.clone(),
+    }
+    let lock_dir = std.path.join(installs_root, ".locks")
+    let hash = vaelget.core.sha256_hex(std.bytes.of_str(slot_dir).view_of())
+    std.path.join(lock_dir, "${hash[0..24]}.lock")
+}
+
+/// Registers an owner in the shared slot under an advisory file lock. Returns `true`
+/// if the owner was newly added.
+pub fn register_slot_owner(
+    slot_dir: str,
+    owner: str,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if owner.is_empty() {
+        fail installer_err("shared slot owner must not be empty")
+    }
+    let lock_path = slot_lock_path(slot_dir)?
+    let lock_dir = std.path.parent(lock_path) catch {
+        NotFound {} => fail installer_err("invalid lock path: $lock_path"),
+    }
+    let created: Vec<str> = []
+    ensure_root_dir(lock_dir, mut created)?
+    verify_no_symlinks_path(.Some(lock_dir), lock_path)?
+    let added = false
+    std.sys.Fs.with_lock<()>(lock_path, .Exclusive, || {
+        let owners = read_slot_owners(slot_dir)?
+        if owners.insert(owner.clone()) {
+            write_slot_owners(slot_dir, owners)?
+            added = true
+        }
+    }) catch {
+        std.sys.IoError { kind, path } => fail vaelget.core.io_error(std.sys.IoError { kind: kind, path: path }),
+        err => fail err,
+    }
+    added
+}
+
+/// Removes an owner from the shared slot under an advisory file lock. Returns `true`
+/// when the slot has no remaining owners.
+pub fn deregister_slot_owner(
+    slot_dir: str,
+    owner: str,
+) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let lock_path = slot_lock_path(slot_dir)?
+    let lock_dir = std.path.parent(lock_path) catch {
+        NotFound {} => fail installer_err("invalid lock path: $lock_path"),
+    }
+    let created: Vec<str> = []
+    ensure_root_dir(lock_dir, mut created)?
+    verify_no_symlinks_path(.Some(lock_dir), lock_path)?
+    let empty = true
+    std.sys.Fs.with_lock<()>(lock_path, .Exclusive, || {
+        let path = slot_owners_path(slot_dir)
+        let Ok(st) = (try std.sys.Fs.lstat(path)) else {
+            empty = true
+            return
+        }
+        if is_symlink_or_reparse(st) || !(st.kind is .File) {
+            fail installer_err("shared slot owners file is not a regular file: $path")
+        }
+        let owners = read_slot_owners(slot_dir)?
+        let _ = owners.remove(owner)
+        if owners.is_empty() {
+            std.sys.Fs.remove(path) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            empty = true
+        } else {
+            write_slot_owners(slot_dir, owners)?
+            empty = false
+        }
+    }) catch {
+        std.sys.IoError { kind, path } => fail vaelget.core.io_error(std.sys.IoError { kind: kind, path: path }),
+        err => fail err,
+    }
+    empty
+}
+
+/// Finds a likely shared slot directory by bounded ancestor search over file artifacts.
+pub fn find_slot_dir_from_artifacts(
+    artifacts: [vaelget.core.InstalledArtifact],
+) -> Option<str> needs { std.sys.Fs } {
+    for art in artifacts {
+        if art.sha256.is_none() {
+            continue
+        }
+        let cur = match try std.path.parent(art.path) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let depth: u64 = 0
+        while depth < 16 {
+            let owners_path = slot_owners_path(cur)
+            let ok_no_sym = (try verify_no_symlinks_path(.Some(cur.clone()), owners_path)).is_ok()
+            if ok_no_sym {
+                if (try std.sys.Fs.lstat(owners_path)) is .Ok(st) {
+                    if !is_symlink_or_reparse(st) && st.kind is .File {
+                        return .Some(cur)
+                    }
+                }
+            }
+            let next = match try std.path.parent(cur) {
+                .Ok(p) if !p.is_empty() && p != cur => p,
+                _ => break,
+            }
+            cur = next
+            depth += 1
+        }
+    }
+    .None
+}
+
+// ----- Shared slot byte/symlink writers (called by archive.blood too) -----
+
+pub struct InstallByteWriteResult {
+    pub sha256: str,
+    pub backup: Option<OverwrittenFileBackup>,
+    pub shared: bool,
+}
+
+pub fn write_install_bytes(
+    path: str,
+    root: str,
+    bytes: [u8],
+    executable: bool,
+    overwrite: bool,
+    allow_identical: bool,
+    protected_slot: Option<str>,
+) -> InstallByteWriteResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let protected = match protected_slot {
+        .Some(slot) => path_starts_with(path, slot),
+        .None => false,
+    }
+    if protected || (allow_identical && !overwrite) {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if is_symlink_or_reparse(st) || !(st.kind is .File) {
+                fail installer_err("refusing non-regular entry in shared install slot: $path")
+            }
+            verify_no_symlinks_from_anchor(root, path)?
+            let cur_raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let sha = vaelget.core.sha256_hex(bytes)
+            if vaelget.core.sha256_hex(cur_raw.view_of()) != sha {
+                fail installer_err("refusing different content in shared install slot: $path")
+            }
+            if executable {
+                let cur_mode = st.mode.to_u32() & 0o7777u32
+                if cur_mode != 0u32 && (cur_mode & 0o111u32) == 0u32 {
+                    set_path_mode_nofollow(path, cur_mode | 0o111u32)?
+                }
+            }
+            return InstallByteWriteResult { sha256: sha, backup: .None, shared: true }
+        }
+    }
+    let wr = atomic_write_bytes(path, bytes, executable, overwrite)?
+    InstallByteWriteResult { sha256: wr.sha256, backup: wr.backup, shared: false }
+}
+
+pub struct SymlinkWriteResult {
+    pub abs_path: str,
+    pub file_backup: Option<OverwrittenFileBackup>,
+    pub symlink_backup: Option<(str, str)>,
+    pub shared: bool,
+}
+
+pub fn write_install_symlink(
+    root: str,
+    rel: str,
+    target: str,
+    overwrite: bool,
+    allow_identical: bool,
+    protected_slot: Option<str>,
+    mut created_dirs: Vec<str>,
+) -> SymlinkWriteResult needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let abs = resolve_contained_symlink_dest(root, rel, mut created_dirs)?
+    let protected = match protected_slot {
+        .Some(slot) => path_starts_with(abs, slot),
+        .None => false,
+    }
+    let file_backup: Option<OverwrittenFileBackup> = .None
+    let symlink_backup: Option<(str, str)> = .None
+
+    if (try std.sys.Fs.lstat(abs)) is .Ok(st) {
+        if !is_symlink_or_reparse(st) && st.kind is .Dir {
+            fail installer_err("cannot replace directory with symlink: $abs")
+        }
+        if protected || (allow_identical && !overwrite) {
+            if st.kind is .Symlink {
+                let existing = std.sys.Fs.read_link(abs) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                if existing == target {
+                    return SymlinkWriteResult {
+                        abs_path: abs,
+                        file_backup: .None,
+                        symlink_backup: .None,
+                        shared: true,
+                    }
+                }
+                fail installer_err("refusing different symlink in shared install slot: $abs")
+            }
+            fail installer_err("refusing symlink over regular file in shared install slot: $abs")
+        }
+        if !overwrite {
+            fail installer_err("destination already exists and overwrite=false: $abs")
+        }
+        if st.kind is .Symlink {
+            let prev_target = std.sys.Fs.read_link(abs) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            std.sys.Fs.remove(abs) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            symlink_backup = .Some((abs.clone(), prev_target))
+        } else if st.kind is .File {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            file_backup = .Some(OverwrittenFileBackup {
+                path: abs.clone(),
+                bytes: std.bytes.Bytes.into_vec(move raw),
+                executable: meta_is_executable(st),
+            })
+            std.sys.Fs.remove(abs) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+        } else {
+            fail installer_err("cannot replace non-regular entry with symlink: $abs")
+        }
+    }
+
+    std.sys.Fs.symlink(target, abs) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    SymlinkWriteResult {
+        abs_path: abs,
+        file_backup: file_backup,
+        symlink_backup: symlink_backup,
+        shared: false,
+    }
+}
+
+priv fn is_shared_metadata(metadata_json: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(metadata_json).view_of())
+    loop {
+        let next = cursor.next_field() catch { std.json.Bad { .. } => return false }
+        let .Some(field) = next else { return false }
+        let key = field.key_str() catch {
+            std.json.Bad { .. } => return false,
+        }
+        if key == "shared" {
+            return field.value.as_bool() catch { std.json.Bad { .. } => false }
+        }
+    }
+    false
+}
+
+priv fn is_shim_metadata(metadata_json: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(metadata_json).view_of())
+    loop {
+        let next = cursor.next_field() catch { std.json.Bad { .. } => return false }
+        let .Some(field) = next else { return false }
+        let key = field.key_str() catch {
+            std.json.Bad { .. } => return false,
+        }
+        if key == "shim" {
+            return field.value.as_bool() catch { std.json.Bad { .. } => false }
+        }
+    }
+    false
+}
+
+priv fn mark_shared_json(base_json: str, shared: bool) -> str {
+    if !shared {
+        return base_json.clone()
+    }
+    let trimmed = base_json.trim()
+    if trimmed == "{}" || trimmed.is_empty() {
+        return "{\"shared\":true}"
+    }
+    if trimmed.ends_with("}") {
+        let inner = trimmed[0..trimmed.len() - 1]
+        return "$inner,\"shared\":true}"
+    }
+    "{\"shared\":true}"
+}
+
+priv fn decode_symlink_target(metadata_json: str) -> Option<str> {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(metadata_json).view_of())
+    loop {
+        let next = cursor.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(field) = next else { return .None }
+        let key = field.key_str() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if key == "target" {
+            return match try field.value.as_str() {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        }
+    }
+    .None
+}
+
+// ----- Pending journal & rollback -----
+
+priv struct PendingJournal {
+    created_dirs: Vec<str>,
+    owned_paths: Set<str>,
+    backups: Vec<OverwrittenFileBackup>,
+    symlink_backups: Vec<(str, str)>,
+    artifacts: Vec<vaelget.core.InstalledArtifact>,
+    seq: i64,
+}
+
+priv fn pending_journal_new() -> PendingJournal {
+    PendingJournal {
+        created_dirs: [],
+        owned_paths: Set.new(),
+        backups: [],
+        symlink_backups: [],
+        artifacts: [],
+        seq: 0,
+    }
+}
+
+priv fn pending_flush_new_dirs(mut j: PendingJournal) {
+    let dirs = std.mem.take<Vec<str>>(mut j.created_dirs)
+    for d in dirs {
+        let _ = j.owned_paths.insert(d.clone())
+        j.seq += 1
+        j.artifacts.push(vaelget.core.InstalledArtifact {
+            seq: j.seq,
+            kind: "dir",
+            path: d.clone(),
+            sha256: .None,
+            metadata_json: "{\"created\":true}",
+        })
+    }
+}
+
+priv fn pending_record_file(
+    mut j: PendingJournal,
+    kind: str,
+    path: str,
+    sha256: str,
+    meta_json: str,
+    backup: Option<OverwrittenFileBackup>,
+) {
+    pending_flush_new_dirs(mut j)
+    if !is_shared_metadata(meta_json) {
+        let _ = j.owned_paths.insert(path.clone())
+    }
+    if backup is .Some(b) {
+        j.backups.push(b.clone())
+    }
+    j.seq += 1
+    j.artifacts.push(vaelget.core.InstalledArtifact {
+        seq: j.seq,
+        kind: kind.clone(),
+        path: path.clone(),
+        sha256: .Some(sha256.clone()),
+        metadata_json: meta_json.clone(),
+    })
+}
+
+priv fn pending_record_symlink(
+    mut j: PendingJournal,
+    path: str,
+    target: str,
+    file_backup: Option<OverwrittenFileBackup>,
+    symlink_backup: Option<(str, str)>,
+    shared: bool,
+) {
+    pending_flush_new_dirs(mut j)
+    let meta = std.json.encode<SymlinkMetaJson>(SymlinkMetaJson {
+        target: target.clone(),
+        shared: shared,
+    })
+    if !shared {
+        let _ = j.owned_paths.insert(path.clone())
+    }
+    if file_backup is .Some(b) {
+        j.backups.push(b.clone())
+    }
+    if symlink_backup is .Some(sb) {
+        j.symlink_backups.push(sb.clone())
+    }
+    j.seq += 1
+    j.artifacts.push(vaelget.core.InstalledArtifact {
+        seq: j.seq,
+        kind: "symlink",
+        path: path.clone(),
+        sha256: .None,
+        metadata_json: meta,
+    })
+}
+
+priv fn pending_record_meta(mut j: PendingJournal, kind: str, path: str, meta_json: str) {
+    pending_flush_new_dirs(mut j)
+    j.seq += 1
+    j.artifacts.push(vaelget.core.InstalledArtifact {
+        seq: j.seq,
+        kind: kind.clone(),
+        path: path.clone(),
+        sha256: .None,
+        metadata_json: meta_json.clone(),
+    })
+}
+
+priv fn pending_rollback(j: PendingJournal) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    rollback_artifacts(j.artifacts.view_of())
+    let restored: Set<str> = Set.new()
+    for backup in j.backups {
+        if restored.insert(backup.path.clone()) {
+            let _ = try atomic_write_bytes(backup.path, backup.bytes.view_of(), backup.executable, true)
+        }
+    }
+    let restored_links: Set<str> = Set.new()
+    for (path, target) in j.symlink_backups {
+        if !restored.contains(path) && restored_links.insert(path.clone()) {
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.symlink(target, path)
+        }
+    }
+    let i = j.created_dirs.len()
+    while i > 0 {
+        i -= 1
+        let d = j.created_dirs[i]
+        ensure_removable_permissions(d)
+        let _ = try std.sys.Fs.remove(d)
+    }
+}
+
+/// Reverts a sequence of recorded [[vaelget.core.InstalledArtifact]] entries in exact
+/// reverse order, skipping shared artifacts and refusing symlink traversal.
+pub fn rollback_artifacts(
+    artifacts: [vaelget.core.InstalledArtifact],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let i = artifacts.len()
+    while i > 0 {
+        i -= 1
+        let art = artifacts[i]
+        if is_shared_metadata(art.metadata_json) {
+            continue
+        }
+        let _ = try revert_artifact(art)
+    }
+}
+
+/// Reverts a single recorded artifact entry. Returns `true` if the artifact was acted upon/removed.
+pub fn revert_artifact(
+    art: vaelget.core.InstalledArtifact,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    match art.kind {
+        "process_kill" => true,
+        "xdg_refresh" => {
+            let rec = std.json.decode<XdgRefreshRecord>(art.metadata_json) catch {
+                e => fail installer_err("invalid xdg_refresh metadata: ${e.format()}"),
+            }
+            replay_xdg_refresh(rec)
+            true
+        },
+        "service_unit" => {
+            let rec = std.json.decode<ServiceUnitRecord>(art.metadata_json) catch {
+                e => fail installer_err("invalid service_unit metadata: ${e.format()}"),
+            }
+            deactivate_service(rec)?
+            true
+        },
+        "reg_value" => {
+            let rec = std.json.decode<RegValueRecord>(art.metadata_json) catch {
+                e => fail installer_err("invalid reg_value metadata: ${e.format()}"),
+            }
+            revert_registry_value(rec)?
+            true
+        },
+        "reg_key" => {
+            let rec = std.json.decode<RegKeyRecord>(art.metadata_json) catch {
+                e => fail installer_err("invalid reg_key metadata: ${e.format()}"),
+            }
+            revert_registry_key(rec)?
+            true
+        },
+        "perm" => {
+            let snap = std.json.decode<PermissionSnapshot>(art.metadata_json) catch {
+                e => fail installer_err("invalid perm metadata: ${e.format()}"),
+            }
+            restore_permission_snapshot(snap)?
+            true
+        },
+        "dir" => {
+            let Ok(st) = (try std.sys.Fs.lstat(art.path)) else { return false }
+            if is_symlink_or_reparse(st) {
+                fail installer_err("refusing symlink directory removal at ${art.path}")
+            }
+            if st.kind is .Dir {
+                ensure_removable_permissions(art.path)
+                if (try std.sys.Fs.remove(art.path)).is_ok() {
+                    return true
+                }
+            }
+            false
+        },
+        "symlink" => {
+            if (try std.path.parent(art.path)) is .Ok(parent) {
+                verify_no_symlinks_path(.None, parent)?
+                ensure_removable_permissions(parent)
+            }
+            let Ok(st) = (try std.sys.Fs.lstat(art.path)) else { return false }
+            if !(st.kind is .Symlink) {
+                fail installer_err("refusing non-symlink removal for symlink artifact at ${art.path}")
+            }
+            std.sys.Fs.remove(art.path) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            true
+        },
+        _ => {
+            if (try std.path.parent(art.path)) is .Ok(parent) {
+                verify_no_symlinks_path(.None, parent)?
+                ensure_removable_permissions(parent)
+            }
+            let Ok(st) = (try std.sys.Fs.lstat(art.path)) else { return false }
+            if is_symlink_or_reparse(st) {
+                fail installer_err("refusing symlink file removal at ${art.path}")
+            }
+            ensure_removable_permissions(art.path)
+            std.sys.Fs.remove(art.path) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            true
+        },
+    }
+}
+
+// ----- Preparation & compilation -----
+
+/// Inspects a [[PackageSource]]'s manifest without executing scripts or modifying roots.
+pub fn inspect_source_manifest(
+    source: PackageSource,
+    options: PrepareOptions,
+) -> vaelget.manifest.VaelManifest needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    match source {
+        .VpkgFile { path } => {
+            if options.expected_sha256 is .Some(expected) {
+                verify_file_sha256(path, expected)?
+            }
+            let info = vaelget.vpkg.inspect_vpkg(path)?
+            info.manifest
+        },
+        .VpkgBytes { bytes, expected_sha256, .. } => {
+            let exp = match expected_sha256 {
+                .Some(e) => Option.Some(e.clone()),
+                .None => options.expected_sha256.clone(),
+            }
+            if exp is .Some(e) {
+                vaelget.core.Checksum.sha256(e)?.verify_bytes(bytes.view_of())?
+            }
+            let info = vaelget.vpkg.inspect_vpkg_bytes(bytes.view_of())?
+            info.manifest
+        },
+        .ManifestFile { path } => {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if options.expected_sha256 is .Some(expected) {
+                vaelget.core.Checksum.sha256(expected)?.verify_bytes(raw.view_of())?
+            }
+            let text = raw.to_str() catch {
+                std.Malformed {} => fail vaelget.core.CoreError.Manifest { message: "manifest $path is not valid UTF-8" },
+            }
+            let fmt = vaelget.manifest.ManifestFormat.from_path(path)?
+            vaelget.manifest.VaelManifest.parse(text, fmt)?
+        },
+        .Manifest { manifest, .. } => {
+            manifest.validate()?
+            manifest.clone()
+        },
+    }
+}
+
+/// Unpacks/fetches `source` into `staging_dir`, evaluates declarative and optional script
+/// actions against `[demands]`, and returns a validated [[CompiledPackage]].
+pub fn prepare_package(
+    source: PackageSource,
+    staging_dir: str,
+    options: PrepareOptions,
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let created: Vec<str> = []
+    ensure_root_dir(staging_dir, mut created)?
+    match source {
+        .VpkgFile { path } => {
+            let empty_keys: Vec<vaelget.core.VerifyingKey> = []
+            let unpacked = vaelget.vpkg.unpack_vpkg(path, staging_dir, options.expected_sha256, empty_keys, .None)?
+            compile_unpacked_vpkg(unpacked, staging_dir, options, "vpkg:$path")?
+        },
+        .VpkgBytes { bytes, expected_sha256, label } => {
+            let exp = match expected_sha256 {
+                .Some(e) => Option.Some(e.clone()),
+                .None => options.expected_sha256.clone(),
+            }
+            let empty_keys: Vec<vaelget.core.VerifyingKey> = []
+            let unpacked = vaelget.vpkg.unpack_vpkg_bytes(bytes.view_of(), staging_dir, exp, empty_keys, .None)?
+            compile_unpacked_vpkg(unpacked, staging_dir, options, label)?
+        },
+        .ManifestFile { path } => {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if options.expected_sha256 is .Some(expected) {
+                vaelget.core.Checksum.sha256(expected)?.verify_bytes(raw.view_of())?
+            }
+            let sha = vaelget.core.sha256_hex(raw.view_of())
+            let text = raw.to_str() catch {
+                std.Malformed {} => fail vaelget.core.CoreError.Manifest { message: "manifest $path is not valid UTF-8" },
+            }
+            let fmt = vaelget.manifest.ManifestFormat.from_path(path)?
+            let manifest = vaelget.manifest.VaelManifest.parse(text, fmt)?
+            let base_dir = std.path.parent(path) catch { NotFound {} => "." }
+            let bin_cand = std.path.join(base_dir, "bin")
+            let files_cand = std.path.join(base_dir, "files")
+            let scripts_cand = std.path.join(base_dir, "scripts")
+            let bin_dir: Option<str> = if is_real_dir(bin_cand) { .Some(bin_cand) } else { .None }
+            let files_dir: Option<str> = if is_real_dir(files_cand) { .Some(files_cand) } else { .None }
+            let scripts_dir: Option<str> = if is_real_dir(scripts_cand) { .Some(scripts_cand) } else { .Some(base_dir.clone()) }
+            compile_from_manifest(
+                manifest,
+                mut sha,
+                bin_dir,
+                files_dir,
+                scripts_dir,
+                .Some(base_dir),
+                "file:$path",
+                staging_dir,
+                options,
+            )?
+        },
+        .Manifest { manifest, bin_dir, files_dir, scripts_dir, source_label } => {
+            manifest.validate()?
+            let raw_toml = manifest.to_toml_string()?
+            let raw_bytes = std.bytes.of_str(raw_toml)
+            if options.expected_sha256 is .Some(expected) {
+                vaelget.core.Checksum.sha256(expected)?.verify_bytes(raw_bytes.view_of())?
+            }
+            let sha = vaelget.core.sha256_hex(raw_bytes.view_of())
+            compile_from_manifest(
+                manifest,
+                mut sha,
+                bin_dir,
+                files_dir,
+                scripts_dir,
+                .None,
+                source_label,
+                staging_dir,
+                options,
+            )?
+        },
+    }
+}
+
+/// Compiles a standalone single binary file directly into a [[CompiledPackage]].
+pub fn prepare_binary(
+    bin: BinaryInstall,
+    staging_dir: str,
+    options: PrepareOptions,
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(bin.path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(st) || !(st.kind is .File) {
+        fail installer_err("binary source ${bin.path} must be a real regular file")
+    }
+    let resolved_name = match bin.bin_name {
+        .Some(n) => vaelget.core.validate_filename(n)?,
+        .None => vaelget.core.validate_filename(path_basename(bin.path))?,
+    }
+    let created: Vec<str> = []
+    ensure_root_dir(staging_dir, mut created)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(bin.path, MAX_CONFINED_FILE_BYTES) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let bin_sha = vaelget.core.sha256_hex(bytes.view_of())
+    let _ = atomic_write_bytes(std.path.join(staging_dir, resolved_name), bytes.view_of(), true, true)?
+
+    let install_spec = vaelget.manifest.InstallSpec {
+        bin: .Some(vaelget.manifest.BinEntry.Path { src: resolved_name }),
+    }
+    let manifest = vaelget.manifest.VaelManifest {
+        schema_version: 1,
+        package: vaelget.manifest.PackageMetadata {
+            id: bin.id.clone(),
+            name: bin.id.as_str(),
+            version: bin.version.clone(),
+            kind: .Package,
+        },
+        demands: vaelget.manifest.ManifestDemands.empty(),
+        dependencies: [],
+        targets: [],
+        sources: [],
+        install: install_spec,
+    }
+    manifest.validate()?
+    let empty_mods: Map<str, Vec<u8>> = Map.new()
+    let empty_files: Vec<str> = []
+    let actions = compile_actions(manifest, .None, empty_mods, empty_files.view_of(), options.scope, options.target)?
+    CompiledPackage {
+        plan: vaelget.manifest.InstallPlan {
+            package_id: bin.id.clone(),
+            version: bin.version.clone(),
+            target: options.target.clone(),
+            scope: options.scope,
+            demands: vaelget.manifest.ManifestDemands.empty(),
+            actions: actions,
+        },
+        manifest: manifest.clone(),
+        source_label: "bin:${bin.path}",
+        manifest_sha256: bin_sha,
+        uninstall_script: .None,
+    }
+}
+
+/// Compiles a dry-run [[CompiledPackage]] inside an ephemeral temp directory.
+pub fn plan_package(
+    source: PackageSource,
+    options: PrepareOptions,
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-plan-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try prepare_package(source, td.path(), options)
+    let _ = try td.close()
+    res?
+}
+
+/// Compiles declarative actions and optional install script into a `[demands]`-validated plan.
+pub fn compile_actions(
+    manifest: vaelget.manifest.VaelManifest,
+    install_script: Option<(str, Vec<u8>)>,
+    script_modules: Map<str, Vec<u8>>,
+    staging_files: [str],
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let empty: Set<str> = Set.new()
+    compile_actions_with_capabilities(manifest, install_script, script_modules, staging_files, scope, target, empty)?
+}
+
+/// Compiles declarative actions and optional install script with explicit privileged script
+/// module grants (`accepted_script_modules`).
+pub fn compile_actions_with_capabilities(
+    manifest: vaelget.manifest.VaelManifest,
+    install_script: Option<(str, Vec<u8>)>,
+    script_modules: Map<str, Vec<u8>>,
+    staging_files: [str],
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+    accepted_script_modules: Set<str>,
+) -> Vec<vaelget.manifest.InstallAction> needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("package_id", manifest.package.id.as_str())
+    vars.insert("version", manifest.package.version.clone())
+    vars.insert("os", target.os.as_str())
+    vars.insert("arch", target.arch.as_str())
+    vars.insert("scope", scope.as_str())
+
+    let actions = vaelget.manifest.compile_declarative_actions_for_target(manifest.install, target, vars)?
+
+    if install_script is .Some((script_rel, script_bytes)) {
+        let ord_vars: std.OrderedMap<str, str> = std.OrderedMap.new()
+        ord_vars.insert("package_id", manifest.package.id.as_str())
+        ord_vars.insert("version", manifest.package.version.clone())
+        ord_vars.insert("os", target.os.as_str())
+        ord_vars.insert("arch", target.arch.as_str())
+        ord_vars.insert("scope", scope.as_str())
+        let ctx = vaelget.script.ScriptContext {
+            package_id: manifest.package.id.as_str(),
+            version: manifest.package.version.clone(),
+            name: manifest.package.name.clone(),
+            os: target.os.as_str(),
+            arch: target.arch.as_str(),
+            scope: scope.as_str(),
+            staging_files: slice_to_vec_str(staging_files),
+            vars: ord_vars,
+        }
+        let caps = vaelget.script.ScriptCapabilities {
+            accepted_modules: accepted_script_modules.clone(),
+        }
+        let out = vaelget.script.run_install_script_with_capabilities(
+            script_rel,
+            script_bytes.view_of(),
+            script_modules,
+            ctx,
+            vaelget.script.ScriptOptions.default(),
+            scope,
+            manifest.demands,
+            caps,
+        )?
+        for a in out.actions {
+            actions.push(a.clone())
+        }
+    }
+
+    for action in actions {
+        vaelget.manifest.validate_action_with_demands(action, scope, manifest.demands)?
+    }
+    actions
+}
+
+priv fn enforce_prepare_policy(
+    manifest: vaelget.manifest.VaelManifest,
+    options: PrepareOptions,
+) fails { vaelget.core.CoreError } {
+    if options.deny_scripts
+        && (manifest.demands.script
+            || manifest.install.script.is_some()
+            || manifest.install.uninstall_script.is_some())
+    {
+        fail installer_err("manifest declares an install/uninstall script, which is blocked by --deny-scripts")
+    }
+    if options.deny_services && (manifest.demands.services || !manifest.install.services.is_empty()) {
+        fail installer_err("manifest declares OS service entries, which are blocked by --deny-services")
+    }
+    if options.deny_scheduled_tasks
+        && (manifest.demands.scheduled_tasks || !manifest.install.scheduled_tasks.is_empty())
+    {
+        fail installer_err("manifest declares scheduled tasks, which are blocked by --deny-scheduled-tasks")
+    }
+    if options.deny_kill_processes
+        && (!manifest.demands.kill_processes.is_empty() || !manifest.install.kill_processes.is_empty())
+    {
+        fail installer_err("manifest declares process termination, which is blocked by --deny-kill-processes")
+    }
+    if !options.features.install_services
+        && (manifest.demands.services || !manifest.install.services.is_empty())
+    {
+        fail installer_err("OS service installation is disabled in configuration/CLI flags")
+    }
+    if !options.features.install_scheduled_tasks
+        && (manifest.demands.scheduled_tasks || !manifest.install.scheduled_tasks.is_empty())
+    {
+        fail installer_err("scheduled task installation is disabled in configuration/CLI flags")
+    }
+    if !options.features.kill_processes
+        && (!manifest.demands.kill_processes.is_empty() || !manifest.install.kill_processes.is_empty())
+    {
+        fail installer_err("process termination is disabled in configuration/CLI flags")
+    }
+    if !options.features.register_file_extensions && !manifest.install.file_extensions.is_empty() {
+        fail installer_err("file extension registration is disabled in configuration/CLI flags")
+    }
+    if !options.features.desktop_shortcuts && !manifest.install.desktop_icons.is_empty() {
+        fail installer_err("desktop shortcuts are disabled in configuration/CLI flags")
+    }
+    if !options.features.menu_entries && !manifest.install.menu_entries.is_empty() {
+        fail installer_err("menu entries are disabled in configuration/CLI flags")
+    }
+}
+
+priv fn compile_unpacked_vpkg(
+    unpacked: vaelget.vpkg.UnpackedVpkg,
+    staging_dir: str,
+    options: PrepareOptions,
+    source_label: str,
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    enforce_prepare_policy(unpacked.manifest, options)?
+    match unpacked.manifest.package.kind {
+        .Meta => fail vaelget.core.CoreError.Manifest {
+            message: "metapackage .vpkg requires a registry resolver to expand [[targets]]",
+        },
+        .External => {
+            let ext_source = unpacked.manifest.resolve_external_source(options.target)?
+            let _ = fetch_and_extract_external_with_hosts(
+                ext_source,
+                staging_dir,
+                options.allow_file_urls,
+                options.allowed_external_hosts.view_of(),
+            )?
+        },
+        .Package => {},
+    }
+    let actions = compile_actions_with_capabilities(
+        unpacked.manifest,
+        unpacked.install_script,
+        unpacked.script_modules,
+        unpacked.staging_files.view_of(),
+        options.scope,
+        options.target,
+        options.accepted_script_modules,
+    )?
+    let uninstall_script = capture_uninstall(unpacked.manifest, options.scope, unpacked.script_modules)?
+    CompiledPackage {
+        plan: vaelget.manifest.InstallPlan {
+            package_id: unpacked.manifest.package.id.clone(),
+            version: unpacked.manifest.package.version.clone(),
+            target: options.target.clone(),
+            scope: options.scope,
+            demands: unpacked.manifest.demands.clone(),
+            actions: actions,
+        },
+        manifest: unpacked.manifest.clone(),
+        source_label: source_label.clone(),
+        manifest_sha256: unpacked.archive_sha256.clone(),
+        uninstall_script: uninstall_script,
+    }
+}
+
+priv fn compile_from_manifest(
+    manifest: vaelget.manifest.VaelManifest,
+    mut manifest_sha256: str,
+    bin_dir: Option<str>,
+    files_dir: Option<str>,
+    scripts_dir: Option<str>,
+    manifest_base_dir: Option<str>,
+    source_label: str,
+    staging_dir: str,
+    options: PrepareOptions,
+) -> CompiledPackage needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    enforce_prepare_policy(manifest, options)?
+    let staging_files: Vec<str> = []
+    match manifest.package.kind {
+        .Meta => fail vaelget.core.CoreError.Manifest {
+            message: "standalone metapackage requires --registry to resolve target packages",
+        },
+        .External => {
+            let ext = manifest.resolve_external_source(options.target)?
+            manifest_sha256 = fetch_and_extract_external_with_hosts(
+                ext,
+                staging_dir,
+                options.allow_file_urls,
+                options.allowed_external_hosts.view_of(),
+            )?
+        },
+        .Package => {
+            if bin_dir is .Some(bdir) {
+                if !is_real_dir(bdir) {
+                    fail archive_err("$bdir must be a real directory")
+                }
+                let bin_dst = std.path.join(staging_dir, "bin")
+                let created: Vec<str> = []
+                ensure_root_dir(bin_dst, mut created)?
+                let rel_bins: Vec<str> = []
+                copy_dir_into_staging(bdir, bin_dst, "", mut rel_bins)?
+                for rel in rel_bins {
+                    staging_files.push("bin/$rel")
+                }
+            }
+            if files_dir is .Some(fdir) {
+                if !is_real_dir(fdir) {
+                    fail archive_err("$fdir must be a real directory")
+                }
+                copy_dir_into_staging(fdir, staging_dir, "", mut staging_files)?
+            }
+        },
+    }
+
+    let script_modules: Map<str, Vec<u8>> = Map.new()
+    if scripts_dir is .Some(sdir) {
+        let same_as_base = match manifest_base_dir {
+            .Some(b) => b == sdir,
+            .None => false,
+        }
+        if !same_as_base && is_real_dir(sdir) {
+            collect_script_modules(sdir, sdir, mut script_modules)?
+        }
+    }
+
+    let script_pair: Option<(str, Vec<u8>)> = match manifest.install.script {
+        .Some(rel) => .Some(load_manifest_script(rel, scripts_dir, manifest_base_dir, mut script_modules)?),
+        .None => .None,
+    }
+    if manifest.install.uninstall_script is .Some(rel) {
+        let _ = load_manifest_script(rel, scripts_dir, manifest_base_dir, mut script_modules)?
+    }
+    let uninstall_script = capture_uninstall(manifest, options.scope, script_modules)?
+
+    let actions = compile_actions_with_capabilities(
+        manifest,
+        script_pair,
+        script_modules,
+        staging_files.view_of(),
+        options.scope,
+        options.target,
+        options.accepted_script_modules,
+    )?
+
+    CompiledPackage {
+        plan: vaelget.manifest.InstallPlan {
+            package_id: manifest.package.id.clone(),
+            version: manifest.package.version.clone(),
+            target: options.target.clone(),
+            scope: options.scope,
+            demands: manifest.demands.clone(),
+            actions: actions,
+        },
+        manifest: manifest.clone(),
+        source_label: source_label.clone(),
+        manifest_sha256: manifest_sha256.clone(),
+        uninstall_script: uninstall_script,
+    }
+}
+
+priv fn capture_uninstall(
+    manifest: vaelget.manifest.VaelManifest,
+    scope: vaelget.core.InstallScope,
+    modules: Map<str, Vec<u8>>,
+) -> Option<vaelget.core.StoredUninstallScript> fails { vaelget.core.CoreError } {
+    let .Some(rel) = manifest.install.uninstall_script else { return .None }
+    let _ = vaelget.core.validate_relative_path(rel)?
+    let normalized = strip_prefix_or_self(rel, "scripts/")
+    let key = "scripts/$normalized"
+    let .Some(bytes) = modules.get_cloned(key) else {
+        fail installer_err("uninstall script \"$rel\" was not found")
+    }
+    let helper_files_json = encode_script_modules_json(modules)
+    let manifest_toml = manifest.to_toml_string()?
+    let script_sha256 = vaelget.core.uninstall_bundle_sha256(
+        normalized,
+        bytes.view_of(),
+        helper_files_json,
+        manifest_toml,
+    )
+    .Some(vaelget.core.StoredUninstallScript {
+        package_id: manifest.package.id.as_str(),
+        scope: scope,
+        script_rel_path: normalized,
+        script_sha256: script_sha256,
+        script_bytes: bytes,
+        helper_files_json: helper_files_json,
+        manifest_toml: manifest_toml,
+    })
+}
+
+priv fn encode_script_modules_json(modules: Map<str, Vec<u8>>) -> str {
+    let b64_map: Map<str, str> = Map.new()
+    for k in modules.keys_view() {
+        if modules.get_view(k) is .Some(v) {
+            b64_map.insert(k.clone(), std.json.encode<Vec<u8>>(v.clone()))
+        }
+    }
+    let out = "{"
+    let first = true
+    for k in modules.keys_view() {
+        if modules.get_view(k) is .Some(v) {
+            if !first {
+                out.push(",")
+            }
+            first = false
+            out.push(std.json.encode<str>(k))
+            out.push(":")
+            out.push(std.json.encode<Vec<u8>>(v.clone()))
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn load_manifest_script(
+    rel: str,
+    scripts_dir: Option<str>,
+    manifest_base_dir: Option<str>,
+    mut script_modules: Map<str, Vec<u8>>,
+) -> (str, Vec<u8>) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_relative_path(rel)?
+    let norm_rel = strip_prefix_or_self(rel, "scripts/")
+    let candidates: Vec<str> = []
+    if manifest_base_dir is .Some(base) {
+        candidates.push(std.path.join(base, rel))
+        candidates.push(std.path.join(std.path.join(base, "scripts"), norm_rel))
+    }
+    if scripts_dir is .Some(sdir) {
+        candidates.push(std.path.join(sdir, norm_rel))
+        candidates.push(std.path.join(sdir, rel))
+    }
+    for candidate in candidates {
+        if (try std.sys.Fs.lstat(candidate)) is .Ok(st) {
+            if is_symlink_or_reparse(st) {
+                fail installer_err("refusing symlink script $candidate")
+            }
+            if st.kind is .File {
+                verify_no_symlinks_path(.None, candidate)?
+                let raw = std.sys.Fs.read_regular_bounded_nofollow(candidate, MAX_CONFINED_FILE_BYTES) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                let bytes = std.bytes.Bytes.into_vec(move raw)
+                let key = "scripts/$norm_rel"
+                if !script_modules.contains(key) {
+                    script_modules.insert(key, bytes.clone())
+                }
+                return (norm_rel, bytes)
+            }
+        }
+    }
+    fail installer_err("declared install.script \"$rel\" was not found")
+}
+
+// ----- High-level transactional install APIs -----
+
+/// Installs a `.vpkg` file or archive into `roots` and records it in `journal`.
+pub fn install_vpkg(
+    vpkg_path: str,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    install_package(PackageSource.VpkgFile { path: vpkg_path.clone() }, roots, mut journal, options, force_overwrite, sandboxed)?
+}
+
+/// Installs a `.vpkg` file into `roots` and commits transactionally to a SQLite [[vaelget.state.StateStore]].
+pub fn install_vpkg_with_store(
+    vpkg_path: str,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    install_package_with_store(PackageSource.VpkgFile { path: vpkg_path.clone() }, roots, mut store, options, force_overwrite, sandboxed)?
+}
+
+/// Installs a standalone manifest file (or in-memory manifest) into `roots` and records it in `journal`.
+pub fn install_manifest(
+    manifest_path: str,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    install_package(PackageSource.ManifestFile { path: manifest_path.clone() }, roots, mut journal, options, force_overwrite, sandboxed)?
+}
+
+/// Installs a standalone manifest file into `roots` and commits to a SQLite [[vaelget.state.StateStore]].
+pub fn install_manifest_with_store(
+    manifest_path: str,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    install_package_with_store(PackageSource.ManifestFile { path: manifest_path.clone() }, roots, mut store, options, force_overwrite, sandboxed)?
+}
+
+/// Installs an external upstream manifest (downloading & verifying checksum before unpacking)
+/// into `roots` and records it in `journal`.
+pub fn install_external(
+    manifest: vaelget.manifest.VaelManifest,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let source = PackageSource.Manifest {
+        manifest: manifest.clone(),
+        bin_dir: .None,
+        files_dir: .None,
+        scripts_dir: .None,
+        source_label: "external:${manifest.package.id.as_str()}",
+    }
+    install_package(source, roots, mut journal, options, force_overwrite, sandboxed)?
+}
+
+/// Installs an external upstream manifest into `roots` and commits to a SQLite [[vaelget.state.StateStore]].
+pub fn install_external_with_store(
+    manifest: vaelget.manifest.VaelManifest,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let source = PackageSource.Manifest {
+        manifest: manifest.clone(),
+        bin_dir: .None,
+        files_dir: .None,
+        scripts_dir: .None,
+        source_label: "external:${manifest.package.id.as_str()}",
+    }
+    install_package_with_store(source, roots, mut store, options, force_overwrite, sandboxed)?
+}
+
+/// Prepares `source` in a temporary staging directory and executes it transactionally
+/// against `roots` and `journal`.
+pub fn install_package(
+    source: PackageSource,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-stage-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_package(source, td.path(), options)?
+        let opts = compiled.install_options_with_features(force_overwrite, sandboxed, options.features)
+        execute_compiled_install(compiled, td.path(), roots, mut journal, opts)?
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Prepares `source` in a temporary staging directory and commits transactionally to `store`.
+pub fn install_package_with_store(
+    source: PackageSource,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-stage-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_package(source, td.path(), options)?
+        let opts = compiled.install_options_with_features(force_overwrite, sandboxed, options.features)
+        execute_compiled_install_with_store(compiled, td.path(), roots, mut store, opts, [], true)?
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Installs a standalone binary file transactionally against `roots` and `journal`.
+pub fn install_binary(
+    bin: BinaryInstall,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    options: PrepareOptions,
+    force_overwrite: bool,
+    sandboxed: bool,
+) -> (CompiledPackage, InstallOutcome) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let td = std.r#test.TempDir.with_prefix("vaelget-bin-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let compiled = prepare_binary(bin, td.path(), options)?
+        let opts = compiled.install_options(force_overwrite, sandboxed)
+        let outcome = execute_plan(compiled.plan, td.path(), roots, mut journal, opts)?
+        (compiled, outcome)
+    }
+    let _ = try td.close()
+    res?
+}
+
+/// Executes an already-compiled package against `MemoryJournal`.
+pub fn execute_compiled_install(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    opts: InstallOptions,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let empty_deps: Vec<vaelget.core.InstalledDependency> = []
+    execute_compiled_install_with_metadata(compiled, staging_dir, roots, mut journal, opts, empty_deps, true)?
+}
+
+/// Executes a compiled package and atomically commits its bundle to `MemoryJournal`.
+pub fn execute_compiled_install_with_metadata(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    opts: InstallOptions,
+    deps: Vec<vaelget.core.InstalledDependency>,
+    explicit: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let manifest_toml = compiled.manifest.to_toml_string()?
+    let existing = if opts.force_overwrite {
+        journal.get_artifacts(compiled.plan.package_id, opts.scope)
+    } else {
+        []
+    }
+    let staged = stage_plan_execution(compiled.plan, staging_dir, roots, opts, existing.view_of())?
+    let pkg_record = vaelget.core.InstalledPackage {
+        id: compiled.plan.package_id.as_str(),
+        scope: opts.scope.as_str(),
+        version: compiled.plan.version.clone(),
+        kind: opts.package_kind.clone(),
+        source: opts.source_label.clone(),
+        manifest_sha256: opts.manifest_sha256.clone(),
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    let bundle = vaelget.core.InstallBundleCommit {
+        package: pkg_record,
+        artifacts: staged.pending.artifacts.clone(),
+        manifest_toml: .Some(manifest_toml),
+        dependencies: deps.clone(),
+        explicit: explicit,
+        uninstall_script: compiled.uninstall_script.clone(),
+    }
+    journal.record_install_bundle(bundle) catch {
+        err => {
+            rollback_staged(staged, opts)
+            fail err
+        },
+    }
+    staged.outcome
+}
+
+/// Executes a compiled package and atomically commits its bundle to a SQLite [[vaelget.state.StateStore]].
+pub fn execute_compiled_install_with_store(
+    compiled: CompiledPackage,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    opts: InstallOptions,
+    deps: Vec<vaelget.core.InstalledDependency>,
+    explicit: bool,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let manifest_toml = compiled.manifest.to_toml_string()?
+    let existing = if opts.force_overwrite {
+        store.get_artifacts(compiled.plan.package_id, opts.scope)?
+    } else {
+        []
+    }
+    let staged = stage_plan_execution(compiled.plan, staging_dir, roots, opts, existing.view_of())?
+    let pkg_record = vaelget.core.InstalledPackage {
+        id: compiled.plan.package_id.as_str(),
+        scope: opts.scope.as_str(),
+        version: compiled.plan.version.clone(),
+        kind: opts.package_kind.clone(),
+        source: opts.source_label.clone(),
+        manifest_sha256: opts.manifest_sha256.clone(),
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    let bundle = vaelget.core.InstallBundleCommit {
+        package: pkg_record,
+        artifacts: staged.pending.artifacts.clone(),
+        manifest_toml: .Some(manifest_toml),
+        dependencies: deps.clone(),
+        explicit: explicit,
+        uninstall_script: compiled.uninstall_script.clone(),
+    }
+    store.record_install_bundle(bundle) catch {
+        err => {
+            rollback_staged(staged, opts)
+            fail err
+        },
+    }
+    staged.outcome
+}
+
+/// Executes `plan` transactionally against `roots` and persists the artifact journal in `MemoryJournal`.
+pub fn execute_plan(
+    plan: vaelget.manifest.InstallPlan,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    mut journal: vaelget.core.MemoryJournal,
+    opts: InstallOptions,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let existing = if opts.force_overwrite {
+        journal.get_artifacts(plan.package_id, opts.scope)
+    } else {
+        []
+    }
+    let staged = stage_plan_execution(plan, staging_dir, roots, opts, existing.view_of())?
+    let pkg_record = vaelget.core.InstalledPackage {
+        id: plan.package_id.as_str(),
+        scope: opts.scope.as_str(),
+        version: plan.version.clone(),
+        kind: opts.package_kind.clone(),
+        source: opts.source_label.clone(),
+        manifest_sha256: opts.manifest_sha256.clone(),
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    journal.record_install(pkg_record, staged.pending.artifacts.clone()) catch {
+        err => {
+            rollback_staged(staged, opts)
+            fail err
+        },
+    }
+    staged.outcome
+}
+
+/// Executes `plan` transactionally against `roots` and persists to a SQLite [[vaelget.state.StateStore]].
+pub fn execute_plan_with_store(
+    plan: vaelget.manifest.InstallPlan,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    mut store: vaelget.state.StateStore,
+    opts: InstallOptions,
+) -> InstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let existing = if opts.force_overwrite {
+        store.get_artifacts(plan.package_id, opts.scope)?
+    } else {
+        []
+    }
+    let staged = stage_plan_execution(plan, staging_dir, roots, opts, existing.view_of())?
+    let pkg_record = vaelget.core.InstalledPackage {
+        id: plan.package_id.as_str(),
+        scope: opts.scope.as_str(),
+        version: plan.version.clone(),
+        kind: opts.package_kind.clone(),
+        source: opts.source_label.clone(),
+        manifest_sha256: opts.manifest_sha256.clone(),
+        installed_at: vaelget.core.now_epoch_string(),
+    }
+    store.record_install(pkg_record, staged.pending.artifacts.clone()) catch {
+        err => {
+            rollback_staged(staged, opts)
+            fail err
+        },
+    }
+    staged.outcome
+}
+
+// ----- Core staged plan execution -----
+
+priv struct StagedExecution {
+    pending: PendingJournal,
+    newly_registered: bool,
+    outcome: InstallOutcome,
+}
+
+priv fn close_opt_tempdir(move holder: Option<std.r#test.TempDir>) needs { std.sys.Fs } {
+    match move holder {
+        .Some(td) => { let _ = try td.close() },
+        .None => (),
+    }
+}
+
+priv fn validate_shared_options(opts: InstallOptions) fails { vaelget.core.CoreError } {
+    let has_dir = opts.shared_slot_dir.is_some()
+    let has_owner = opts.shared_slot_owner.is_some()
+    if has_dir != has_owner {
+        fail installer_err("shared_slot_dir and shared_slot_owner must be set together")
+    }
+    if opts.shared_slot_owner is .Some(o) {
+        if o.is_empty() {
+            fail installer_err("shared_slot_owner must not be empty")
+        }
+    }
+}
+
+priv fn rollback_staged(staged: StagedExecution, opts: InstallOptions) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if staged.newly_registered {
+        if opts.shared_slot_dir is .Some(slot) {
+            if opts.shared_slot_owner is .Some(owner) {
+                let _ = try deregister_slot_owner(slot, owner)
+            }
+        }
+    }
+    pending_rollback(staged.pending)
+}
+
+priv fn stage_plan_execution(
+    plan: vaelget.manifest.InstallPlan,
+    staging_dir: str,
+    roots: vaelget.config.PlatformRoots,
+    opts: InstallOptions,
+    existing_artifacts: [vaelget.core.InstalledArtifact],
+) -> StagedExecution needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    validate_shared_options(opts)?
+    if opts.demands.machine && opts.scope != .Global {
+        fail installer_err("package demands machine (global) scope; rerun with `--scope machine`")
+    }
+    for action in plan.actions {
+        vaelget.manifest.validate_action_with_demands(action, opts.scope, opts.demands)?
+        if opts.scope == .Project {
+            match action {
+                .InstallDesktopIcon { .. }
+                | .InstallMenuEntry { .. }
+                | .RegisterFileExtension { .. }
+                | .InstallService { .. }
+                | .InstallScheduledTask { .. } => {
+                    fail installer_err("project scope confinement forbids host desktop, MIME, and service registrations")
+                },
+                _ => {},
+            }
+        }
+    }
+
+    let (tmp_holder, tmp_dir): (Option<std.r#test.TempDir>, Option<str>) = if opts.demands.tmp {
+        let td = std.r#test.TempDir.with_prefix("vaelget-tmp-") catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        let p = td.path()
+        (Option.Some(move td), Option.Some(p))
+    } else {
+        (Option.None, Option.None)
+    }
+    let effective_roots = match tmp_dir {
+        .Some(p) => roots.with_override(.Tmp, p),
+        .None => roots.clone(),
+    }
+
+    let pending = pending_journal_new()
+    for a in existing_artifacts {
+        let _ = pending.owned_paths.insert(a.path.clone())
+    }
+
+    let apply_res = try apply_actions(plan, staging_dir, tmp_dir, effective_roots, opts, mut pending)
+    if apply_res is .Err(err) {
+        pending_rollback(pending)
+        close_opt_tempdir(move tmp_holder)
+        fail err
+    }
+
+    let newly_registered = false
+    if opts.shared_slot_dir is .Some(slot) {
+        if opts.shared_slot_owner is .Some(owner) {
+            let reg_res = try register_slot_owner(slot, owner)
+            match reg_res {
+                .Ok(added) => newly_registered = added,
+                .Err(err) => {
+                    pending_rollback(pending)
+                    close_opt_tempdir(move tmp_holder)
+                    fail err
+                },
+            }
+        }
+    }
+
+    close_opt_tempdir(move tmp_holder)
+
+    let outcome = InstallOutcome {
+        package_id: plan.package_id.as_str(),
+        version: plan.version.clone(),
+        scope: opts.scope.as_str(),
+        install_dir: opts.shared_slot_dir.clone(),
+        manifest_sha256: opts.manifest_sha256.clone(),
+        source_label: opts.source_label.clone(),
+        artifacts: pending.artifacts.clone(),
+    }
+    StagedExecution {
+        pending: pending,
+        newly_registered: newly_registered,
+        outcome: outcome,
+    }
+}
+
+priv fn apply_actions(
+    plan: vaelget.manifest.InstallPlan,
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    roots: vaelget.config.PlatformRoots,
+    opts: InstallOptions,
+    mut journal: PendingJournal,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let extract_budget = ExtractionBudget.default()
+    let env_lines: Vec<str> = []
+    let env_metadata: Vec<EnvRecordJson> = []
+    let package_slug = plan.package_id.file_slug()
+
+    let protected_slot: Option<str> = .None
+    if opts.shared_slot_dir is .Some(slot) {
+        if opts.shared_slot_owner is .Some(owner) {
+            let owners = read_slot_owners(slot)?
+            for other in owners.items_view() {
+                if other != owner {
+                    protected_slot = .Some(slot.clone())
+                    break
+                }
+            }
+        }
+    }
+
+    for action in plan.actions {
+        match action {
+            .CreateDir { root, path } => {
+                let rel = vaelget.core.validate_relative_path(path)?
+                if root == .Tmp {
+                    let dummy: Vec<str> = []
+                    let _ = ensure_contained_dir(roots.get(.Tmp), rel, mut dummy)?
+                } else {
+                    let _ = ensure_contained_dir(roots.get(root), rel, mut journal.created_dirs)?
+                    pending_flush_new_dirs(mut journal)
+                }
+            },
+            .CopyFile { src, root, dest, executable, overwrite } => {
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?
+                let rel_dest = vaelget.core.validate_relative_path(dest)?
+                let allow_over = overwrite || opts.force_overwrite
+                if root == .Tmp {
+                    let dummy: Vec<str> = []
+                    let abs = resolve_contained_file(roots.get(.Tmp), rel_dest, mut dummy)?
+                    let _ = atomic_write_bytes(abs, bytes.view_of(), executable, allow_over)?
+                } else {
+                    let abs = resolve_contained_file(roots.get(root), rel_dest, mut journal.created_dirs)?
+                    let wr = write_install_bytes(abs, roots.get(root), bytes.view_of(), executable, allow_over, opts.allow_identical_existing, protected_slot)?
+                    pending_record_file(mut journal, "file", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                }
+            },
+            .CopyDir { src, root, dest, overwrite, allow_relative_symlinks } => {
+                let collected = collect_source_dir_with_symlinks(staging_dir, tmp_dir, src, allow_relative_symlinks)?
+                let rel_prefix = if dest == "." { "" } else { vaelget.core.validate_relative_path(dest)? }
+                let allow_over = overwrite || opts.force_overwrite
+                for f in collected.files {
+                    let combined = if rel_prefix.is_empty() { f.rel_path } else { "$rel_prefix/${f.rel_path}" }
+                    if root == .Tmp {
+                        let dummy: Vec<str> = []
+                        let abs = resolve_contained_file(roots.get(.Tmp), combined, mut dummy)?
+                        let _ = atomic_write_bytes(abs, f.bytes.view_of(), f.executable, allow_over)?
+                    } else {
+                        let abs = resolve_contained_file(roots.get(root), combined, mut journal.created_dirs)?
+                        let wr = write_install_bytes(abs, roots.get(root), f.bytes.view_of(), f.executable, allow_over, opts.allow_identical_existing, protected_slot)?
+                        pending_record_file(mut journal, "file", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                    }
+                }
+                for sym in collected.symlinks {
+                    let combined = if rel_prefix.is_empty() { sym.rel_path } else { "$rel_prefix/${sym.rel_path}" }
+                    if root == .Tmp {
+                        write_ephemeral_symlink(roots.get(.Tmp), combined, sym.target, allow_over)?
+                    } else {
+                        let sr = write_install_symlink(roots.get(root), combined, sym.target, allow_over, opts.allow_identical_existing, protected_slot, mut journal.created_dirs)?
+                        pending_record_symlink(mut journal, sr.abs_path, sym.target, sr.file_backup, sr.symlink_backup, sr.shared)
+                    }
+                }
+            },
+            .WriteFile { root, dest, content, executable, overwrite } => {
+                let rel_dest = vaelget.core.validate_relative_path(dest)?
+                let data = std.bytes.of_str(content)
+                let allow_over = overwrite || opts.force_overwrite
+                if root == .Tmp {
+                    let dummy: Vec<str> = []
+                    let abs = resolve_contained_file(roots.get(.Tmp), rel_dest, mut dummy)?
+                    let _ = atomic_write_bytes(abs, data.view_of(), executable, allow_over)?
+                } else {
+                    let abs = resolve_contained_file(roots.get(root), rel_dest, mut journal.created_dirs)?
+                    let wr = write_install_bytes(abs, roots.get(root), data.view_of(), executable, allow_over, opts.allow_identical_existing, protected_slot)?
+                    pending_record_file(mut journal, "file", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                }
+            },
+            .InstallBin { src, name } => {
+                if strip_prefix_opt(src, "app:") is .Some(app_rel) {
+                    install_app_trampoline_bin(app_rel, name, roots, opts, protected_slot, mut journal)?
+                    continue
+                }
+                let (effective_src, bytes) = resolve_bin_source(staging_dir, tmp_dir, src, opts.target_os)?
+                let parsed = vaelget.core.SourceRef.parse(effective_src)?
+                let fallback_rel = match parsed {
+                    .Staging { rel_path } => rel_path,
+                    .Tmp { rel_path } => rel_path,
+                }
+                let bin_name = match name {
+                    .Some(n) => vaelget.core.validate_filename(n)?,
+                    .None => vaelget.core.validate_filename(path_basename(fallback_rel))?,
+                }
+                if opts.target_os == .Windows {
+                    if windows_exec_ext(effective_src) is .Some(ext) {
+                        if windows_exec_ext(bin_name).is_none() {
+                            bin_name = vaelget.core.validate_filename("$bin_name$ext")?
+                        }
+                    }
+                }
+                let bin_root = roots.get(.Bin)
+                let abs = resolve_contained_file(bin_root, bin_name, mut journal.created_dirs)?
+                let wr = write_install_bytes(abs, bin_root, bytes.view_of(), true, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "bin", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                if opts.target_os == .Windows && windows_exec_ext(bin_name).is_none() {
+                    let shim_name = "$bin_name.cmd"
+                    let shim_path = resolve_contained_file(bin_root, shim_name, mut journal.created_dirs)?
+                    let shim_body = "@echo off\r\n\"%~dp0\\$bin_name\" %*\r\n"
+                    let swr = write_install_bytes(shim_path, bin_root, std.bytes.of_str(shim_body).view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                    pending_record_file(mut journal, "bin", shim_path, swr.sha256, mark_shared_json("{\"shim\":true}", swr.shared), swr.backup)
+                }
+            },
+            .InstallFont { src, name } => {
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?
+                let parsed = vaelget.core.SourceRef.parse(src)?
+                let fallback_rel = match parsed {
+                    .Staging { rel_path } => rel_path,
+                    .Tmp { rel_path } => rel_path,
+                }
+                let font_name = match name {
+                    .Some(n) => vaelget.core.validate_filename(n)?,
+                    .None => vaelget.core.validate_filename(path_basename(fallback_rel))?,
+                }
+                let fonts_root = roots.get(.Fonts)
+                let abs = resolve_contained_file(fonts_root, font_name, mut journal.created_dirs)?
+                let wr = write_install_bytes(abs, fonts_root, bytes.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "font", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                if refresh_font_cache(fonts_root, opts.target_os, opts.sandboxed, opts.features.xdg_integration) {
+                    let meta = std.json.encode<XdgRefreshRecord>(XdgRefreshRecord { kind: "fonts", path: fonts_root.clone() })
+                    pending_record_meta(mut journal, "xdg_refresh", fonts_root, meta)
+                }
+            },
+            .InstallIcon { src, name, size } => {
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?
+                let icon_name = vaelget.core.validate_filename(name)?
+                let rel = match size {
+                    .Some(sz) => "${vaelget.core.validate_filename(sz)?}/$icon_name",
+                    .None => icon_name,
+                }
+                let icons_root = roots.get(.Icons)
+                let abs = resolve_contained_file(icons_root, rel, mut journal.created_dirs)?
+                let wr = write_install_bytes(abs, icons_root, bytes.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "icon", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                if refresh_icon_cache(icons_root, opts.target_os, opts.sandboxed, opts.features.xdg_integration) {
+                    let meta = std.json.encode<XdgRefreshRecord>(XdgRefreshRecord { kind: "icons", path: icons_root.clone() })
+                    pending_record_meta(mut journal, "xdg_refresh", icons_root, meta)
+                }
+            },
+            .InstallDesktopIcon { name, exec, icon, comment, categories, terminal } => {
+                if !opts.features.desktop_shortcuts {
+                    fail installer_err("desktop shortcut installation is disabled by configuration/CLI flag")
+                }
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os)
+                let rendered = render_launcher_files_with_exec(
+                    LauncherEntry {
+                        os: opts.target_os,
+                        package_id: package_slug.clone(),
+                        name: name.clone(),
+                        exec: exec.clone(),
+                        icon: icon.clone(),
+                        comment: comment.clone(),
+                        categories: categories.clone(),
+                        terminal: terminal,
+                        mime_types: [],
+                    },
+                    resolved_exec,
+                    true,
+                )
+                let desktop_root = roots.get(.Desktop)
+                for f in rendered {
+                    let rel = vaelget.core.validate_relative_path(f.rel_path)?
+                    let abs = resolve_contained_file(desktop_root, rel, mut journal.created_dirs)?
+                    let wr = write_install_bytes(abs, desktop_root, f.bytes.view_of(), f.executable, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                    if abs.ends_with(".desktop") {
+                        let _ = mark_desktop_shortcut_trusted(abs, opts.target_os, opts.sandboxed, opts.features.xdg_integration)
+                    }
+                    if opts.target_os == .Macos {
+                        let _ = register_macos_launch_services(abs, opts.sandboxed)
+                    }
+                    pending_record_file(mut journal, "desktop", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                }
+            },
+            .InstallMenuEntry { name, exec, icon, comment, categories, terminal, mime_types } => {
+                if !opts.features.menu_entries {
+                    fail installer_err("OS menu entry installation is disabled by configuration/CLI flag")
+                }
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os)
+                let rendered = render_launcher_files_with_exec(
+                    LauncherEntry {
+                        os: opts.target_os,
+                        package_id: package_slug.clone(),
+                        name: name.clone(),
+                        exec: exec.clone(),
+                        icon: icon.clone(),
+                        comment: comment.clone(),
+                        categories: categories.clone(),
+                        terminal: terminal,
+                        mime_types: mime_types.clone(),
+                    },
+                    resolved_exec,
+                    false,
+                )
+                let menu_root = roots.get(.Menu)
+                for f in rendered {
+                    let rel = vaelget.core.validate_relative_path(f.rel_path)?
+                    let abs = resolve_contained_file(menu_root, rel, mut journal.created_dirs)?
+                    let wr = write_install_bytes(abs, menu_root, f.bytes.view_of(), f.executable, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                    if opts.target_os == .Macos {
+                        let _ = register_macos_launch_services(abs, opts.sandboxed)
+                    }
+                    pending_record_file(mut journal, "menu", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+                }
+                if refresh_desktop_database(menu_root, opts.target_os, opts.sandboxed, opts.features.xdg_integration) {
+                    let meta = std.json.encode<XdgRefreshRecord>(XdgRefreshRecord { kind: "desktop_db", path: menu_root.clone() })
+                    pending_record_meta(mut journal, "xdg_refresh", menu_root, meta)
+                }
+            },
+            .RegisterFileExtension { extension, mime_type, app_name, exec, icon, description } => {
+                if !opts.features.register_file_extensions {
+                    fail installer_err("file extension registration is disabled by configuration/CLI flag")
+                }
+                let norm_ext = vaelget.core.validate_extension(extension)?
+                let resolved_exec = resolve_launcher_exec(roots, exec, opts.target_os)
+                let entry = FileExtensionEntry {
+                    os: opts.target_os,
+                    package_id: package_slug.clone(),
+                    extension: norm_ext.clone(),
+                    mime_type: mime_type.clone(),
+                    app_name: app_name.clone(),
+                    exec: exec.clone(),
+                    icon: icon.clone(),
+                    description: description.clone(),
+                }
+                let (rel_name, body) = render_file_extension_with_scope(entry, opts.scope, resolved_exec)
+                let rel = vaelget.core.validate_relative_path(rel_name)?
+                let mime_root = roots.get(.Mime)
+                let abs = resolve_contained_file(mime_root, rel, mut journal.created_dirs)?
+                let meta_base = "{\"extension\":${std.json.encode<str>(norm_ext)},\"mime_type\":${std.json.encode<str>(mime_type)}}"
+                let wr = write_install_bytes(abs, mime_root, body.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "mime", abs, wr.sha256, mark_shared_json(meta_base, wr.shared), wr.backup)
+                if opts.target_os == .Linux || opts.target_os == .Any {
+                    let (handler_rel, handler_body) = render_mime_handler_desktop(entry, resolved_exec)
+                    let menu_root = roots.get(.Menu)
+                    let handler_path = resolve_contained_file(menu_root, handler_rel, mut journal.created_dirs)?
+                    let hwr = write_install_bytes(handler_path, menu_root, handler_body.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                    pending_record_file(mut journal, "menu", handler_path, hwr.sha256, mark_shared_json(meta_base, hwr.shared), hwr.backup)
+                    if refresh_mime_database(mime_root, opts.target_os, opts.sandboxed, opts.features.xdg_integration) {
+                        let meta = std.json.encode<XdgRefreshRecord>(XdgRefreshRecord { kind: "mime_db", path: mime_root.clone() })
+                        pending_record_meta(mut journal, "xdg_refresh", mime_root, meta)
+                    }
+                    if refresh_desktop_database(menu_root, opts.target_os, opts.sandboxed, opts.features.xdg_integration) {
+                        let meta = std.json.encode<XdgRefreshRecord>(XdgRefreshRecord { kind: "desktop_db", path: menu_root.clone() })
+                        pending_record_meta(mut journal, "xdg_refresh", menu_root, meta)
+                    }
+                    let _ = register_xdg_mime_default(handler_rel, mime_type, opts.target_os, opts.sandboxed, opts.features.xdg_integration)
+                }
+            },
+            .ExtractArchive { src, format, root, dest, strip_components, members, sha256, overwrite, allow_relative_symlinks } => {
+                let archive_path = resolve_source_path(staging_dir, tmp_dir, src)?
+                let archive_bytes = read_archive_file_nofollow(archive_path)?
+                if sha256 is .Some(expected) {
+                    vaelget.core.Checksum.sha256(expected)?.verify_bytes(archive_bytes.view_of())?
+                }
+                let ext_opts = ExtractOptions {
+                    strip_components: strip_components,
+                    members: members.clone(),
+                    allow_relative_symlinks: allow_relative_symlinks,
+                    overwrite: overwrite || opts.force_overwrite,
+                }
+                if root == .Tmp {
+                    let tmp_root = roots.get(.Tmp)
+                    let target_dir = if dest == "." {
+                        tmp_root
+                    } else {
+                        let dummy: Vec<str> = []
+                        ensure_contained_dir(tmp_root, vaelget.core.validate_relative_path(dest)?, mut dummy)?
+                    }
+                    extract_archive_bytes_to_dir(archive_bytes.view_of(), format, target_dir, ext_opts, mut extract_budget)?
+                } else {
+                    let prefix = if dest == "." { "" } else { vaelget.core.validate_relative_path(dest)? }
+                    let res = extract_archive_bytes_to_root(
+                        archive_bytes.view_of(),
+                        format,
+                        roots.get(root),
+                        prefix,
+                        ext_opts,
+                        opts.allow_identical_existing,
+                        protected_slot,
+                        mut extract_budget,
+                    )?
+                    for d in res.created_dirs {
+                        journal.created_dirs.push(d.clone())
+                    }
+                    pending_flush_new_dirs(mut journal)
+                    for rec in res.files {
+                        pending_record_file(mut journal, "file", rec.abs_path, rec.sha256, mark_shared_json("{}", rec.shared), rec.backup)
+                    }
+                    for srec in res.symlinks {
+                        pending_record_symlink(mut journal, srec.abs_path, srec.target, srec.file_backup, srec.symlink_backup, srec.shared)
+                    }
+                }
+            },
+            .SetPermissions { root, path, preset, unix_mode, windows_acl, recursive } => {
+                pending_flush_new_dirs(mut journal)
+                let snaps = apply_permissions(
+                    PermissionRequest {
+                        root: root,
+                        root_dir: roots.get(root),
+                        rel_path: path.clone(),
+                        preset: preset,
+                        unix_mode: unix_mode,
+                        windows_acl: windows_acl.clone(),
+                        recursive: recursive,
+                    },
+                    journal.owned_paths,
+                )?
+                for snap in snaps {
+                    let meta = std.json.encode<PermissionSnapshot>(snap)
+                    pending_record_meta(mut journal, "perm", snap.path, meta)
+                }
+            },
+            .InstallService { spec } => {
+                if !opts.features.install_services {
+                    fail installer_err("OS service installation is disabled by configuration/CLI flag")
+                }
+                let rendered = install_service(
+                    ServiceInstallRequest {
+                        package_id: package_slug.clone(),
+                        spec: spec.clone(),
+                        target_os: opts.target_os,
+                        scope: opts.scope,
+                        mode: .Service,
+                        roots: roots.clone(),
+                        sandboxed: opts.sandboxed,
+                        force_overwrite: opts.force_overwrite,
+                    },
+                    mut journal.created_dirs,
+                )?
+                for f in rendered.files {
+                    pending_record_file(mut journal, "service_file", f.abs_path, f.sha256, "{}", f.backup)
+                }
+                let unit_meta = std.json.encode<ServiceUnitRecord>(rendered.unit_record)
+                pending_record_meta(mut journal, "service_unit", rendered.unit_record.unit_id, unit_meta)
+            },
+            .InstallScheduledTask { spec } => {
+                if !opts.features.install_scheduled_tasks {
+                    fail installer_err("scheduled task installation is disabled by configuration/CLI flag")
+                }
+                let rendered = install_service(
+                    ServiceInstallRequest {
+                        package_id: package_slug.clone(),
+                        spec: spec.clone(),
+                        target_os: opts.target_os,
+                        scope: opts.scope,
+                        mode: .ScheduledTask,
+                        roots: roots.clone(),
+                        sandboxed: opts.sandboxed,
+                        force_overwrite: opts.force_overwrite,
+                    },
+                    mut journal.created_dirs,
+                )?
+                for f in rendered.files {
+                    pending_record_file(mut journal, "service_file", f.abs_path, f.sha256, "{}", f.backup)
+                }
+                let unit_meta = std.json.encode<ServiceUnitRecord>(rendered.unit_record)
+                pending_record_meta(mut journal, "service_unit", rendered.unit_record.unit_id, unit_meta)
+            },
+            .KillProcess { name, graceful_timeout_ms, force } => {
+                if !opts.features.kill_processes {
+                    fail installer_err("process termination is disabled by configuration/CLI flag")
+                }
+                let record = kill_matching_processes(name, graceful_timeout_ms, force, opts.target_os, opts.sandboxed)?
+                let meta = std.json.encode<ProcessKillRecord>(record)
+                pending_record_meta(mut journal, "process_kill", record.name, meta)
+            },
+            .SetRegistryValue { hive, subkey, name, value, overwrite } => {
+                let use_live = vaelget.core.TargetOs.current() == .Windows && !opts.sandboxed && opts.target_os == .Windows
+                let applied = apply_registry_value(hive, subkey, name, value, overwrite || opts.force_overwrite, roots.get(.Registry), use_live)?
+                for k in applied.created_keys {
+                    let meta = std.json.encode<RegKeyRecord>(k)
+                    pending_record_meta(mut journal, "reg_key", "${k.hive}\\${k.subkey}", meta)
+                }
+                let v = applied.value_record
+                let v_meta = std.json.encode<RegValueRecord>(v)
+                pending_record_meta(mut journal, "reg_value", "${v.hive}\\${v.subkey}\\${v.name}", v_meta)
+            },
+            .InstallCompletion { src, shell, name } => {
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?
+                let parsed = vaelget.core.SourceRef.parse(src)?
+                let fallback_rel = match parsed {
+                    .Staging { rel_path } => rel_path,
+                    .Tmp { rel_path } => rel_path,
+                }
+                let comp_name = match name {
+                    .Some(n) => vaelget.core.validate_filename(n)?,
+                    .None => vaelget.core.validate_filename(path_basename(fallback_rel))?,
+                }
+                let rel = "${shell.as_str()}/$comp_name"
+                let comp_root = roots.get(.Completions)
+                let abs = resolve_contained_file(comp_root, rel, mut journal.created_dirs)?
+                let meta_base = "{\"shell\":${std.json.encode<str>(shell.as_str())}}"
+                let wr = write_install_bytes(abs, comp_root, bytes.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "completion", abs, wr.sha256, mark_shared_json(meta_base, wr.shared), wr.backup)
+            },
+            .InstallManPage { src, section, name } => {
+                if opts.target_os == .Windows {
+                    continue
+                }
+                let bytes = read_source_file(staging_dir, tmp_dir, src)?
+                let parsed = vaelget.core.SourceRef.parse(src)?
+                let fallback_rel = match parsed {
+                    .Staging { rel_path } => rel_path,
+                    .Tmp { rel_path } => rel_path,
+                }
+                let man_name = match name {
+                    .Some(n) => vaelget.core.validate_filename(n)?,
+                    .None => vaelget.core.validate_filename(path_basename(fallback_rel))?,
+                }
+                let rel = "man$section/$man_name"
+                let man_root = roots.get(.Man)
+                let abs = resolve_contained_file(man_root, rel, mut journal.created_dirs)?
+                let meta_base = "{\"section\":$section}"
+                let wr = write_install_bytes(abs, man_root, bytes.view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+                pending_record_file(mut journal, "man", abs, wr.sha256, mark_shared_json(meta_base, wr.shared), wr.backup)
+            },
+            .SetEnv { key, value, root, rel_path, op } => {
+                let _ = vaelget.core.validate_env_key(key)?
+                match (value, root, rel_path) {
+                    (.Some(raw), .None, .None) => {
+                        let expanded = expand_env_install_tokens(raw, roots)
+                        if expanded.len() > 4096 || str_has_control(expanded) {
+                            fail installer_err("environment value for $key is oversized or contains control characters")
+                        }
+                        if (op == .PrependPath || op == .AppendPath) && expanded.trim().is_empty() {
+                            fail installer_err("env entry for $key must not have an empty value")
+                        }
+                        env_metadata.push(EnvRecordJson {
+                            key: .Some(key.clone()),
+                            value: .Some(expanded.clone()),
+                            op: op.as_str(),
+                        })
+                        if !expanded.contains("{{project_dir}}") {
+                            emit_static_env_line(mut env_lines, key, expanded, op, opts.target_os)
+                        }
+                    },
+                    (.None, .Some(.Safe { root: safe_root }), rel) => {
+                        if !vaelget.core.is_safe_env_root(safe_root) {
+                            fail installer_err("forbidden safe root ${safe_root.as_str()} for env $key")
+                        }
+                        let dir = roots.get(safe_root)
+                        if rel is .Some(r) {
+                            dir = std.path.join(dir, vaelget.core.validate_relative_path(r)?)
+                        }
+                        if dir.len() > 4096 || str_has_control(dir) {
+                            fail installer_err("environment path for $key is oversized or contains control characters")
+                        }
+                        env_metadata.push(EnvRecordJson {
+                            key: .Some(key.clone()),
+                            value: .Some(dir.clone()),
+                            op: op.as_str(),
+                        })
+                        emit_static_env_line(mut env_lines, key, dir, op, opts.target_os)
+                    },
+                    (.None, .Some(.SystemRoot), rel) | (.None, .None, rel) => {
+                        if rel is .Some(r) {
+                            let _ = vaelget.core.validate_relative_path(r)?
+                        }
+                        env_metadata.push(EnvRecordJson {
+                            key: .Some(key.clone()),
+                            root_system: true,
+                            rel_path: rel.clone(),
+                            op: op.as_str(),
+                        })
+                        if opts.target_os != .Windows {
+                            let resolved = vaelget.env.join_target_os_path("/", rel, opts.target_os)?
+                            emit_static_env_line(mut env_lines, key, resolved, op, opts.target_os)
+                        }
+                    },
+                    (.None, .Some(.EnvVar { name: var_name }), rel) => {
+                        let _ = vaelget.core.validate_env_root_var_name(var_name)?
+                        if rel is .Some(r) {
+                            let _ = vaelget.core.validate_relative_path(r)?
+                        }
+                        env_metadata.push(EnvRecordJson {
+                            key: .Some(key.clone()),
+                            root_env: .Some(var_name.clone()),
+                            rel_path: rel.clone(),
+                            op: op.as_str(),
+                        })
+                    },
+                    _ => fail installer_err("invalid SetEnv action for $key: specify value or root/path"),
+                }
+            },
+            .AddToPath { root, rel_path } => {
+                let dir = roots.get(root)
+                if rel_path is .Some(rel) {
+                    dir = std.path.join(dir, vaelget.core.validate_relative_path(rel)?)
+                }
+                if str_has_control(dir) {
+                    fail installer_err("PATH entry contains control characters")
+                }
+                env_metadata.push(EnvRecordJson {
+                    path: .Some(dir.clone()),
+                })
+                if opts.target_os == .Windows {
+                    let esc = dir.replace("'", "''")
+                    env_lines.push("$$env:PATH = '$esc;' + $$env:PATH")
+                } else {
+                    env_lines.push("export PATH=${posix_single_quote(dir)}:\"$$PATH\"")
+                }
+            },
+        }
+    }
+
+    let env_root = roots.get(.Env)
+    if !env_lines.is_empty() {
+        let ext = if opts.target_os == .Windows { "ps1" } else { "sh" }
+        let sep = if opts.target_os == .Windows { "\r\n" } else { "\n" }
+        let header = "# Managed by vaelget; do not edit manually.$sep"
+        let body = "$header${std.text.join(env_lines, sep)}$sep"
+        let filename = "vaelget-${plan.package_id.file_slug()}.$ext"
+        let env_path = resolve_contained_file(env_root, filename, mut journal.created_dirs)?
+        let wr = write_install_bytes(env_path, env_root, std.bytes.of_str(body).view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+        pending_record_file(mut journal, "env", env_path, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+    }
+    if !env_metadata.is_empty() {
+        let meta_path = resolve_contained_file(env_root, "vaelget-${plan.package_id.file_slug()}.json", mut journal.created_dirs)?
+        let encoded = std.json.encode<Vec<EnvRecordJson>>(env_metadata)
+        let wr = write_install_bytes(meta_path, env_root, std.bytes.of_str(encoded).view_of(), false, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+        pending_record_file(mut journal, "env", meta_path, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+    }
+}
+
+priv fn expand_env_install_tokens(raw: str, roots: vaelget.config.PlatformRoots) -> str {
+    raw
+        .replace("{{install_dir}}", roots.install_dir())
+        .replace("{{bin_dir}}", roots.get(.Bin))
+        .replace("{{app_dir}}", roots.get(.App))
+        .replace("{{data_dir}}", roots.get(.Data))
+        .replace("{{config_dir}}", roots.get(.Config))
+        .replace("{{cache_dir}}", roots.get(.Cache))
+}
+
+priv fn emit_static_env_line(
+    mut env_lines: Vec<str>,
+    key: str,
+    val: str,
+    op: vaelget.core.EnvVarOp,
+    target_os: vaelget.core.TargetOs,
+) {
+    if (op == .PrependPath || op == .AppendPath) && val.trim().is_empty() {
+        return
+    }
+    if target_os == .Windows {
+        let esc = val.replace("'", "''")
+        let line = match op {
+            .Set => "$$env:$key = '$esc'",
+            .Default => "if ([string]::IsNullOrEmpty($$env:$key)) { $$env:$key = '$esc' }",
+            .PrependPath => "$$env:$key = if ([string]::IsNullOrEmpty($$env:$key)) { '$esc' } else { '$esc;' + $$env:$key }",
+            .AppendPath => "$$env:$key = if ([string]::IsNullOrEmpty($$env:$key)) { '$esc' } else { $$env:$key + ';$esc' }",
+        }
+        env_lines.push(line)
+    } else {
+        let esc = posix_single_quote(val)
+        let line = match op {
+            .Set => "export $key=$esc",
+            .Default => "if [ -z \"$${$key:-}\" ]; then export $key=$esc; fi",
+            .PrependPath => "export $key=$esc\"$${$key:+:$${$key}}\"",
+            .AppendPath => "export $key=\"$${$key:+$${$key}:}\"$esc",
+        }
+        env_lines.push(line)
+    }
+}
+
+priv fn install_app_trampoline_bin(
+    app_rel: str,
+    name: Option<str>,
+    roots: vaelget.config.PlatformRoots,
+    opts: InstallOptions,
+    protected_slot: Option<str>,
+    mut journal: PendingJournal,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rel_path = vaelget.core.validate_relative_path(app_rel)?
+    let app_root = roots.get(.App)
+    let app_st = std.sys.Fs.lstat(app_root) catch {
+        err => fail installer_err("missing app root $app_root for app:$app_rel: ${std.text.show(err)}"),
+    }
+    if is_symlink_or_reparse(app_st) || !(app_st.kind is .Dir) {
+        fail installer_err("app root $app_root is not a real directory")
+    }
+    let canon_app_root = std.sys.Fs.resolve(app_root) catch {
+        err => fail installer_err("failed to resolve app root $app_root: ${std.text.show(err)}"),
+    }
+    let probes: Vec<str> = []
+    if opts.target_os == .Windows && windows_exec_ext(app_rel).is_none() {
+        probes.push(vaelget.core.validate_relative_path("$app_rel.exe")?)
+        probes.push(vaelget.core.validate_relative_path("$app_rel.cmd")?)
+        probes.push(vaelget.core.validate_relative_path("$app_rel.bat")?)
+    }
+    probes.push(rel_path.clone())
+
+    let target_exe: Option<str> = .None
+    for probe_rel in probes {
+        let candidate = std.path.join(app_root, probe_rel)
+        if (try std.path.parent(candidate)) is .Ok(parent) {
+            if parent != app_root {
+                verify_no_symlinks_path(.Some(app_root.clone()), parent)?
+            }
+        }
+        let Ok(st) = (try std.sys.Fs.lstat(candidate)) else { continue }
+        if st.kind is .Symlink {
+            let link_target = std.sys.Fs.read_link(candidate) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if link_target.starts_with("/") {
+                fail installer_err("refusing non-relative app binary symlink $candidate")
+            }
+            let canon_target = std.sys.Fs.resolve(candidate) catch {
+                err => fail installer_err("broken app binary symlink $candidate: ${std.text.show(err)}"),
+            }
+            if !path_starts_with(canon_target, canon_app_root) || canon_target == canon_app_root {
+                fail installer_err("refusing escaping app binary symlink $candidate")
+            }
+            let target_st = std.sys.Fs.lstat(canon_target) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if !(target_st.kind is .File) {
+                fail installer_err("app binary symlink $candidate does not resolve to a regular file")
+            }
+            target_exe = .Some(candidate)
+            break
+        }
+        if is_symlink_or_reparse(st) {
+            fail installer_err("refusing reparse point at app binary $candidate")
+        }
+        if !(st.kind is .File) {
+            fail installer_err("app binary $candidate is not a regular file")
+        }
+        let canon_target = std.sys.Fs.resolve(candidate) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if !path_starts_with(canon_target, canon_app_root) {
+            fail installer_err("app binary $candidate escapes app root")
+        }
+        target_exe = .Some(candidate)
+        break
+    }
+
+    let .Some(exe_path) = target_exe else {
+        fail installer_err("missing app binary target app:$app_rel")
+    }
+    if str_has_control(exe_path) {
+        fail installer_err("app binary path contains control characters")
+    }
+    if opts.target_os == .Windows && exe_path.contains("\"") {
+        fail installer_err("app binary path contains quotes")
+    }
+    let bin_name = match name {
+        .Some(n) => vaelget.core.validate_filename(n)?,
+        .None => vaelget.core.validate_filename(path_basename(rel_path))?,
+    }
+    let (launcher_name, launcher_body, executable) = if opts.target_os == .Windows {
+        let stem = windows_bin_stem(bin_name)
+        let fname = vaelget.core.validate_filename("$stem.cmd")?
+        let esc = exe_path.replace("%", "%%")
+        (fname, "@echo off\r\n\"$esc\" %*\r\n", false)
+    } else {
+        (bin_name, "#!/bin/sh\nexec ${posix_single_quote(exe_path)} \"$$@\"\n", true)
+    }
+    let bin_root = roots.get(.Bin)
+    let abs = resolve_contained_file(bin_root, launcher_name, mut journal.created_dirs)?
+    let wr = write_install_bytes(abs, bin_root, std.bytes.of_str(launcher_body).view_of(), executable, opts.force_overwrite, opts.allow_identical_existing, protected_slot)?
+    pending_record_file(mut journal, "bin", abs, wr.sha256, mark_shared_json("{}", wr.shared), wr.backup)
+}
+
+priv fn resolve_bin_source(
+    staging_dir: str,
+    tmp_dir: Option<str>,
+    src: str,
+    target_os: vaelget.core.TargetOs,
+) -> (str, Vec<u8>) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let candidates: Vec<str> = [src.clone()]
+    if !src.starts_with("tmp:") && !src.starts_with("bin/") {
+        candidates.push("bin/$src")
+    }
+    if target_os == .Windows && windows_exec_ext(src).is_none() {
+        let exts: Vec<str> = [".exe", ".cmd", ".bat"]
+        for ext in exts {
+            candidates.push("$src$ext")
+            if !src.starts_with("tmp:") && !src.starts_with("bin/") {
+                candidates.push("bin/$src$ext")
+            }
+        }
+    }
+    let first_err: Option<vaelget.core.CoreError> = .None
+    for cand in candidates {
+        match try read_source_file(staging_dir, tmp_dir, cand) {
+            .Ok(bytes) => return (cand.clone(), bytes),
+            .Err(err) => {
+                if first_err.is_none() {
+                    first_err = .Some(err)
+                }
+            },
+        }
+    }
+    match first_err {
+        .Some(err) => fail err,
+        .None => fail installer_err("missing binary source \"$src\""),
+    }
+}
+
+// ----- Verification -----
+
+/// Verifies every recorded file/symlink artifact for `(id, scope)` in `MemoryJournal`.
+pub fn verify_installed_package(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    journal: vaelget.core.MemoryJournal,
+) -> VerifyReport needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if journal.get_installed(id, scope).is_none() {
+        fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
+    }
+    let artifacts = journal.get_artifacts(id, scope)
+    verify_artifact_list(id, scope, artifacts.view_of())?
+}
+
+/// Alias matching the Rust API name `verify_package`.
+pub fn verify_package(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    journal: vaelget.core.MemoryJournal,
+) -> VerifyReport needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    verify_installed_package(id, scope, journal)?
+}
+
+/// Verifies every recorded file/symlink artifact for `(id, scope)` in a SQLite [[vaelget.state.StateStore]].
+pub fn verify_installed_package_with_store(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    mut store: vaelget.state.StateStore,
+) -> VerifyReport needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if store.get_installed(id, scope)?.is_none() {
+        fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
+    }
+    let artifacts = store.get_artifacts(id, scope)?
+    verify_artifact_list(id, scope, artifacts.view_of())?
+}
+
+priv fn verify_artifact_list(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    artifacts: [vaelget.core.InstalledArtifact],
+) -> VerifyReport needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let checked_files: u64 = 0
+    let issues: Vec<VerifyIssue> = []
+    let missing: Vec<str> = []
+    let mismatched: Vec<str> = []
+
+    for art in artifacts {
+        if art.kind == "dir"
+            || art.kind == "perm"
+            || art.kind == "service_unit"
+            || art.kind == "reg_key"
+            || art.kind == "reg_value"
+            || art.kind == "process_kill"
+            || art.kind == "xdg_refresh"
+        {
+            continue
+        }
+        checked_files += 1
+        if art.kind == "symlink" {
+            let Ok(st) = (try std.sys.Fs.lstat(art.path)) else {
+                missing.push(art.path.clone())
+                issues.push(VerifyIssue.Missing { path: art.path.clone() })
+                continue
+            }
+            if !(st.kind is .Symlink) {
+                missing.push(art.path.clone())
+                issues.push(VerifyIssue.Missing { path: art.path.clone() })
+                continue
+            }
+            let expected = decode_symlink_target(art.metadata_json) ?? ""
+            let actual = std.sys.Fs.read_link(art.path) catch { std.sys.IoError { .. } => "<unreadable>" }
+            if expected.is_empty() || actual != expected {
+                mismatched.push(art.path.clone())
+                issues.push(VerifyIssue.SymlinkTargetMismatch {
+                    path: art.path.clone(),
+                    expected: expected,
+                    actual: actual,
+                })
+            }
+            continue
+        }
+        let Ok(st) = (try std.sys.Fs.lstat(art.path)) else {
+            missing.push(art.path.clone())
+            issues.push(VerifyIssue.Missing { path: art.path.clone() })
+            continue
+        }
+        if is_symlink_or_reparse(st) || !(st.kind is .File) {
+            mismatched.push(art.path.clone())
+            issues.push(VerifyIssue.NotRegularFile { path: art.path.clone() })
+            continue
+        }
+        if art.sha256 is .Some(expected) {
+            let csum = vaelget.core.Checksum.sha256(expected)?
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(art.path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let actual = vaelget.core.sha256_hex(raw.view_of())
+            if actual != csum.hex() {
+                mismatched.push(art.path.clone())
+                issues.push(VerifyIssue.ChecksumMismatch {
+                    path: art.path.clone(),
+                    expected: csum.hex(),
+                    actual: actual,
+                })
+            }
+        }
+    }
+
+    VerifyReport {
+        package_id: id.as_str(),
+        scope: scope.as_str(),
+        checked_files: checked_files,
+        issues: issues,
+        missing: missing,
+        mismatched: mismatched,
+    }
+}
+
+// ----- Uninstall -----
+
+/// Uninstalls `(id, scope)` from `MemoryJournal`, replaying recorded artifacts in reverse order.
+pub fn uninstall_package(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    mut journal: vaelget.core.MemoryJournal,
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    uninstall_package_with_options(id, scope, mut journal, UninstallOptions.default())?
+}
+
+/// Uninstalls `(id, scope)` from `MemoryJournal` with explicit [[UninstallOptions]].
+pub fn uninstall_package_with_options(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    mut journal: vaelget.core.MemoryJournal,
+    opts: UninstallOptions,
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if journal.get_installed(id, scope).is_none() {
+        fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
+    }
+    let uninstall_rec = journal.get_uninstall_script(id, scope)
+    let installed_manifest = journal.get_installed_manifest(id, scope)
+    run_uninstall_script_if_present(id, scope, uninstall_rec, installed_manifest, opts)?
+    let artifacts = journal.get_artifacts(id, scope)
+    let (slot_dir, last_owner, removed) = cleanup_uninstalled_artifacts(artifacts.view_of(), opts)?
+    journal.remove_installed(id, scope)
+    UninstallOutcome {
+        package_id: id.as_str(),
+        scope: scope.as_str(),
+        removed_artifacts: removed,
+        removed_slot: slot_dir.is_some() && last_owner,
+    }
+}
+
+/// Uninstalls `(id, scope)` from a SQLite [[vaelget.state.StateStore]].
+pub fn uninstall_package_with_store(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    mut store: vaelget.state.StateStore,
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    uninstall_package_with_options_and_store(id, scope, mut store, UninstallOptions.default())?
+}
+
+/// Uninstalls `(id, scope)` from a SQLite [[vaelget.state.StateStore]] with explicit [[UninstallOptions]].
+pub fn uninstall_package_with_options_and_store(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    mut store: vaelget.state.StateStore,
+    opts: UninstallOptions,
+) -> UninstallOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if store.get_installed(id, scope)?.is_none() {
+        fail installer_err("package ${id.as_str()} (${scope.as_str()}) is not installed")
+    }
+    let uninstall_rec = store.get_uninstall_script(id, scope)?
+    let installed_manifest = store.get_installed_manifest(id, scope)?
+    run_uninstall_script_if_present(id, scope, uninstall_rec, installed_manifest, opts)?
+    let artifacts = store.get_artifacts(id, scope)?
+    let (slot_dir, last_owner, removed) = cleanup_uninstalled_artifacts(artifacts.view_of(), opts)?
+    store.remove_installed(id, scope) catch {
+        err => {
+            if slot_dir is .Some(slot) {
+                if opts.shared_slot_owner is .Some(owner) {
+                    let _ = try register_slot_owner(slot, owner)
+                }
+            }
+            fail err
+        },
+    }
+    UninstallOutcome {
+        package_id: id.as_str(),
+        scope: scope.as_str(),
+        removed_artifacts: removed,
+        removed_slot: slot_dir.is_some() && last_owner,
+    }
+}
+
+priv fn run_uninstall_script_if_present(
+    id: vaelget.core.PackageId,
+    scope: vaelget.core.InstallScope,
+    uninstall_rec: Option<vaelget.core.StoredUninstallScript>,
+    installed_manifest: Option<vaelget.core.StoredManifest>,
+    opts: UninstallOptions,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let .Some(rec) = uninstall_rec else { return }
+    let actual = vaelget.core.uninstall_bundle_sha256(
+        rec.script_rel_path,
+        rec.script_bytes.view_of(),
+        rec.helper_files_json,
+        rec.manifest_toml,
+    )
+    if actual != rec.script_sha256 {
+        fail vaelget.core.CoreError.ChecksumMismatch {
+            expected: rec.script_sha256.clone(),
+            actual: actual,
+        }
+    }
+    if installed_manifest is .Some(inst) {
+        if inst.manifest_toml != rec.manifest_toml {
+            fail vaelget.core.CoreError.ChecksumMismatch {
+                expected: vaelget.core.sha256_hex(std.bytes.of_str(inst.manifest_toml).view_of()),
+                actual: vaelget.core.sha256_hex(std.bytes.of_str(rec.manifest_toml).view_of()),
+            }
+        }
+    }
+    if opts.deny_scripts {
+        fail installer_err("uninstall script is blocked by policy")
+    }
+    let manifest = vaelget.manifest.VaelManifest.parse(rec.manifest_toml, .Toml)?
+    if opts.sandboxed
+        && !vaelget.manifest.privileged_script_modules(manifest.demands.script_modules.view_of()).is_empty()
+    {
+        fail installer_err("privileged host script modules are forbidden in sandbox mode")
+    }
+    let modules_b64 = std.json.decode<Map<str, Vec<u8>>>(rec.helper_files_json) catch {
+        e => fail installer_err("invalid uninstall script helpers: ${e.format()}"),
+    }
+    let context = vaelget.script.ScriptContext {
+        package_id: id.as_str(),
+        version: manifest.package.version.clone(),
+        name: manifest.package.name.clone(),
+        os: opts.target_os.as_str(),
+        arch: opts.target_arch.as_str(),
+        scope: scope.as_str(),
+        staging_files: [],
+        vars: std.OrderedMap.new(),
+    }
+    let caps = vaelget.script.ScriptCapabilities {
+        accepted_modules: opts.accepted_script_modules.clone(),
+    }
+    let output = vaelget.script.run_uninstall_script_with_capabilities(
+        rec.script_rel_path,
+        rec.script_bytes.view_of(),
+        modules_b64,
+        context,
+        vaelget.script.ScriptOptions.default(),
+        scope,
+        manifest.demands,
+        caps,
+    )?
+    for action in output.actions {
+        match action {
+            .KillProcess { name, graceful_timeout_ms, force } if opts.features.kill_processes => {
+                let _ = kill_matching_processes(name, graceful_timeout_ms, force, opts.target_os, opts.sandboxed)?
+            },
+            _ => fail installer_err("unsupported uninstall script action"),
+        }
+    }
+}
+
+priv fn cleanup_uninstalled_artifacts(
+    artifacts: [vaelget.core.InstalledArtifact],
+    opts: UninstallOptions,
+) -> (Option<str>, bool, u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { vaelget.core.CoreError } {
+    let slot_dir: Option<str> = if opts.shared_slot_owner.is_some() {
+        find_slot_dir_from_artifacts(artifacts)
+    } else {
+        .None
+    }
+    let last_owner = match (slot_dir, opts.shared_slot_owner) {
+        (.Some(slot), .Some(owner)) => deregister_slot_owner(slot, owner)?,
+        _ => true,
+    }
+    let removed: u64 = 0
+    let i = artifacts.len()
+    let cleanup_res: Result<(), vaelget.core.CoreError> = try {
+        while i > 0 {
+            i -= 1
+            let art = artifacts[i]
+            if !last_owner {
+                if slot_dir is .Some(slot) {
+                    if path_starts_with(art.path, slot) {
+                        continue
+                    }
+                }
+            }
+            let final_art = if is_shared_metadata(art.metadata_json) {
+                vaelget.core.InstalledArtifact {
+                    seq: art.seq,
+                    kind: art.kind.clone(),
+                    path: art.path.clone(),
+                    sha256: art.sha256.clone(),
+                    metadata_json: "{}",
+                }
+            } else {
+                art.clone()
+            }
+            if revert_artifact(final_art)? {
+                removed += 1
+            }
+        }
+        if last_owner {
+            if slot_dir is .Some(slot) {
+                remove_empty_directory_tree(slot, 0)?
+                if (try std.path.parent(slot)) is .Ok(pkg_dir) {
+                    remove_package_dir_nonrecursive(pkg_dir)
+                }
+            }
+        }
+    }
+    if cleanup_res is .Err(err) {
+        if slot_dir is .Some(slot) {
+            if opts.shared_slot_owner is .Some(owner) {
+                let comp = try register_slot_owner(slot, owner)
+                if comp is .Err(comp_err) {
+                    fail vaelget.core.CoreError.CompensationFailed {
+                        source: err.display(),
+                        compensation: comp_err.display(),
+                    }
+                }
+            }
+        }
+        fail err
+    }
+    (slot_dir, last_owner, removed)
+}
+
+// ----- Directory cleanup & utility helpers -----
+
+pub fn remove_package_dir_nonrecursive(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+pub fn remove_empty_directory_tree(
+    path: str,
+    depth: u64,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if depth > 64 {
+        return
+    }
+    let Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
+    if is_symlink_or_reparse(st) || !(st.kind is .Dir) {
+        return
+    }
+    let entries = std.sys.Fs.list(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        let Ok(cst) = (try std.sys.Fs.lstat(child)) else { continue }
+        if cst.kind is .Dir && !is_symlink_or_reparse(cst) {
+            remove_empty_directory_tree(child, depth + 1)?
+        }
+    }
+    ensure_removable_permissions(path)
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn windows_bin_stem(bin_name: str) -> str {
+    let lower = ascii_lower(bin_name)
+    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        bin_name[0..bin_name.len() - 4].clone()
+    } else {
+        bin_name.clone()
+    }
+}
+
+priv fn windows_exec_ext(s: str) -> Option<str> {
+    let lower = ascii_lower(s)
+    if lower.ends_with(".exe") {
+        .Some(".exe")
+    } else if lower.ends_with(".cmd") {
+        .Some(".cmd")
+    } else if lower.ends_with(".bat") {
+        .Some(".bat")
+    } else {
+        .None
+    }
+}
+
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => !is_symlink_or_reparse(st) && st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn path_starts_with(path: str, prefix: str) -> bool {
+    let norm_p = vaelget.env.normalize_lexical(path)
+    let norm_pre = vaelget.env.normalize_lexical(prefix)
+    if norm_p == norm_pre {
+        return true
+    }
+    let with_sep = if norm_pre.ends_with("/") { norm_pre } else { "$norm_pre/" }
+    norm_p.starts_with(with_sep)
+}
+
+priv fn copy_dir_into_staging(
+    src_root: str,
+    dst_root: str,
+    rel: str,
+    mut recorded: Vec<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let cur = if rel.is_empty() { src_root.clone() } else { std.path.join(src_root, rel) }
+    let entries = std.sys.Fs.list(cur) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let next_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let src_path = std.path.join(src_root, next_rel)
+        let st = std.sys.Fs.lstat(src_path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if is_symlink_or_reparse(st) {
+            fail archive_err("refusing symlink in package files dir: $src_path")
+        }
+        if st.kind is .Dir {
+            let created: Vec<str> = []
+            let _ = ensure_contained_dir(dst_root, next_rel, mut created)?
+            copy_dir_into_staging(src_root, dst_root, next_rel, mut recorded)?
+        } else if st.kind is .File {
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(src_path, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let dummy: Vec<str> = []
+            let dst = resolve_contained_file(dst_root, next_rel, mut dummy)?
+            let _ = atomic_write_bytes(dst, raw.view_of(), meta_is_executable(st), true)?
+            recorded.push(next_rel)
+        }
+    }
+}
+
+priv fn collect_script_modules(
+    root: str,
+    dir: str,
+    mut out: Map<str, Vec<u8>>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let dir_st = std.sys.Fs.lstat(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if is_symlink_or_reparse(dir_st) || !(dir_st.kind is .Dir) {
+        fail archive_err("refusing non-directory/symlink in scripts dir: $dir")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    for entry in entries {
+        let p = std.path.join(dir, entry.name)
+        let st = std.sys.Fs.lstat(p) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if is_symlink_or_reparse(st) {
+            fail archive_err("refusing symlink in scripts dir: $p")
+        }
+        if st.kind is .Dir {
+            collect_script_modules(root, p, mut out)?
+        } else if st.kind is .File {
+            let rel = std.path.relative(root, p)
+            let norm = vaelget.core.validate_relative_path(rel.replace("\\", "/"))?
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(p, MAX_CONFINED_FILE_BYTES) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            out.insert("scripts/$norm", std.bytes.Bytes.into_vec(move raw))
+        }
+    }
+}

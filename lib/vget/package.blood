@@ -1,0 +1,16 @@
+/// Default `vget` CLI binary backed by statically linked AWS-LC (`tls.awslc`).
+Package {
+    name: "vaelget.vget"
+    version: "0.0.0-alpha.0"
+    entry: "vaelget.vget.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "vaelget.vget_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "vaelget.script_vsh", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "vaelshell.engine", source: .Git { url: "https://github.com/vaelworks/vaelshell.git", rev: "0be51c4ccb13d2072c2ff11737ad485e4449e56f", path: "pkg/engine" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "neotales.os", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.7", path: "lib/os/elevated" }, allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+    ]
+    ffi: Ffi {}
+}

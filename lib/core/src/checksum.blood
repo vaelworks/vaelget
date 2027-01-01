@@ -1,0 +1,149 @@
+namespace vaelget.core;
+
+/// Supported cryptographic checksum algorithms.
+@derive(Eq, Show)
+pub enum Checksum {
+    /// 64-character lowercase SHA-256 hex digest.
+    Sha256 { hex: str },
+    /// 64-character lowercase BLAKE3 hex digest.
+    Blake3 { hex: str },
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Validates a 64-character hexadecimal digest string and normalizes to lowercase.
+pub fn normalize_hex_64(input: str, label: str) -> str fails { CoreError } {
+    let trimmed = input.trim()
+    if trimmed.len() != 64 {
+        fail CoreError.InvalidPath {
+            message: "invalid $label digest: expected 64 hex characters",
+        }
+    }
+    for i in 0..trimmed.len() {
+        if !is_ascii_hexdigit(trimmed.byte(i)) {
+            fail CoreError.InvalidPath {
+                message: "invalid $label digest: expected 64 hex characters",
+            }
+        }
+    }
+    ascii_lower_str(trimmed)
+}
+
+/// Computes lowercase SHA-256 hex for `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Computes lowercase BLAKE3 hex for `bytes`.
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Incremental streaming SHA-256 hasher producing lowercase hex digests.
+pub struct Sha256Hasher {
+    inner: std.crypto.Sha256,
+}
+
+/// Creates a new streaming SHA-256 hasher.
+pub fn Sha256Hasher.new() -> Sha256Hasher {
+    Sha256Hasher { inner: std.crypto.Sha256.new() }
+}
+
+/// Feeds `data` into the digest state.
+pub fn Sha256Hasher.update(mut h: Sha256Hasher, data: [u8]) {
+    if !h.inner.is_wiped() {
+        h.inner.update(data)
+    }
+}
+
+/// Finalizes the digest and returns the 64-character lowercase hex string.
+pub fn Sha256Hasher.finalize_hex(mut h: Sha256Hasher) -> str {
+    if h.inner.is_wiped() {
+        return "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+    let digest = h.inner.finish()
+    std.enc.hex_32(digest)
+}
+
+/// Validates and constructs a SHA-256 checksum from hex text.
+pub fn Checksum.sha256(hex: str) -> Checksum fails { CoreError } {
+    let normalized = normalize_hex_64(hex, "sha256")?
+    Checksum.Sha256 { hex: normalized }
+}
+
+/// Validates and constructs a BLAKE3 checksum from hex text.
+pub fn Checksum.blake3(hex: str) -> Checksum fails { CoreError } {
+    let normalized = normalize_hex_64(hex, "blake3")?
+    Checksum.Blake3 { hex: normalized }
+}
+
+/// Parses `<algo>:<hex>` or raw 64-hex (defaults to SHA-256).
+pub fn Checksum.parse(input: str) -> Checksum fails { CoreError } {
+    let pos = input.find(":") catch {
+        NotFound {} => return Checksum.sha256(input)?,
+    }
+    let algo = ascii_lower_str(input[0..pos].trim())
+    let hex = input[pos + 1..input.len()]
+    if algo == "sha256" {
+        Checksum.sha256(hex)?
+    } else if algo == "blake3" {
+        Checksum.blake3(hex)?
+    } else {
+        fail CoreError.InvalidIdentity { message: "unsupported checksum algorithm" }
+    }
+}
+
+/// Returns the expected lowercase hex string.
+pub fn Checksum.hex(c: Checksum) -> str {
+    match c {
+        .Sha256 { hex } => hex.clone(),
+        .Blake3 { hex } => hex.clone(),
+    }
+}
+
+/// Formats as `<algo>:<hex>`.
+pub fn Checksum.to_str(c: Checksum) -> str {
+    match c {
+        .Sha256 { hex } => "sha256:$hex",
+        .Blake3 { hex } => "blake3:$hex",
+    }
+}
+
+/// Verifies in-memory bytes against this checksum.
+pub fn Checksum.verify_bytes(c: Checksum, bytes: [u8]) fails { CoreError } {
+    let actual = match c {
+        .Sha256 { .. } => sha256_hex(bytes),
+        .Blake3 { .. } => blake3_hex(bytes),
+    }
+    let expected = c.hex()
+    if actual != expected {
+        fail CoreError.ChecksumMismatch { expected: expected, actual: actual }
+    }
+}
+
+/// Reads and verifies a file against this checksum.
+pub fn Checksum.verify_file(c: Checksum, path: str) needs { std.sys.Fs } fails { CoreError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => fail io_error(err),
+    }
+    c.verify_bytes(bytes.view_of())?
+}

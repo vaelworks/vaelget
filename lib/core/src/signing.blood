@@ -1,0 +1,421 @@
+namespace vaelget.core;
+
+priv const PACKAGE_DOMAIN_V1: str = "vaelget-ed25519-v1"
+priv const FEED_DOMAIN_V1: str = "vaelget-feed-ed25519-v1"
+priv const PEM_BEGIN: str = "-----BEGIN VAELGET ED25519 PRIVATE KEY-----"
+priv const PEM_END: str = "-----END VAELGET ED25519 PRIVATE KEY-----"
+
+priv fn sig_err(message: str) -> CoreError {
+    CoreError.Archive { message: message.clone() }
+}
+
+priv fn domain_message(domain: str, hash: str) -> str {
+    "$domain\n$hash"
+}
+
+priv fn file_sha256_nofollow(path: str) -> str needs { std.sys.Fs } fails { CoreError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail io_error(err),
+    }
+    if st.kind != .File {
+        fail sig_err("expected a regular non-symlink file")
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        err => fail io_error(err),
+    }
+    sha256_hex(bytes.view_of())
+}
+
+/// Versioned detached signature, encoded as JSON by callers.
+@derive(Eq, Show, std.Json)
+pub struct SignatureEnvelope {
+    pub schema_version: u32,
+    pub algorithm: str,
+    pub key_id: str,
+    pub sha256: str,
+    pub signature: str,
+}
+
+/// Multi-signature container envelope for feed signatures (`schema_version = 2`).
+@derive(Eq, Show, std.Json)
+pub struct SignatureBundle {
+    pub schema_version: u32,
+    pub signatures: Vec<SignatureEnvelope>,
+}
+
+/// Detached feed signature file (`feed.json.sig`), accepting either a version-2
+/// `SignatureBundle` or a single legacy `SignatureEnvelope`.
+@derive(Eq, Show)
+pub enum FeedSignatureFile {
+    Bundle { bundle: SignatureBundle },
+    Single { envelope: SignatureEnvelope },
+}
+
+/// Wraps a single envelope as `FeedSignatureFile.Single`.
+pub fn FeedSignatureFile.from_single(envelope: SignatureEnvelope) -> FeedSignatureFile {
+    FeedSignatureFile.Single { envelope: envelope.clone() }
+}
+
+/// Wraps one or more envelopes as a v2 `FeedSignatureFile.Bundle`.
+pub fn FeedSignatureFile.from_bundle(signatures: Vec<SignatureEnvelope>) -> FeedSignatureFile {
+    FeedSignatureFile.Bundle {
+        bundle: SignatureBundle { schema_version: 2, signatures: signatures.clone() },
+    }
+}
+
+/// Validates container framing and returns the contained signature envelopes.
+pub fn FeedSignatureFile.envelopes(f: FeedSignatureFile) -> Vec<SignatureEnvelope> fails { CoreError } {
+    match f {
+        .Bundle { bundle } => {
+            if bundle.schema_version != 2 || bundle.signatures.is_empty() {
+                fail sig_err("invalid feed signature bundle")
+            }
+            bundle.signatures.clone()
+        },
+        .Single { envelope } => [envelope.clone()],
+    }
+}
+
+/// Decodes a `FeedSignatureFile` from JSON text (supports both v2 bundle and v1 single envelope).
+pub fn FeedSignatureFile.from_json(raw: str) -> FeedSignatureFile fails { CoreError } {
+    if (try std.json.decode<SignatureBundle>(raw)) is .Ok(bundle) {
+        if bundle.schema_version == 2 && !bundle.signatures.is_empty() {
+            return FeedSignatureFile.Bundle { bundle: bundle }
+        }
+    }
+    let env = std.json.decode<SignatureEnvelope>(raw) catch {
+        _ => fail sig_err("invalid feed signature JSON"),
+    }
+    FeedSignatureFile.Single { envelope: env }
+}
+
+/// Encodes a `FeedSignatureFile` to JSON text.
+pub fn FeedSignatureFile.to_json(f: FeedSignatureFile) -> str {
+    match f {
+        .Bundle { bundle } => std.json.encode(bundle),
+        .Single { envelope } => std.json.encode(envelope),
+    }
+}
+
+/// An Ed25519 public verification key.
+@derive(Eq, Show)
+pub struct VerifyingKey {
+    pub bytes: [u8; 32],
+}
+
+/// Parses a prefixed (`vaelget-ed25519:...`) or bare base64 public key.
+pub fn VerifyingKey.parse(raw: str) -> VerifyingKey fails { CoreError } {
+    let trimmed = raw.trim()
+    let b64 = match strip_prefix_str(trimmed, "vaelget-ed25519:") {
+        .Some(rest) => rest,
+        .None => trimmed,
+    }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+        std.Malformed {} => fail sig_err("invalid public key encoding"),
+    }
+    if decoded.len() != 32 {
+        fail sig_err("public key must be 32 bytes")
+    }
+    let arr: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        arr[i] = decoded[i]
+    }
+    VerifyingKey { bytes: arr }
+}
+
+/// Returns the canonical prefixed base64 encoding.
+pub fn VerifyingKey.to_encoded(k: VerifyingKey) -> str {
+    let v = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        v.push(k.bytes[i])
+    }
+    let b64 = std.enc.base64_str(v.view_of(), .Standard)
+    "vaelget-ed25519:$b64"
+}
+
+/// Returns the first 16 lowercase hex digits of the SHA-256 key digest.
+pub fn VerifyingKey.key_id(k: VerifyingKey) -> str {
+    let v = Vec.with_capacity<u8>(32)
+    for i in 0..32 {
+        v.push(k.bytes[i])
+    }
+    let full = sha256_hex(v.view_of())
+    full[0..16].clone()
+}
+
+priv fn verify_hash_with_domain(
+    k: VerifyingKey,
+    domain: str,
+    hash: str,
+    envelope: SignatureEnvelope,
+) fails { CoreError } {
+    if envelope.schema_version != 1
+        || envelope.algorithm != "ed25519"
+        || envelope.key_id != k.key_id()
+        || envelope.sha256 != hash
+    {
+        fail sig_err("signature envelope does not match payload or key")
+    }
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(envelope.signature).view_of(), .Standard) catch {
+        std.Malformed {} => fail sig_err("invalid signature encoding"),
+    }
+    let msg = domain_message(domain, hash)
+    let msg_bytes = std.bytes.of_str(msg)
+    match std.crypto.ed25519_verify_bytes(k.bytes, msg_bytes.view_of(), sig.view_of()) {
+        .Valid => {},
+        .Invalid => fail sig_err("invalid Ed25519 signature"),
+    }
+}
+
+/// Verifies the payload and envelope against this key.
+pub fn VerifyingKey.verify_bytes(k: VerifyingKey, payload: [u8], envelope: SignatureEnvelope) fails { CoreError } {
+    verify_hash_with_domain(k, PACKAGE_DOMAIN_V1, sha256_hex(payload), envelope)?
+}
+
+/// Verifies a feed descriptor payload against this key (`vaelget-feed-ed25519-v1`).
+pub fn VerifyingKey.verify_feed_bytes(k: VerifyingKey, payload: [u8], envelope: SignatureEnvelope) fails { CoreError } {
+    verify_hash_with_domain(k, FEED_DOMAIN_V1, sha256_hex(payload), envelope)?
+}
+
+/// Reads and verifies a regular, non-symlink payload file.
+pub fn VerifyingKey.verify_file(k: VerifyingKey, path: str, envelope: SignatureEnvelope) needs { std.sys.Fs } fails { CoreError } {
+    let hash = file_sha256_nofollow(path)?
+    verify_hash_with_domain(k, PACKAGE_DOMAIN_V1, hash, envelope)?
+}
+
+/// Ed25519 signing key pair backed by its 32-byte seed.
+pub struct SigningKeyPair {
+    priv seed: [u8; 32],
+}
+
+/// Generates a fresh cryptographically random key pair.
+pub fn SigningKeyPair.generate() -> SigningKeyPair needs { std.sys.Random } fails { CoreError } {
+    let seed = std.crypto.ed25519_keygen() catch {
+        _ => fail sig_err("key generation failed"),
+    }
+    SigningKeyPair { seed: seed }
+}
+
+/// Constructs a signing key pair from a raw 32-byte Ed25519 seed.
+pub fn SigningKeyPair.from_seed(seed: [u8; 32]) -> SigningKeyPair {
+    SigningKeyPair { seed: seed }
+}
+
+priv fn pkcs8_v1_prefix() -> [u8; 16] {
+    [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+        0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ]
+}
+
+/// Parses the Vaelget PEM encoding of a PKCS#8 Ed25519 private key (v1 48B or v2 83B).
+pub fn SigningKeyPair.from_pkcs8_pem(pem: str) -> SigningKeyPair fails { CoreError } {
+    let trimmed = pem.trim()
+    let after_begin = match strip_prefix_str(trimmed, PEM_BEGIN) {
+        .Some(s) => s,
+        .None => fail sig_err("invalid private key PEM"),
+    }
+    let body = match strip_suffix_str(after_begin, PEM_END) {
+        .Some(s) => s,
+        .None => fail sig_err("invalid private key PEM"),
+    }
+    let cleaned = std.bytes.Bytes.with_capacity(body.len())
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if !is_ascii_ws(b) {
+            cleaned.push_byte(b)
+        }
+    }
+    let der = std.enc.base64_decode_vec(cleaned.view_of(), .Standard) catch {
+        std.Malformed {} => fail sig_err("invalid private key base64"),
+    }
+    let seed: [u8; 32] = [0; 32]
+    let pfx = pkcs8_v1_prefix()
+    if der.len() == 48 {
+        for i in 0..16 {
+            if der[i] != pfx[i] {
+                fail sig_err("invalid Ed25519 private key")
+            }
+        }
+        for i in 0..32 {
+            seed[i] = der[16 + i]
+        }
+        return SigningKeyPair { seed: seed }
+    }
+    if der.len() == 83 && der[0] == 0x30 && der[14] == 0x04 && der[15] == 0x20 {
+        for i in 0..32 {
+            seed[i] = der[16 + i]
+        }
+        return SigningKeyPair { seed: seed }
+    }
+    if der.len() == 32 {
+        for i in 0..32 {
+            seed[i] = der[i]
+        }
+        return SigningKeyPair { seed: seed }
+    }
+    fail sig_err("invalid Ed25519 private key")
+}
+
+/// Encodes the private key as Vaelget PKCS#8 v1 PEM text.
+pub fn SigningKeyPair.to_pkcs8_pem(kp: SigningKeyPair) -> str {
+    let der = Vec.with_capacity<u8>(48)
+    let pfx = pkcs8_v1_prefix()
+    for i in 0..16 {
+        der.push(pfx[i])
+    }
+    for i in 0..32 {
+        der.push(kp.seed[i])
+    }
+    let b64 = std.enc.base64_str(der.view_of(), .Standard)
+    "$PEM_BEGIN\n$b64\n$PEM_END\n"
+}
+
+/// Creates a new private key file (fails if already exists); sets mode `0600` on Unix
+/// before writing key bytes so the file is never group- or world-readable.
+pub fn SigningKeyPair.write_private_key_file(kp: SigningKeyPair, path: str) needs { std.sys.Fs } fails { CoreError } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                err => fail io_error(err),
+            }
+        }
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        err => {
+            if err.kind == .Exists {
+                fail sig_err("private key file already exists")
+            }
+            fail io_error(err)
+        },
+    }
+    if TargetOs.current() != .Windows && std.sys.Fs.native_fd(fd) is .Some(_) {
+        let mode_res = try std.sys.set_file_mode(fd, 0o600u32)
+        if mode_res is .Err(err) {
+            let _ = try std.sys.Fs.close(move fd)
+            fail io_error(err)
+        }
+    }
+    let pem = kp.to_pkcs8_pem()
+    let bytes = std.bytes.of_str(pem)
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let written_res = try std.sys.write_at_non_append_fd(fd, offset, bytes.view_of()[offset..bytes.len()])
+        match written_res {
+            .Ok(n) => {
+                if n == 0 {
+                    let _ = try std.sys.Fs.close(move fd)
+                    fail sig_err("short write while saving private key file")
+                }
+                offset += n
+            },
+            .Err(err) => {
+                let _ = try std.sys.Fs.close(move fd)
+                fail io_error(err)
+            },
+        }
+    }
+    std.sys.Fs.close(move fd) catch {
+        err => fail io_error(err),
+    }
+}
+
+/// Reads a non-symlink private key file of at most 16 KiB.
+/// On Unix host filesystems, fails closed if group or other permission bits (`0o077`) are set.
+pub fn SigningKeyPair.read_private_key_file(path: str) -> SigningKeyPair needs { std.sys.Fs } fails { CoreError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => fail io_error(err),
+    }
+    if st.kind != .File || st.len > 16384 {
+        fail sig_err("invalid private key file")
+    }
+    if TargetOs.current() != .Windows && st.mode != 0u16 && (st.mode.to_u32() & 0o077u32) != 0u32 {
+        fail sig_err("private key file must not be accessible by group or others")
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail sig_err("invalid private key file"),
+    }
+    if text.len() > 16384 {
+        fail sig_err("private key file too large")
+    }
+    SigningKeyPair.from_pkcs8_pem(text)?
+}
+
+/// Returns the corresponding public key.
+pub fn SigningKeyPair.public_key(kp: SigningKeyPair) -> VerifyingKey {
+    VerifyingKey { bytes: std.crypto.ed25519_public(kp.seed) }
+}
+
+priv fn sign_hash_with_domain(kp: SigningKeyPair, domain: str, hash: str) -> SignatureEnvelope {
+    let msg = domain_message(domain, hash)
+    let msg_bytes = std.bytes.of_str(msg)
+    let sig_arr = std.crypto.ed25519_sign_bytes(kp.seed, msg_bytes.view_of())
+    let sig_vec = Vec.with_capacity<u8>(64)
+    for i in 0..64 {
+        sig_vec.push(sig_arr[i])
+    }
+    SignatureEnvelope {
+        schema_version: 1,
+        algorithm: "ed25519",
+        key_id: kp.public_key().key_id(),
+        sha256: hash.clone(),
+        signature: std.enc.base64_str(sig_vec.view_of(), .Standard),
+    }
+}
+
+/// Signs bytes using the domain-separated SHA-256 digest.
+pub fn SigningKeyPair.sign_bytes(kp: SigningKeyPair, payload: [u8]) -> SignatureEnvelope {
+    sign_hash_with_domain(kp, PACKAGE_DOMAIN_V1, sha256_hex(payload))
+}
+
+/// Signs a feed descriptor payload using the feed-specific signing domain.
+pub fn SigningKeyPair.sign_feed_bytes(kp: SigningKeyPair, payload: [u8]) -> SignatureEnvelope {
+    sign_hash_with_domain(kp, FEED_DOMAIN_V1, sha256_hex(payload))
+}
+
+/// Reads and signs a regular, non-symlink file.
+pub fn SigningKeyPair.sign_file(kp: SigningKeyPair, path: str) -> SignatureEnvelope needs { std.sys.Fs } fails { CoreError } {
+    let hash = file_sha256_nofollow(path)?
+    sign_hash_with_domain(kp, PACKAGE_DOMAIN_V1, hash)
+}
+
+/// Verifies a file against a matching trusted key, failing closed.
+pub fn verify_envelope_against_keys(
+    payload_path: str,
+    envelope: SignatureEnvelope,
+    keys: Vec<VerifyingKey>,
+) -> VerifyingKey needs { std.sys.Fs } fails { CoreError } {
+    for key in keys {
+        if key.key_id() == envelope.key_id {
+            if (try key.verify_file(payload_path, envelope)) is .Ok(_) {
+                return key.clone()
+            }
+        }
+    }
+    fail sig_err("no trusted key verified the signature")
+}
+
+/// Verifies exact feed descriptor bytes against a detached `FeedSignatureFile` and trusted keys.
+pub fn verify_feed_signatures(
+    payload: [u8],
+    sig_file: FeedSignatureFile,
+    keys: Vec<VerifyingKey>,
+) -> VerifyingKey fails { CoreError } {
+    let envelopes = sig_file.envelopes()?
+    if keys.is_empty() || envelopes.is_empty() {
+        fail sig_err("no trusted feed key verified the feed signature")
+    }
+    for envelope in envelopes {
+        if envelope.algorithm != "ed25519" {
+            continue
+        }
+        for key in keys {
+            if key.key_id() == envelope.key_id {
+                if (try key.verify_feed_bytes(payload, envelope)) is .Ok(_) {
+                    return key.clone()
+                }
+            }
+        }
+    }
+    fail sig_err("no trusted feed key verified the feed signature")
+}

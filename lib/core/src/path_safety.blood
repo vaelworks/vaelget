@@ -1,0 +1,422 @@
+namespace vaelget.core;
+
+priv const MAX_RELATIVE_PATH_BYTES: u64 = 512
+priv const MAX_COMPONENT_BYTES: u64 = 128
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn strip_suffix_str(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) && s.len() >= suffix.len() {
+        .Some(s[0..s.len() - suffix.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_prefix_str(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn str_has_control(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_has_ws_or_control(s: str) -> bool {
+    for c in s.chars() {
+        if c <= 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `name` (or its stem before `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`) is a
+/// sensitive OS/auth/shell/package-manager executable name that packages must not shadow.
+pub fn is_reserved_system_binary(name: str) -> bool {
+    let lower = to_ascii_lower(name.trim())
+    let stem = lower.clone()
+    let exts: Vec<str> = [".exe", ".cmd", ".bat", ".com", ".ps1"]
+    for ext in exts {
+        if strip_suffix_str(lower, ext) is .Some(stripped) {
+            stem = stripped
+            break
+        }
+    }
+    match stem {
+        "sudo" | "su" | "doas" | "pkexec" | "sudoedit"
+        | "ssh" | "sshd" | "scp" | "sftp" | "gpg" | "gpg2"
+        | "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh"
+        | "cmd" | "powershell" | "pwsh" | "passwd" | "login"
+        | "mount" | "umount" | "chmod" | "chown" | "rm" | "mv" | "cp" | "dd"
+        | "vget" | "vpm" => true,
+        _ => false,
+    }
+}
+
+/// Returns true if `name` (or its stem before `.`) is a Windows reserved device name.
+pub fn is_windows_reserved_device(name: str) -> bool {
+    let stem = match try name.find(".") {
+        .Ok(pos) => name[0..pos].clone(),
+        .Err(_) => name.clone(),
+    }
+    match to_ascii_lower(stem) {
+        "con" | "prn" | "aux" | "nul"
+        | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+        | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9" => true,
+        _ => false,
+    }
+}
+
+/// Returns true if `ext` (normalized with leading `.`) is a dangerous Windows/script executable extension.
+pub fn is_dangerous_file_extension(ext: str) -> bool {
+    let norm = to_ascii_lower(ext.trim())
+    let dotted = if norm.starts_with(".") { norm } else { ".$norm" }
+    match dotted {
+        ".exe" | ".bat" | ".cmd" | ".com" | ".msi" | ".msp"
+        | ".ps1" | ".psm1" | ".psd1" | ".vbs" | ".vbe"
+        | ".js" | ".jse" | ".wsf" | ".wsh" | ".lnk" | ".scr"
+        | ".pif" | ".dll" | ".cpl" | ".reg" | ".hta" | ".inf" | ".sct" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_segment(segment: str, allow_leading_dash: bool) fails { CoreError } {
+    if segment.is_empty()
+        || segment.len() > MAX_COMPONENT_BYTES
+        || segment == "."
+        || segment == ".."
+        || (!allow_leading_dash && segment.starts_with("-"))
+        || segment.ends_with(".")
+        || segment.ends_with(" ")
+    {
+        fail CoreError.InvalidPath { message: "unsafe path segment: \"$segment\"" }
+    }
+    for c in segment.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f)
+            || c == '<' || c == '>' || c == ':' || c == '"'
+            || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        {
+            fail CoreError.InvalidPath { message: "unsafe path segment: \"$segment\"" }
+        }
+    }
+    if is_windows_reserved_device(segment) {
+        fail CoreError.InvalidPath { message: "reserved device name in segment: \"$segment\"" }
+    }
+}
+
+/// Validates a relative path across POSIX and Windows safety rules.
+/// Returns the normalized forward-slash relative path string.
+pub fn validate_relative_path(raw: str) -> str fails { CoreError } {
+    if raw.is_empty() || raw.len() > MAX_RELATIVE_PATH_BYTES {
+        fail CoreError.InvalidPath { message: "relative path length out of bounds: \"$raw\"" }
+    }
+    if raw.starts_with("/") || raw.ends_with("/") || raw.contains("\\") || raw.contains(":") {
+        fail CoreError.InvalidPath {
+            message: "relative path contains forbidden separator or drive prefix: \"$raw\"",
+        }
+    }
+    if str_has_control(raw) {
+        fail CoreError.InvalidPath { message: "relative path contains control character" }
+    }
+    let segments = raw.split("/")
+    if segments.is_empty() {
+        fail CoreError.InvalidPath { message: "empty relative path" }
+    }
+    let idx: u64 = 0
+    for seg in segments {
+        validate_segment(seg, idx > 0)?
+        idx += 1
+    }
+    raw.clone()
+}
+
+/// Validates a single safe filename (no `/` or path separators).
+pub fn validate_filename(raw: str) -> str fails { CoreError } {
+    if raw.contains("/") || raw.contains("\\") || raw.contains(":") {
+        fail CoreError.InvalidPath {
+            message: "filename must not contain path separators: \"$raw\"",
+        }
+    }
+    validate_segment(raw, false)?
+    raw.clone()
+}
+
+/// Validates a file extension such as `.vhello` or `vhello` and normalizes it with a leading dot.
+pub fn validate_extension(raw: str) -> str fails { CoreError } {
+    let trimmed_outer = raw.trim()
+    let trimmed = match strip_prefix_str(trimmed_outer, ".") {
+        .Some(rest) => rest,
+        .None => trimmed_outer,
+    }
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        fail CoreError.InvalidPath { message: "invalid file extension: \"$raw\"" }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '+' {
+            fail CoreError.InvalidPath { message: "invalid file extension: \"$raw\"" }
+        }
+    }
+    let lower = to_ascii_lower(trimmed)
+    ".$lower"
+}
+
+priv fn is_mime_token(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '+' {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a MIME type string (e.g. `application/x-vaelget-hello`).
+pub fn validate_mime_type(raw: str) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    let pos = trimmed.find("/") catch {
+        NotFound {} => fail CoreError.InvalidPath {
+            message: "invalid MIME type (missing '/'): \"$raw\"",
+        },
+    }
+    let top = trimmed[0..pos]
+    let sub = trimmed[pos + 1..trimmed.len()]
+    if top.is_empty()
+        || sub.is_empty()
+        || sub.contains("/")
+        || trimmed.len() > 128
+        || !is_mime_token(top)
+        || !is_mime_token(sub)
+    {
+        fail CoreError.InvalidPath { message: "invalid MIME type: \"$raw\"" }
+    }
+    to_ascii_lower(trimmed)
+}
+
+/// Validates a single-line human-readable label.
+pub fn validate_safe_label(raw: str, field: str, max_len: u64) -> str fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > max_len || str_has_control(trimmed) {
+        fail CoreError.InvalidPath {
+            message: "invalid $field: empty, oversized, or contains control characters",
+        }
+    }
+    trimmed
+}
+
+/// Validates an executable reference used in desktop entries, menu entries,
+/// file associations, and OS services.
+pub fn validate_exec_ref(raw: str) -> str fails { CoreError } {
+    if raw.is_empty() || raw.len() > 256 || str_has_ws_or_control(raw) {
+        fail CoreError.InvalidPath {
+            message: "unsafe executable reference \"$raw\": shell metacharacters, quotes, and whitespace are forbidden",
+        }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' || b == '\'' || b == '&' || b == '|' || b == ';' || b == '$'
+            || b == '`' || b == '%' || b == '^' || b == '<' || b == '>' || b == '(' || b == ')'
+        {
+            fail CoreError.InvalidPath {
+                message: "unsafe executable reference \"$raw\": shell metacharacters, quotes, and whitespace are forbidden",
+            }
+        }
+    }
+    if strip_prefix_str(raw, "bin:") is .Some(bin_name) {
+        let _ = validate_filename(bin_name)?
+        if is_reserved_system_binary(bin_name) {
+            fail CoreError.InvalidPath {
+                message: "refusing reserved system executable reference \"$raw\"",
+            }
+        }
+        return raw.clone()
+    }
+    if strip_prefix_str(raw, "app:") is .Some(app_rel) {
+        let _ = validate_relative_path(app_rel)?
+        return raw.clone()
+    }
+    let _ = validate_filename(raw)?
+    if is_reserved_system_binary(raw) {
+        fail CoreError.InvalidPath {
+            message: "refusing reserved system executable reference \"$raw\"",
+        }
+    }
+    raw.clone()
+}
+
+/// Validates a service sub-name (`[a-z0-9][a-z0-9_-]*`, max 48 bytes).
+pub fn validate_service_name(raw: str) -> str fails { CoreError } {
+    if raw.is_empty() || raw.len() > 48 {
+        fail CoreError.InvalidPath {
+            message: "invalid service name \"$raw\": expected [a-z0-9][a-z0-9_-]* (max 48 chars)",
+        }
+    }
+    let first = raw.byte(0)
+    if !is_ascii_lower(first) && !is_ascii_digit(first) {
+        fail CoreError.InvalidPath {
+            message: "invalid service name \"$raw\": expected [a-z0-9][a-z0-9_-]* (max 48 chars)",
+        }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_lower(b) && !is_ascii_digit(b) && b != '-' && b != '_' {
+            fail CoreError.InvalidPath {
+                message: "invalid service name \"$raw\": expected [a-z0-9][a-z0-9_-]* (max 48 chars)",
+            }
+        }
+    }
+    raw.clone()
+}
+
+priv fn is_blocked_env_key(key: str) -> bool {
+    if key.starts_with("LD_") || key.starts_with("DYLD_") {
+        return true
+    }
+    match key {
+        "PATH" | "IFS" | "BASH_ENV" | "ENV" | "COMSPEC" | "PATHEXT"
+        | "PROMPT_COMMAND" | "ZDOTDIR" | "SHELLOPTS" | "PS4"
+        | "NODE_OPTIONS" | "PYTHONSTARTUP" | "PERL5OPT" | "RUBYOPT"
+        | "GIT_SSH_COMMAND" | "GIT_EXEC_PATH" => true,
+        _ => false,
+    }
+}
+
+/// Validates a service environment variable key, rejecting linker/shell-hijacking variables.
+pub fn validate_env_key(raw: str) -> str fails { CoreError } {
+    if raw.is_empty() || raw.len() > 64 {
+        fail CoreError.InvalidPath { message: "invalid environment variable name \"$raw\"" }
+    }
+    let first = raw.byte(0)
+    if !is_ascii_upper(first) && first != '_' {
+        fail CoreError.InvalidPath { message: "invalid environment variable name \"$raw\"" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !is_ascii_upper(b) && !is_ascii_digit(b) && b != '_' {
+            fail CoreError.InvalidPath { message: "invalid environment variable name \"$raw\"" }
+        }
+    }
+    if is_blocked_env_key(raw) {
+        fail CoreError.InvalidPath {
+            message: "forbidden security-sensitive environment variable \"$raw\"",
+        }
+    }
+    raw.clone()
+}
+
+/// Validates a Windows Registry subkey path against traversal and persistence blocklists.
+pub fn validate_registry_subkey(raw: str) -> str fails { CoreError } {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with("\\")
+        || raw.ends_with("\\")
+        || raw.contains("/")
+        || str_has_control(raw)
+    {
+        fail CoreError.InvalidPath { message: "invalid Windows registry subkey: \"$raw\"" }
+    }
+    let segments = raw.split("\\")
+    for seg in segments {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail CoreError.InvalidPath { message: "unsafe segment in registry subkey: \"$raw\"" }
+        }
+    }
+    let lower = to_ascii_lower(raw)
+    if !lower.starts_with("software\\") || segments.len() < 2 {
+        fail CoreError.InvalidPath {
+            message: "registry subkey must live under Software\\<Vendor>: \"$raw\"",
+        }
+    }
+    let second = to_ascii_lower(segments[1])
+    match second {
+        "microsoft" | "policies" | "classes" | "clients"
+        | "registeredapplications" | "wow6432node" => {
+            fail CoreError.InvalidPath {
+                message: "registry subkey \"$raw\" targets a protected Windows system/persistence namespace",
+            }
+        },
+        _ => {},
+    }
+    if lower.contains("\\currentversion\\run")
+        || lower.contains("\\image file execution options")
+        || lower.contains("\\command processor")
+        || lower.contains("\\winlogon")
+    {
+        fail CoreError.InvalidPath {
+            message: "registry subkey \"$raw\" matches blocked persistence pattern",
+        }
+    }
+    raw.clone()
+}
+
+priv fn is_critical_system_process(stem: str) -> bool {
+    match stem {
+        "init" | "systemd" | "launchd" | "kernel_task" | "sshd" | "login"
+        | "dbus-daemon" | "csrss" | "lsass" | "smss" | "wininit" | "winlogon"
+        | "services" | "svchost" | "explorer" | "system" | "ntoskrnl" | "dwm" => true,
+        _ => false,
+    }
+}
+
+/// Validates a target process image name for safe pre-install/uninstall termination.
+pub fn validate_process_name(raw: str) -> str fails { CoreError } {
+    if raw.contains("*") || raw.contains("?") {
+        fail CoreError.InvalidPath {
+            message: "invalid process name \"$raw\": wildcards are forbidden",
+        }
+    }
+    let validated = validate_filename(raw)?
+    let lower = to_ascii_lower(validated)
+    let stem = match strip_suffix_str(lower, ".exe") {
+        .Some(s) => s,
+        .None => lower,
+    }
+    if is_critical_system_process(stem) {
+        fail CoreError.InvalidPath {
+            message: "refusing to target critical OS system process \"$raw\"",
+        }
+    }
+    validated
+}

@@ -1,0 +1,1470 @@
+namespace vaelget.vpkg;
+
+/// Maximum uncompressed size of a single entry inside a `.vpkg` archive (256 MiB).
+pub const MAX_VPKG_FILE_BYTES: u64 = 268_435_456
+/// Maximum total uncompressed payload size across all entries in a `.vpkg` archive (1 GiB).
+pub const MAX_VPKG_TOTAL_BYTES: u64 = 1_073_741_824
+/// Maximum number of tar entries allowed inside a `.vpkg` archive.
+pub const MAX_VPKG_ENTRIES: u64 = 8_192
+/// Maximum allowed decompression expansion ratio beyond `RATIO_FLOOR_BYTES`.
+pub const MAX_VPKG_DECOMPRESSION_RATIO: u64 = 100
+/// Maximum size of a `vpkg.toml` or `vpkg.json` entry inside a `.vpkg` archive (1 MiB).
+pub const MAX_MANIFEST_ENTRY_BYTES: u64 = 1_048_576
+/// Maximum size of a `CHECKSUMS.sha256` entry inside a `.vpkg` archive (2 MiB).
+pub const MAX_CHECKSUMS_ENTRY_BYTES: u64 = 2_097_152
+
+priv const RATIO_FLOOR_BYTES: u64 = 16_777_216
+priv const TAR_OVERHEAD_ALLOWANCE_BYTES: u64 = 16_777_216
+priv const ZSTD_STEP_CAP_BYTES: u64 = 65_536
+priv const ZSTD_MAX_WINDOW_BYTES: u64 = 8_388_608
+priv const MAX_SIGNATURE_FILE_BYTES: u64 = 65_536
+priv const DEFAULT_ZSTD_LEVEL: i32 = 3
+priv const MODE_FILE: u32 = 0o644
+priv const MODE_EXEC: u32 = 0o755
+priv const EXEC_BIT_MASK: u16 = 0o111u16
+
+/// Metadata returned after packing a `.vpkg` archive.
+@derive(Eq, Show)
+pub struct VpkgMetadata {
+    pub id: vaelget.core.PackageId,
+    pub version: str,
+    pub sha256: str,
+    pub archive_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Summary returned when inspecting a `.vpkg` archive without extracting it.
+@derive(Eq, Show)
+pub struct VpkgInspection {
+    pub manifest: vaelget.manifest.VaelManifest,
+    pub archive_sha256: str,
+    pub checksums: Map<str, str>,
+    pub entries: Vec<str>,
+}
+
+/// Returns `true` if the `.vpkg` contains no embedded `bin/` or `files/` payload entries.
+pub fn VpkgInspection.is_manifest_only(info: VpkgInspection) -> bool {
+    for entry in info.entries {
+        if entry.starts_with("bin/") || entry.starts_with("files/") {
+            return false
+        }
+    }
+    true
+}
+
+/// Verified unpacked `.vpkg` contents in a staging directory.
+pub struct UnpackedVpkg {
+    pub manifest: vaelget.manifest.VaelManifest,
+    pub archive_sha256: str,
+    pub manifest_toml: str,
+    pub bin_files: Vec<str>,
+    pub staging_files: Vec<str>,
+    pub install_script: Option<(str, Vec<u8>)>,
+    pub script_modules: Map<str, Vec<u8>>,
+}
+
+/// Returns `true` if no embedded `bin/` or `files/` payload entries were unpacked.
+pub fn UnpackedVpkg.is_manifest_only(u: UnpackedVpkg) -> bool {
+    u.bin_files.is_empty() && u.staging_files.is_empty()
+}
+
+priv struct BuilderEntry {
+    data: Vec<u8>,
+    executable: bool,
+}
+
+/// Programmatic, deterministic builder for `.vpkg` archives.
+///
+/// Assembles full embedded packages (`kind = "package"`) and manifest-only packages
+/// (`kind = "external"` or `kind = "meta"`) in memory or from directories without
+/// temporary staging.
+pub struct VpkgBuilder {
+    priv manifest: vaelget.manifest.VaelManifest,
+    priv manifest_toml: str,
+    priv entries: Map<str, BuilderEntry>,
+    priv compression_level: i32,
+}
+
+/// Starts building a `.vpkg` archive from a validated `VaelManifest`.
+pub fn VpkgBuilder.new(manifest: vaelget.manifest.VaelManifest) -> VpkgBuilder fails { vaelget.core.CoreError } {
+    let manifest_toml = manifest.to_toml_string()?
+    let entries: Map<str, BuilderEntry> = Map.new()
+    entries.insert(
+        "vpkg.toml",
+        BuilderEntry { data: std.bytes.of_str(manifest_toml), executable: false },
+    )
+    VpkgBuilder {
+        manifest: manifest.clone(),
+        manifest_toml: manifest_toml,
+        entries: entries,
+        compression_level: DEFAULT_ZSTD_LEVEL,
+    }
+}
+
+/// Starts building a `.vpkg` archive from raw TOML manifest text, preserving
+/// its exact bytes in `vpkg.toml` for reproducible builds.
+pub fn VpkgBuilder.from_toml(manifest_toml: str) -> VpkgBuilder fails { vaelget.core.CoreError } {
+    if manifest_toml.len() > MAX_MANIFEST_ENTRY_BYTES {
+        fail archive_err("manifest exceeds maximum size limit")
+    }
+    let manifest = vaelget.manifest.VaelManifest.parse(manifest_toml, .Toml)?
+    let entries: Map<str, BuilderEntry> = Map.new()
+    entries.insert(
+        "vpkg.toml",
+        BuilderEntry { data: std.bytes.of_str(manifest_toml), executable: false },
+    )
+    VpkgBuilder {
+        manifest: manifest,
+        manifest_toml: manifest_toml.clone(),
+        entries: entries,
+        compression_level: DEFAULT_ZSTD_LEVEL,
+    }
+}
+
+/// Starts building a `.vpkg` archive embedding a canonical `vpkg.json` manifest.
+pub fn VpkgBuilder.from_manifest_json(manifest: vaelget.manifest.VaelManifest) -> VpkgBuilder fails { vaelget.core.CoreError } {
+    manifest.validate()?
+    let manifest_json = manifest.to_json_string()?
+    let manifest_toml = manifest.to_toml_string()?
+    let entries: Map<str, BuilderEntry> = Map.new()
+    entries.insert(
+        "vpkg.json",
+        BuilderEntry { data: std.bytes.of_str(manifest_json), executable: false },
+    )
+    VpkgBuilder {
+        manifest: manifest.clone(),
+        manifest_toml: manifest_toml,
+        entries: entries,
+        compression_level: DEFAULT_ZSTD_LEVEL,
+    }
+}
+
+/// Builds a single-binary `.vpkg` package in memory without requiring a `vpkg.toml` file.
+pub fn VpkgBuilder.for_binary(
+    id: vaelget.core.PackageId,
+    version: str,
+    bin_name: str,
+    bytes: [u8],
+) -> VpkgBuilder fails { vaelget.core.CoreError } {
+    let safe_bin = vaelget.core.validate_filename(bin_name)?
+    let bin_rel = "bin/$safe_bin"
+    let manifest = vaelget.manifest.VaelManifest {
+        package: vaelget.manifest.PackageMetadata {
+            id: id.clone(),
+            name: id.as_str(),
+            version: version.clone(),
+            kind: .Package,
+        },
+        install: vaelget.manifest.InstallSpec {
+            bin: .Some(vaelget.manifest.BinEntry.Path { src: bin_rel }),
+        },
+    }
+    let builder = VpkgBuilder.new(manifest)?
+    builder.add_bin(safe_bin, bytes)?
+    builder
+}
+
+/// Returns the parsed manifest associated with this builder.
+pub fn VpkgBuilder.manifest(b: VpkgBuilder) -> vaelget.manifest.VaelManifest {
+    b.manifest.clone()
+}
+
+/// Returns the raw `vpkg.toml` text associated with this builder.
+pub fn VpkgBuilder.manifest_toml(b: VpkgBuilder) -> str {
+    b.manifest_toml.clone()
+}
+
+/// Sets the requested Zstandard compression level (defaults to `3`).
+/// Note: `std.compress.zstd.compress` uses a single deterministic encoding configuration.
+pub fn VpkgBuilder.compression_level(mut b: VpkgBuilder, level: i32) {
+    b.compression_level = level
+}
+
+/// Adds an executable binary under top-level `bin/` (mode `0o755`).
+/// Rejects non-`package` manifests and accepts `rel_path` with or without a leading `bin/` prefix.
+pub fn VpkgBuilder.add_bin(mut b: VpkgBuilder, rel_path: str, bytes: [u8]) fails { vaelget.core.CoreError } {
+    if !(b.manifest.package.kind is .Package) {
+        fail archive_err("only kind = \"package\" manifests can embed bin/ payloads")
+    }
+    let key = normalize_builder_key(rel_path, "bin")?
+    ensure_file_size_within_limit(key, bytes.len())?
+    b.entries.insert(key, BuilderEntry { data: vec_from_slice(bytes), executable: true })
+}
+
+/// Recursively collects executable binaries from `src_dir` into top-level `bin/`.
+/// Rejects symlinks and non-`package` manifests.
+pub fn VpkgBuilder.add_bins_dir(mut b: VpkgBuilder, src_dir: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !(b.manifest.package.kind is .Package) {
+        fail archive_err("only kind = \"package\" manifests can embed bin/ directories")
+    }
+    ensure_real_directory(src_dir)?
+    collect_source_files(src_dir, "bin", true, mut b.entries)?
+}
+
+/// Adds an embedded non-binary payload file under `files/`.
+/// Rejects non-`package` manifests and refuses `files/bin/...` paths.
+/// Accepts `rel_path` with or without a leading `files/` prefix.
+pub fn VpkgBuilder.add_file(
+    mut b: VpkgBuilder,
+    rel_path: str,
+    bytes: [u8],
+    executable: bool,
+) fails { vaelget.core.CoreError } {
+    if !(b.manifest.package.kind is .Package) {
+        fail archive_err("only kind = \"package\" manifests can embed files/ payloads")
+    }
+    let key = normalize_builder_key(rel_path, "files")?
+    reject_files_bin_entry(key)?
+    ensure_file_size_within_limit(key, bytes.len())?
+    b.entries.insert(key, BuilderEntry { data: vec_from_slice(bytes), executable: executable })
+}
+
+/// Recursively collects payload files from `src_dir` into `files/`.
+/// Rejects symlinks, `files/bin/...` subdirectories, and non-`package` manifests.
+pub fn VpkgBuilder.add_dir(mut b: VpkgBuilder, src_dir: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !(b.manifest.package.kind is .Package) {
+        fail archive_err("only kind = \"package\" manifests can embed files/ directories")
+    }
+    ensure_real_directory(src_dir)?
+    collect_source_files(src_dir, "files", false, mut b.entries)?
+}
+
+/// Adds an install/uninstall script or helper module under `scripts/`.
+/// Rejects `kind = "meta"` manifests and accepts `rel_path` with or without a leading `scripts/` prefix.
+pub fn VpkgBuilder.add_script(mut b: VpkgBuilder, rel_path: str, bytes: [u8]) fails { vaelget.core.CoreError } {
+    if b.manifest.package.kind is .Meta {
+        fail archive_err("kind = \"meta\" manifests cannot embed scripts/")
+    }
+    let key = normalize_builder_key(rel_path, "scripts")?
+    ensure_file_size_within_limit(key, bytes.len())?
+    b.entries.insert(key, BuilderEntry { data: vec_from_slice(bytes), executable: false })
+}
+
+/// Recursively collects script modules from `src_dir` into `scripts/`.
+/// Rejects symlinks and `kind = "meta"` manifests.
+pub fn VpkgBuilder.add_scripts_dir(mut b: VpkgBuilder, src_dir: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if b.manifest.package.kind is .Meta {
+        fail archive_err("kind = \"meta\" manifests cannot embed scripts/")
+    }
+    ensure_real_directory(src_dir)?
+    collect_source_files(src_dir, "scripts", false, mut b.entries)?
+}
+
+/// Checks that all declarative package payloads were added to this builder.
+pub fn VpkgBuilder.verify_declared_payloads(b: VpkgBuilder) fails { vaelget.core.CoreError } {
+    if !(b.manifest.package.kind is .Package) {
+        return
+    }
+    let install = b.manifest.install
+    let filtered_total: u64 = 0
+    let filtered_matched: u64 = 0
+    let all_bins: Vec<vaelget.manifest.BinEntry> = []
+    if install.bin is .Some(primary_bin) {
+        all_bins.push(primary_bin.clone())
+    }
+    for extra in install.bins {
+        all_bins.push(extra.clone())
+    }
+    let all_keys = sorted_builder_keys(b.entries)
+    for bin in all_bins {
+        let spec = bin.to_spec()
+        let src = spec.src
+        if src.starts_with("tmp:") || src.starts_with("app:") {
+            continue
+        }
+        let name = strip_prefix_or_self(src, "bin/")
+        let present = b.entries.contains("bin/$name") || b.entries.contains(src)
+        if !present && !has_windows_exec_ext(name) {
+            let exts: Vec<str> = [".exe", ".cmd", ".bat"]
+            for ext in exts {
+                let candidate_bin = "bin/$name$ext"
+                let candidate_raw = "$src$ext"
+                if contains_key_ignore_ascii_case(all_keys, candidate_bin)
+                    || contains_key_ignore_ascii_case(all_keys, candidate_raw)
+                {
+                    present = true
+                    break
+                }
+            }
+        }
+        if spec.os.is_some() || spec.arch.is_some() {
+            filtered_total += 1
+            if present {
+                filtered_matched += 1
+            }
+        } else if !present {
+            fail archive_err("missing payload \"$src\"")
+        }
+    }
+    for item in install.files {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for item in install.fonts {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for item in install.icons {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for item in install.completions {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for item in install.man_pages {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for item in install.extract_archives {
+        check_payload_item(b.entries, item.src, item.os.is_some() || item.arch.is_some(), mut filtered_total, mut filtered_matched)?
+    }
+    for dir in install.copy_dirs {
+        if dir.src.starts_with("tmp:") {
+            continue
+        }
+        let trimmed = trim_trailing_slashes(dir.src)
+        let present = if trimmed == "." {
+            has_any_payload_prefix(all_keys)
+        } else {
+            has_prefix_entry(all_keys, "files/$trimmed/")
+        }
+        if dir.os.is_some() || dir.arch.is_some() {
+            filtered_total += 1
+            if present {
+                filtered_matched += 1
+            }
+        } else if !present {
+            fail archive_err("missing payload directory \"${dir.src}\"")
+        }
+    }
+    if filtered_total > 0 && filtered_matched == 0 {
+        fail archive_err("missing all filtered payloads")
+    }
+}
+
+/// Finalizes and encodes the deterministic `.vpkg` archive into an in-memory buffer.
+pub fn VpkgBuilder.build_bytes(b: VpkgBuilder) -> (Vec<u8>, VpkgMetadata) fails { vaelget.core.CoreError } {
+    verify_declared_scripts(b)?
+    b.verify_declared_payloads()?
+
+    // +1 accounts for CHECKSUMS.sha256 appended below.
+    if b.entries.len() + 1 > MAX_VPKG_ENTRIES {
+        fail archive_err(".vpkg exceeds entry limit")
+    }
+
+    let keys = sorted_builder_keys(b.entries)
+    let total_bytes: u64 = 0
+    let checksum_lines = std.bytes.Bytes.new()
+    for rel in keys {
+        let entry = match b.entries.get_view(rel) {
+            .Some(v) => v,
+            .None => fail archive_err("missing builder entry $rel"),
+        }
+        ensure_file_size_within_limit(rel, entry.data.len())?
+        total_bytes = sat_add(total_bytes, entry.data.len())
+        if total_bytes > MAX_VPKG_TOTAL_BYTES {
+            fail archive_err(".vpkg exceeds total uncompressed size limit")
+        }
+        let digest = vaelget.core.sha256_hex(entry.data.view_of())
+        checksum_lines.push_str("$digest  $rel\n")
+    }
+    let checksum_bytes = std.bytes.Bytes.into_vec(move checksum_lines)
+    if checksum_bytes.len() > MAX_CHECKSUMS_ENTRY_BYTES {
+        fail archive_err("CHECKSUMS.sha256 exceeds size limit")
+    }
+
+    let final_keys = keys.clone()
+    final_keys.push("CHECKSUMS.sha256")
+    final_keys.sort()
+
+    let tar_opts = vpkg_tar_options()
+    let writer = tar.Writer.for_format(.Gnu, tar_opts)
+    let tar_buf: Vec<u8> = []
+    for rel in final_keys {
+        if rel == "CHECKSUMS.sha256" {
+            let hdr = tar.Header {
+                path: "CHECKSUMS.sha256",
+                kind: .Regular,
+                size: checksum_bytes.len(),
+                mode: MODE_FILE,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                uname: "",
+                gname: "",
+            }
+            writer.write_entry(hdr, checksum_bytes.view_of(), mut tar_buf) catch {
+                e => fail archive_err("failed to write tar entry CHECKSUMS.sha256: ${std.text.show(e)}"),
+            }
+        } else {
+            let entry = match b.entries.get_view(rel) {
+                .Some(v) => v,
+                .None => fail archive_err("missing builder entry $rel"),
+            }
+            let mode = if entry.executable { MODE_EXEC } else { MODE_FILE }
+            let hdr = tar.Header {
+                path: rel.clone(),
+                kind: .Regular,
+                size: entry.data.len(),
+                mode: mode,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                uname: "",
+                gname: "",
+            }
+            writer.write_entry(hdr, entry.data.view_of(), mut tar_buf) catch {
+                e => fail archive_err("failed to write tar entry $rel: ${std.text.show(e)}"),
+            }
+        }
+    }
+    writer.finish(mut tar_buf) catch {
+        e => fail archive_err("failed to finalize tar: ${std.text.show(e)}"),
+    }
+
+    let compressed = std.compress.zstd.compress(tar_buf.view_of())
+    let archive_sha256 = vaelget.core.sha256_hex(compressed.view_of())
+    let payload_count: u64 = 0
+    for rel in final_keys {
+        if rel != "CHECKSUMS.sha256" && rel != "vpkg.toml" && rel != "vpkg.json" {
+            payload_count += 1
+        }
+    }
+    let metadata = VpkgMetadata {
+        id: b.manifest.package.id.clone(),
+        version: b.manifest.package.version.clone(),
+        sha256: archive_sha256,
+        archive_bytes: compressed.len(),
+        file_count: payload_count,
+    }
+    (compressed, metadata)
+}
+
+/// Writes the deterministic `.vpkg` archive to `output_vpkg`, creating parent directories if needed.
+pub fn VpkgBuilder.write_to_file(b: VpkgBuilder, output_vpkg: str) -> VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let (compressed, metadata) = b.build_bytes()?
+    if (try std.path.parent(output_vpkg)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+        }
+    }
+    std.sys.Fs.write(output_vpkg, compressed) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    metadata
+}
+
+/// Returns the artifact path with `.sig` appended.
+pub fn signature_path_for(artifact: str) -> str {
+    "$artifact.sig"
+}
+
+/// Signs a regular non-symlink artifact and creates a new JSON sidecar without replacing existing files.
+pub fn sign_artifact_file(
+    artifact: str,
+    key: vaelget.core.SigningKeyPair,
+    sig_out: Option<str>,
+) -> (str, vaelget.core.SignatureEnvelope) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let artifact_bytes = read_regular_nofollow(artifact, MAX_VPKG_TOTAL_BYTES)?
+    let envelope = key.sign_bytes(artifact_bytes.view_of())
+    let path = match sig_out {
+        .Some(p) => p.clone(),
+        .None => signature_path_for(artifact),
+    }
+    if path == artifact {
+        fail archive_err("signature path must differ from artifact")
+    }
+    let json = std.json.encode(envelope)
+    let json_bytes = std.bytes.of_str(json)
+    write_new_file(path, json_bytes.view_of(), false)?
+    (path, envelope)
+}
+
+/// Reads a JSON signature from a regular non-symlink file, limited to 64 KiB.
+pub fn read_signature_file(sig_path: str) -> vaelget.core.SignatureEnvelope needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = read_regular_nofollow(sig_path, MAX_SIGNATURE_FILE_BYTES)?
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed {} => fail archive_err("invalid signature JSON encoding"),
+    }
+    std.json.decode<vaelget.core.SignatureEnvelope>(text) catch {
+        err => fail archive_err("invalid signature JSON: ${std.text.show(err)}"),
+    }
+}
+
+/// Verifies an artifact file against its sidecar and trusted keys without TOCTOU gaps.
+pub fn verify_artifact_signature(
+    artifact: str,
+    sig_path: Option<str>,
+    trusted_keys: Vec<vaelget.core.VerifyingKey>,
+) -> vaelget.core.VerifyingKey needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bytes = read_regular_nofollow(artifact, MAX_VPKG_TOTAL_BYTES)?
+    let path = match sig_path {
+        .Some(p) => p.clone(),
+        .None => signature_path_for(artifact),
+    }
+    verify_bytes_signature(bytes.view_of(), path, trusted_keys)?
+}
+
+/// Verifies the supplied artifact bytes against a sidecar signature file and trusted keys.
+pub fn verify_bytes_signature(
+    bytes: [u8],
+    sig_path: str,
+    trusted_keys: Vec<vaelget.core.VerifyingKey>,
+) -> vaelget.core.VerifyingKey needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if trusted_keys.is_empty() {
+        fail archive_err("no trusted verifying keys provided")
+    }
+    let envelope = read_signature_file(sig_path)?
+    for key in trusted_keys {
+        if (try key.verify_bytes(bytes, envelope)) is .Ok(_) {
+            return key.clone()
+        }
+    }
+    fail archive_err("signature does not match any trusted key")
+}
+
+/// Finds the highest-precedence declarative manifest file inside `src_dir`
+/// (`vpkg.json` > `vpkg.toml` > `vpkg.yaml` > `vpkg.yml`), refusing symlinks.
+pub fn discover_declarative_manifest(src_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = ["vpkg.json", "vpkg.toml", "vpkg.yaml", "vpkg.yml"]
+    for name in names {
+        let candidate = std.path.join(src_dir, name)
+        if (try std.sys.Fs.lstat(candidate)) is .Ok(st) {
+            if st.kind is .File {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Packs `src_dir` into a deterministic `.vpkg` archive at `output_path`.
+///
+/// `vpkg.json`, `vpkg.yaml`, and `vpkg.yml` sources are consolidated as canonical
+/// `vpkg.json`; `vpkg.toml` preserves exact manifest bytes for reproducible builds.
+pub fn pack_vpkg_from_dir(src_dir: str, output_path: str) -> VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    ensure_real_directory(src_dir)?
+    let manifest_path = match discover_declarative_manifest(src_dir) {
+        .Some(p) => p,
+        .None => fail archive_err("missing vpkg.json/vpkg.toml/vpkg.yaml in $src_dir"),
+    }
+    let raw_bytes = read_regular_nofollow(manifest_path, MAX_MANIFEST_ENTRY_BYTES)?
+    let manifest_raw = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+        std.Malformed {} => fail archive_err("manifest file is not valid UTF-8"),
+    }
+    let builder = if manifest_path.ends_with("/vpkg.toml") || manifest_path == "vpkg.toml" {
+        VpkgBuilder.from_toml(manifest_raw)?
+    } else {
+        let format = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+        let manifest = vaelget.manifest.VaelManifest.parse(manifest_raw, format)?
+        VpkgBuilder.from_manifest_json(manifest)?
+    }
+    attach_source_dirs_and_write(mut builder, src_dir, output_path)?
+}
+
+/// Packs an already-evaluated `VaelManifest` with `bin/`, `files/`, and `scripts/`
+/// from `src_dir` into `output_path` using canonical `vpkg.json`.
+pub fn pack_manifest_json(
+    manifest: vaelget.manifest.VaelManifest,
+    src_dir: str,
+    output_path: str,
+) -> VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    ensure_real_directory(src_dir)?
+    let builder = VpkgBuilder.from_manifest_json(manifest)?
+    attach_source_dirs_and_write(mut builder, src_dir, output_path)?
+}
+
+/// Packs a single standalone binary at `bin_path` into a deterministic `.vpkg` archive
+/// at `output_path` without needing a manifest file or directory structure.
+pub fn pack_binary(
+    bin_path: str,
+    id: vaelget.core.PackageId,
+    version: str,
+    bin_name: Option<str>,
+    output_path: str,
+) -> VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let resolved_name = match bin_name {
+        .Some(n) => vaelget.core.validate_filename(n)?,
+        .None => {
+            let base = std.path.file_name(bin_path) catch {
+                NotFound {} => fail archive_err("invalid binary filename"),
+            }
+            vaelget.core.validate_filename(base)?
+        },
+    }
+    let bytes = read_regular_nofollow(bin_path, MAX_VPKG_FILE_BYTES)?
+    let builder = VpkgBuilder.for_binary(id, version, resolved_name, bytes.view_of())?
+    builder.write_to_file(output_path)?
+}
+
+/// Inspects a `.vpkg` archive from raw bytes without buffering payload files or writing to disk.
+pub fn inspect_vpkg_bytes(raw_archive: [u8]) -> VpkgInspection fails { vaelget.core.CoreError } {
+    let archive_sha256 = vaelget.core.sha256_hex(raw_archive)
+    let summary = decode_and_verify_stream(raw_archive, false)?
+    let manifest_info = match summary.manifest_entry {
+        .Some(pair) => pair,
+        .None => fail archive_err("missing vpkg.json/vpkg.toml in .vpkg archive"),
+    }
+    let (manifest_format, manifest_bytes) = manifest_info
+    let manifest_str = std.text.from_utf8_slice(manifest_bytes.view_of()) catch {
+        std.Malformed {} => fail archive_err("manifest in .vpkg is not valid UTF-8"),
+    }
+    let manifest = vaelget.manifest.VaelManifest.parse(manifest_str, manifest_format)?
+    let checksum_bytes = match summary.checksums_bytes {
+        .Some(b) => b,
+        .None => fail archive_err("missing CHECKSUMS.sha256 in .vpkg"),
+    }
+    let checksums = parse_checksums_file(checksum_bytes.view_of())?
+    verify_digest_map(checksums, summary.observed_digests)?
+    summary.entries.sort()
+    VpkgInspection {
+        manifest: manifest,
+        archive_sha256: archive_sha256,
+        checksums: checksums,
+        entries: summary.entries,
+    }
+}
+
+/// Inspects a `.vpkg` archive file in-memory without writing extracted files to disk.
+pub fn inspect_vpkg(path: str) -> VpkgInspection needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let raw_archive = read_regular_nofollow(path, MAX_VPKG_TOTAL_BYTES)?
+    inspect_vpkg_bytes(raw_archive.view_of())?
+}
+
+/// Verifies archive-level checksum (if provided), detached signature (if trusted keys or
+/// a detached signature path are supplied), and per-file `CHECKSUMS.sha256` from the exact
+/// bytes read once without following symlinks, then unpacks payload files into `staging_dir`.
+pub fn unpack_vpkg(
+    vpkg_path: str,
+    staging_dir: str,
+    expected_checksum: Option<str>,
+    signature_keys: Vec<vaelget.core.VerifyingKey>,
+    detached_sig: Option<str>,
+) -> UnpackedVpkg needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let raw_archive = read_regular_nofollow(vpkg_path, MAX_VPKG_TOTAL_BYTES)?
+    if !signature_keys.is_empty() || detached_sig.is_some() {
+        let sig_path = match detached_sig {
+            .Some(p) => p.clone(),
+            .None => signature_path_for(vpkg_path),
+        }
+        let _ = verify_bytes_signature(raw_archive.view_of(), sig_path, signature_keys)?
+    }
+    unpack_verified_bytes(raw_archive.view_of(), staging_dir, expected_checksum)?
+}
+
+/// Verifies archive-level checksum (if provided), detached signature (if trusted keys or
+/// a detached signature path are supplied), and per-file `CHECKSUMS.sha256` from in-memory
+/// bytes, then unpacks payload files into `staging_dir`.
+pub fn unpack_vpkg_bytes(
+    raw_archive: [u8],
+    staging_dir: str,
+    expected_checksum: Option<str>,
+    signature_keys: Vec<vaelget.core.VerifyingKey>,
+    detached_sig: Option<str>,
+) -> UnpackedVpkg needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if !signature_keys.is_empty() || detached_sig.is_some() {
+        let sig_path = match detached_sig {
+            .Some(p) => p.clone(),
+            .None => fail archive_err("detached signature path required when verifying raw archive bytes"),
+        }
+        let _ = verify_bytes_signature(raw_archive, sig_path, signature_keys)?
+    }
+    unpack_verified_bytes(raw_archive, staging_dir, expected_checksum)?
+}
+
+priv fn unpack_verified_bytes(
+    raw_archive: [u8],
+    staging_dir: str,
+    expected_checksum: Option<str>,
+) -> UnpackedVpkg needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let archive_sha256 = vaelget.core.sha256_hex(raw_archive)
+    if expected_checksum is .Some(expected) {
+        let cs = vaelget.core.Checksum.parse(expected)?
+        cs.verify_bytes(raw_archive)?
+    }
+
+    let summary = decode_and_verify_stream(raw_archive, true)?
+    let manifest_info = match summary.manifest_entry {
+        .Some(pair) => pair,
+        .None => fail archive_err("missing vpkg.json/vpkg.toml in .vpkg archive"),
+    }
+    let (manifest_format, manifest_bytes) = manifest_info
+    let manifest_raw = std.text.from_utf8_slice(manifest_bytes.view_of()) catch {
+        std.Malformed {} => fail archive_err("manifest in .vpkg is not valid UTF-8"),
+    }
+    let manifest = vaelget.manifest.VaelManifest.parse(manifest_raw, manifest_format)?
+    let manifest_toml = match manifest_format {
+        .Toml => manifest_raw.clone(),
+        .Json | .Yaml => manifest.to_toml_string()?,
+    }
+
+    let checksum_bytes = match summary.checksums_bytes {
+        .Some(b) => b,
+        .None => fail archive_err("missing CHECKSUMS.sha256 in .vpkg"),
+    }
+    let checksums = parse_checksums_file(checksum_bytes.view_of())?
+    verify_digest_map(checksums, summary.observed_digests)?
+
+    // Validate every entry and declared install script before touching staging_dir.
+    summary.entries.sort()
+    for rel in summary.entries {
+        if rel.starts_with("bin/") && !(manifest.package.kind is .Package) {
+            fail archive_err("only kind = \"package\" .vpkg archives may contain bin/ entries")
+        }
+        if rel.starts_with("files/") {
+            if !(manifest.package.kind is .Package) {
+                fail archive_err("only kind = \"package\" .vpkg archives may contain files/ entries")
+            }
+            reject_files_bin_entry(rel)?
+        }
+    }
+
+    let install_script: Option<(str, Vec<u8>)> = match manifest.install.script {
+        .Some(script_path) => {
+            let normalized_rel = strip_prefix_or_self(script_path, "scripts/")
+            let full_key = "scripts/$normalized_rel"
+            let found_bytes: Option<Vec<u8>> = match summary.payloads.get_cloned(script_path) {
+                .Some(b) => .Some(b),
+                .None => summary.payloads.get_cloned(full_key),
+            }
+            match found_bytes {
+                .Some(bytes) => .Some((normalized_rel, bytes)),
+                .None => fail archive_err("declared install.script \"$script_path\" missing from .vpkg"),
+            }
+        },
+        .None => .None,
+    }
+
+    ensure_dir_nofollow(staging_dir)?
+    let bin_files: Vec<str> = []
+    let staging_files: Vec<str> = []
+    let script_modules: Map<str, Vec<u8>> = Map.new()
+
+    for rel in summary.entries {
+        if rel == "vpkg.json" || rel == "vpkg.toml" || rel == "CHECKSUMS.sha256" {
+            continue
+        }
+        let bytes = match summary.payloads.get_view(rel) {
+            .Some(v) => v,
+            .None => fail archive_err("missing decoded payload $rel"),
+        }
+        if strip_prefix_opt(rel, "bin/") is .Some(stripped) {
+            let rel_path = vaelget.core.validate_relative_path(stripped)?
+            let dest_rel = "bin/$rel_path"
+            ensure_parent_dirs_nofollow(staging_dir, dest_rel)?
+            let dest = std.path.join(staging_dir, dest_rel)
+            replace_file_nofollow(dest, bytes.view_of(), true)?
+            bin_files.push(stripped)
+            staging_files.push(rel.clone())
+        } else if strip_prefix_opt(rel, "files/") is .Some(stripped) {
+            let rel_path = vaelget.core.validate_relative_path(stripped)?
+            ensure_parent_dirs_nofollow(staging_dir, rel_path)?
+            let dest = std.path.join(staging_dir, rel_path)
+            replace_file_nofollow(dest, bytes.view_of(), false)?
+            staging_files.push(stripped)
+        } else if strip_prefix_opt(rel, "scripts/") is .Some(script_rel) {
+            let _ = vaelget.core.validate_relative_path(script_rel)?
+            script_modules.insert(rel.clone(), bytes.to_owned())
+        }
+    }
+
+    UnpackedVpkg {
+        manifest: manifest,
+        archive_sha256: archive_sha256,
+        manifest_toml: manifest_toml,
+        bin_files: bin_files,
+        staging_files: staging_files,
+        install_script: install_script,
+        script_modules: script_modules,
+    }
+}
+
+priv struct DecodedArchive {
+    entries: Vec<str>,
+    observed_digests: Map<str, str>,
+    manifest_entry: Option<(vaelget.manifest.ManifestFormat, Vec<u8>)>,
+    checksums_bytes: Option<Vec<u8>>,
+    payloads: Map<str, Vec<u8>>,
+}
+
+priv fn decode_and_verify_stream(
+    raw_archive: [u8],
+    retain_payloads: bool,
+) -> DecodedArchive fails { vaelget.core.CoreError } {
+    if raw_archive.is_empty() {
+        fail archive_err("invalid .vpkg zstd stream: empty archive")
+    }
+    let compressed_len = raw_archive.len()
+    let ratio_cap = max_u64(RATIO_FLOOR_BYTES, sat_mul(compressed_len, MAX_VPKG_DECOMPRESSION_RATIO))
+    let max_tar_out = sat_add(min_u64(MAX_VPKG_TOTAL_BYTES, ratio_cap), TAR_OVERHEAD_ALLOWANCE_BYTES)
+    let zopts = std.compress.zstd.DecodeOptions {
+        max_out: max_tar_out,
+        max_window: ZSTD_MAX_WINDOW_BYTES,
+        reject_large_window: true,
+    }
+    let decoder = std.compress.zstd.Decoder.with_options(zopts)
+    let reader = tar.Reader.with_options(vpkg_tar_options())
+
+    let state = StreamState {
+        entries: [],
+        seen_lower: Set.new(),
+        seen_exact: Set.new(),
+        observed_digests: Map.new(),
+        manifest_entry: .None,
+        checksums_bytes: .None,
+        payloads: Map.new(),
+        entry_count: 0,
+        total_bytes: 0,
+        compressed_len: compressed_len,
+        retain_payloads: retain_payloads,
+        in_entry: false,
+        skip_entry: false,
+        cur_path: "",
+        cur_declared: 0,
+        cur_bytes: 0,
+        cur_cap: MAX_VPKG_FILE_BYTES,
+        cur_hasher: vaelget.core.Sha256Hasher.new(),
+        cur_buf: [],
+        saw_end: false,
+    }
+
+    let chunk_buf: Vec<u8> = []
+    let offset: u64 = 0
+    loop {
+        let slice = raw_archive[offset..raw_archive.len()]
+        let (consumed, produced) = decoder.push_bounded(slice, ZSTD_STEP_CAP_BYTES, mut chunk_buf) catch {
+            e => fail archive_err("invalid .vpkg zstd stream: ${std.text.show(e)}"),
+        }
+        offset += consumed
+        if !chunk_buf.is_empty() {
+            reader.push(chunk_buf.view_of())
+            chunk_buf.clear()
+            drain_tar_reader(mut reader, mut state)?
+        }
+        if offset >= raw_archive.len() && produced == 0 {
+            break
+        }
+        if consumed == 0 && produced == 0 {
+            fail archive_err("invalid .vpkg zstd stream: decoder made no progress")
+        }
+    }
+    let _ = decoder.finish(mut chunk_buf) catch {
+        e => fail archive_err("invalid .vpkg zstd stream: ${std.text.show(e)}"),
+    }
+    if !chunk_buf.is_empty() {
+        reader.push(chunk_buf.view_of())
+        chunk_buf.clear()
+        drain_tar_reader(mut reader, mut state)?
+    }
+    reader.expect_end() catch {
+        e => fail archive_err("corrupt or trailing data in .vpkg tar: ${std.text.show(e)}"),
+    }
+    if state.in_entry {
+        fail archive_err("truncated entry in .vpkg archive")
+    }
+    DecodedArchive {
+        entries: state.entries,
+        observed_digests: state.observed_digests,
+        manifest_entry: state.manifest_entry,
+        checksums_bytes: state.checksums_bytes,
+        payloads: state.payloads,
+    }
+}
+
+priv struct StreamState {
+    entries: Vec<str>,
+    seen_lower: Set<str>,
+    seen_exact: Set<str>,
+    observed_digests: Map<str, str>,
+    manifest_entry: Option<(vaelget.manifest.ManifestFormat, Vec<u8>)>,
+    checksums_bytes: Option<Vec<u8>>,
+    payloads: Map<str, Vec<u8>>,
+    entry_count: u64,
+    total_bytes: u64,
+    compressed_len: u64,
+    retain_payloads: bool,
+    in_entry: bool,
+    skip_entry: bool,
+    cur_path: str,
+    cur_declared: u64,
+    cur_bytes: u64,
+    cur_cap: u64,
+    cur_hasher: vaelget.core.Sha256Hasher,
+    cur_buf: Vec<u8>,
+    saw_end: bool,
+}
+
+priv fn drain_tar_reader(mut reader: tar.Reader, mut state: StreamState) fails { vaelget.core.CoreError } {
+    loop {
+        let step = reader.next() catch {
+            e => fail archive_err("invalid .vpkg tar entry: ${std.text.show(e)}"),
+        }
+        match step {
+            .NeedMore => break,
+            .End => {
+                state.saw_end = true
+                break
+            },
+            .Entry { header } => {
+                if state.entry_count >= MAX_VPKG_ENTRIES {
+                    fail archive_err(".vpkg exceeds entry limit")
+                }
+                state.entry_count += 1
+                state.in_entry = true
+                state.cur_bytes = 0
+                state.cur_buf.clear()
+                if header.kind is .Directory {
+                    let _ = validate_archive_dir_path(header.path)?
+                    state.skip_entry = true
+                    continue
+                }
+                if !(header.kind is .Regular) {
+                    fail archive_err("refusing non-regular entry in .vpkg archive")
+                }
+                let norm = validate_archive_entry_path(header.path)?
+                let lower = ascii_lower(norm)
+                if state.seen_lower.contains(lower) {
+                    fail archive_err("case-insensitive path collision in .vpkg: $norm")
+                }
+                if state.seen_exact.contains(norm) {
+                    fail archive_err("duplicate entry in .vpkg archive: $norm")
+                }
+                state.seen_lower.insert(lower)
+                state.seen_exact.insert(norm.clone())
+                state.entries.push(norm.clone())
+                let cap = if norm == "CHECKSUMS.sha256" {
+                    MAX_CHECKSUMS_ENTRY_BYTES
+                } else if norm == "vpkg.json" || norm == "vpkg.toml" {
+                    MAX_MANIFEST_ENTRY_BYTES
+                } else {
+                    MAX_VPKG_FILE_BYTES
+                }
+                if header.size > cap {
+                    fail archive_err(".vpkg entry $norm exceeds size limit")
+                }
+                state.skip_entry = false
+                state.cur_path = norm
+                state.cur_declared = header.size
+                state.cur_cap = cap
+                state.cur_hasher = vaelget.core.Sha256Hasher.new()
+            },
+            .Data { at, len } => {
+                if state.skip_entry {
+                    continue
+                }
+                state.cur_bytes = sat_add(state.cur_bytes, len)
+                if state.cur_bytes > state.cur_cap {
+                    fail archive_err(".vpkg entry ${state.cur_path} exceeded size limit")
+                }
+                state.total_bytes = sat_add(state.total_bytes, len)
+                if state.total_bytes > MAX_VPKG_TOTAL_BYTES {
+                    fail archive_err(".vpkg exceeds total extracted size limit")
+                }
+                check_vpkg_bomb_ratio(state.compressed_len, state.total_bytes)?
+                let view = reader.buffer()[at..at + len]
+                let is_meta = state.cur_path == "vpkg.json"
+                    || state.cur_path == "vpkg.toml"
+                    || state.cur_path == "CHECKSUMS.sha256"
+                if state.cur_path != "CHECKSUMS.sha256" {
+                    state.cur_hasher.update(view)
+                }
+                if is_meta || state.retain_payloads {
+                    state.cur_buf.push_bytes(view)
+                }
+            },
+            .EntryEnd => {
+                if !state.in_entry {
+                    fail archive_err("unexpected end of tar entry")
+                }
+                if !state.skip_entry {
+                    if state.cur_bytes != state.cur_declared {
+                        fail archive_err("truncated or overrun entry in .vpkg: ${state.cur_path}")
+                    }
+                    let path = state.cur_path.clone()
+                    if path == "vpkg.json" || path == "vpkg.toml" {
+                        if state.manifest_entry.is_some() {
+                            fail archive_err("archive cannot contain both vpkg.json and vpkg.toml")
+                        }
+                        let fmt: vaelget.manifest.ManifestFormat = if path == "vpkg.json" {
+                            .Json
+                        } else {
+                            .Toml
+                        }
+                        let digest = state.cur_hasher.finalize_hex()
+                        state.observed_digests.insert(path, digest)
+                        state.manifest_entry = .Some((fmt, state.cur_buf.clone()))
+                    } else if path == "CHECKSUMS.sha256" {
+                        state.checksums_bytes = .Some(state.cur_buf.clone())
+                    } else {
+                        let digest = state.cur_hasher.finalize_hex()
+                        state.observed_digests.insert(path.clone(), digest)
+                        if state.retain_payloads {
+                            state.payloads.insert(path, state.cur_buf.clone())
+                        }
+                    }
+                }
+                state.cur_buf.clear()
+                state.in_entry = false
+                state.skip_entry = false
+            },
+        }
+    }
+}
+
+priv fn vpkg_tar_options() -> tar.Options {
+    tar.Options {
+        max_entry_bytes: MAX_VPKG_FILE_BYTES,
+        max_tracked_paths: MAX_VPKG_ENTRIES * 2,
+        validate_paths: true,
+        allow_backslash: false,
+        fold_ascii_case: true,
+        allow_v7: true,
+        allow_signed_checksum: true,
+        skip_root_entry: true,
+    }
+}
+
+priv fn check_vpkg_bomb_ratio(compressed_len: u64, extracted_so_far: u64) fails { vaelget.core.CoreError } {
+    if extracted_so_far > RATIO_FLOOR_BYTES
+        && extracted_so_far > sat_mul(compressed_len, MAX_VPKG_DECOMPRESSION_RATIO)
+    {
+        fail archive_err(".vpkg exceeded 100:1 decompression ratio guard")
+    }
+}
+
+priv fn parse_checksums_file(raw: [u8]) -> Map<str, str> fails { vaelget.core.CoreError } {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed {} => fail archive_err("CHECKSUMS.sha256 is not valid UTF-8"),
+    }
+    let expected: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let pos = trimmed.find("  ") catch {
+            NotFound {} => fail archive_err("malformed CHECKSUMS.sha256 line: \"$trimmed\""),
+        }
+        let hex = trimmed[0..pos]
+        let norm_path = trimmed[pos + 2..trimmed.len()].trim()
+        let csum = vaelget.core.Checksum.sha256(hex)?
+        if expected.contains(norm_path) {
+            fail archive_err("duplicate path in CHECKSUMS.sha256: $norm_path")
+        }
+        expected.insert(norm_path, csum.hex())
+    }
+    expected
+}
+
+priv fn verify_digest_map(
+    expected: Map<str, str>,
+    observed: Map<str, str>,
+) fails { vaelget.core.CoreError } {
+    for path in observed.keys_view() {
+        let actual = match observed.get_view(path) {
+            .Some(v) => v,
+            .None => fail archive_err("missing observed digest for $path"),
+        }
+        let exp = match expected.get_view(path) {
+            .Some(v) => v,
+            .None => fail archive_err("unchecksummed file in .vpkg: $path"),
+        }
+        if actual != exp {
+            fail vaelget.core.CoreError.ChecksumMismatch {
+                expected: exp.to_owned(),
+                actual: actual.to_owned(),
+            }
+        }
+    }
+    for path in expected.keys_view() {
+        if !observed.contains(path) {
+            fail archive_err("CHECKSUMS.sha256 references missing entry: $path")
+        }
+    }
+}
+
+priv fn normalize_builder_key(rel_path: str, prefix: str) -> str fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_relative_path(rel_path)?
+    let stripped = strip_prefix_or_self(rel_path, "$prefix/")
+    let _ = vaelget.core.validate_relative_path(stripped)?
+    let full = "$prefix/$stripped"
+    let _ = vaelget.core.validate_relative_path(full)?
+    full
+}
+
+priv fn validate_archive_dir_path(raw_path: str) -> str fails { vaelget.core.CoreError } {
+    let trimmed = trim_trailing_slashes(raw_path)
+    if trimmed.is_empty() || trimmed == "." {
+        return ""
+    }
+    let norm = normalize_tar_rel_path(trimmed)?
+    reject_files_bin_entry(norm)?
+    norm
+}
+
+priv fn validate_archive_entry_path(raw_path: str) -> str fails { vaelget.core.CoreError } {
+    let norm = normalize_tar_rel_path(raw_path)?
+    if norm != "vpkg.json"
+        && norm != "vpkg.toml"
+        && norm != "CHECKSUMS.sha256"
+        && !norm.starts_with("bin/")
+        && !norm.starts_with("files/")
+        && !norm.starts_with("scripts/")
+    {
+        fail archive_err("unexpected entry outside vpkg.json/vpkg.toml/bin/files/scripts in .vpkg: $norm")
+    }
+    reject_files_bin_entry(norm)?
+    norm
+}
+
+priv fn normalize_tar_rel_path(raw_path: str) -> str fails { vaelget.core.CoreError } {
+    if raw_path.is_empty() || raw_path.starts_with("/") || raw_path.contains("\\") || raw_path.contains(":") {
+        fail archive_err("unsafe path in .vpkg archive: $raw_path")
+    }
+    let parts: Vec<str> = []
+    for seg in raw_path.split("/") {
+        if seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail archive_err("unsafe path in .vpkg archive: $raw_path")
+        }
+        parts.push(seg.clone())
+    }
+    let joined = std.text.join(parts, "/")
+    vaelget.core.validate_relative_path(joined)?
+}
+
+priv fn reject_files_bin_entry(norm: str) fails { vaelget.core.CoreError } {
+    if strip_prefix_opt(norm, "files/") is .Some(after_files) {
+        let first_seg = match try after_files.find("/") {
+            .Ok(pos) => after_files[0..pos].clone(),
+            .Err(_) => after_files,
+        }
+        if ascii_lower(first_seg) == "bin" {
+            fail archive_err("binaries must be placed in top-level bin/ rather than $norm")
+        }
+    }
+}
+
+priv fn verify_declared_scripts(b: VpkgBuilder) fails { vaelget.core.CoreError } {
+    let scripts: Vec<str> = []
+    if b.manifest.install.script is .Some(s) {
+        scripts.push(s.clone())
+    }
+    if b.manifest.install.uninstall_script is .Some(s) {
+        scripts.push(s.clone())
+    }
+    for script in scripts {
+        let normalized = strip_prefix_or_self(script, "scripts/")
+        let full = "scripts/$normalized"
+        if !b.entries.contains(script) && !b.entries.contains(full) {
+            fail archive_err("manifest script \"$script\" was not added to .vpkg archive")
+        }
+    }
+}
+
+priv fn check_payload_item(
+    entries: Map<str, BuilderEntry>,
+    src: str,
+    is_filtered: bool,
+    mut filtered_total: u64,
+    mut filtered_matched: u64,
+) fails { vaelget.core.CoreError } {
+    if src.starts_with("tmp:") {
+        return
+    }
+    let key = if src.starts_with("bin/") { src.clone() } else { "files/$src" }
+    let present = entries.contains(key)
+    if is_filtered {
+        filtered_total += 1
+        if present {
+            filtered_matched += 1
+        }
+    } else if !present {
+        fail archive_err("missing payload \"$src\"")
+    }
+}
+
+priv fn attach_source_dirs_and_write(
+    mut builder: VpkgBuilder,
+    src_dir: str,
+    output_path: str,
+) -> VpkgMetadata needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bin_dir = std.path.join(src_dir, "bin")
+    let has_bin = std.sys.Fs.exists(bin_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if has_bin {
+        builder.add_bins_dir(bin_dir)?
+    }
+    let files_dir = std.path.join(src_dir, "files")
+    let has_files = std.sys.Fs.exists(files_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if has_files {
+        builder.add_dir(files_dir)?
+    }
+    let scripts_dir = std.path.join(src_dir, "scripts")
+    let has_scripts = std.sys.Fs.exists(scripts_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if has_scripts {
+        builder.add_scripts_dir(scripts_dir)?
+    }
+    builder.write_to_file(output_path)?
+}
+
+priv fn collect_source_files(
+    dir: str,
+    prefix: str,
+    force_executable: bool,
+    mut out: Map<str, BuilderEntry>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let listing = std.sys.Fs.list(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let names: Vec<str> = []
+    for entry in listing {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let st = std.sys.Fs.lstat(path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if st.kind is .Symlink {
+            fail archive_err("refusing symlink in package source dir: $path")
+        }
+        let rel = "$prefix/$name"
+        let _ = vaelget.core.validate_relative_path(rel)?
+        reject_files_bin_entry(rel)?
+        match st.kind {
+            .Dir => collect_source_files(path, rel, force_executable, mut out)?,
+            .File => {
+                let bytes = read_regular_nofollow(path, MAX_VPKG_FILE_BYTES)?
+                ensure_file_size_within_limit(rel, bytes.len())?
+                let executable = force_executable || (st.mode & EXEC_BIT_MASK) != 0u16
+                out.insert(rel, BuilderEntry { data: bytes, executable: executable })
+            },
+            _ => fail archive_err("refusing non-regular entry in package source dir: $path"),
+        }
+    }
+}
+
+priv fn ensure_real_directory(dir: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let st = std.sys.Fs.lstat(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if !(st.kind is .Dir) {
+        fail archive_err("$dir must be a real directory")
+    }
+}
+
+priv fn ensure_dir_nofollow(dir: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if exists {
+        ensure_real_directory(dir)?
+    } else {
+        std.sys.Fs.make_dir_all(dir) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+}
+
+priv fn ensure_parent_dirs_nofollow(base_dir: str, rel_path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let segs = rel_path.split("/")
+    if segs.len() <= 1 {
+        return
+    }
+    let cur = base_dir.clone()
+    for i in 0..segs.len() - 1 {
+        cur = std.path.join(cur, segs[i])
+        let exists = std.sys.Fs.exists(cur) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if exists {
+            ensure_real_directory(cur)?
+        } else {
+            std.sys.Fs.create_dir(cur) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+        }
+    }
+}
+
+priv fn read_regular_nofollow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn write_new_file(path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let wres = try std.sys.Fs.write_all(fd, data)
+    let mres: Result<(), std.sys.IoError> = if wres.is_ok() && executable {
+        if std.sys.Fs.native_fd(fd) is .Some(_) {
+            try std.sys.set_file_mode(fd, MODE_EXEC)
+        } else {
+            .Ok(())
+        }
+    } else {
+        .Ok(())
+    }
+    let cres = try std.sys.Fs.close(move fd)
+    if wres is .Err(err) {
+        fail vaelget.core.io_error(err)
+    }
+    if mres is .Err(err) {
+        fail vaelget.core.io_error(err)
+    }
+    if cres is .Err(err) {
+        fail vaelget.core.io_error(err)
+    }
+}
+
+priv fn replace_file_nofollow(path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if !(st.kind is .File) {
+            fail archive_err("refusing to overwrite non-regular destination: $path")
+        }
+        std.sys.Fs.remove(path) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+    }
+    write_new_file(path, data, executable)?
+}
+
+priv fn ensure_file_size_within_limit(rel: str, len: u64) fails { vaelget.core.CoreError } {
+    if len > MAX_VPKG_FILE_BYTES {
+        fail archive_err(".vpkg entry $rel exceeds maximum file size limit ($MAX_VPKG_FILE_BYTES bytes)")
+    }
+}
+
+priv fn sorted_builder_keys(entries: Map<str, BuilderEntry>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in entries.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+priv fn has_windows_exec_ext(name: str) -> bool {
+    let lower = ascii_lower(name)
+    lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+priv fn contains_key_ignore_ascii_case(keys: Vec<str>, target: str) -> bool {
+    let lower = ascii_lower(target)
+    for k in keys {
+        if ascii_lower(k) == lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_any_payload_prefix(keys: Vec<str>) -> bool {
+    for k in keys {
+        if k.starts_with("files/") || k.starts_with("bin/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_prefix_entry(keys: Vec<str>, prefix: str) -> bool {
+    for k in keys {
+        if k.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_from_slice(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn archive_err(message: str) -> vaelget.core.CoreError {
+    vaelget.core.CoreError.Archive { message: message.clone() }
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) && s.len() >= prefix.len() {
+        .Some(s[prefix.len()..s.len()].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn strip_prefix_or_self(s: str, prefix: str) -> str {
+    match strip_prefix_opt(s, prefix) {
+        .Some(rest) => rest,
+        .None => s.clone(),
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed {} => s.clone(),
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        0
+    } else if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}

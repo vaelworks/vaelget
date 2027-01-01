@@ -1,0 +1,388 @@
+namespace vaelget.state;
+
+/// Status of a persisted machine configuration run.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DscRunStatus {
+    /// Execution is in progress.
+    Running,
+    /// Execution is checkpointed pending a reboot.
+    AwaitingReboot,
+    /// All steps have finished.
+    Completed,
+    /// Execution failed.
+    Failed,
+}
+
+/// Returns the canonical database representation.
+pub fn DscRunStatus.as_str(s: DscRunStatus) -> str {
+    match s {
+        .Running => "running",
+        .AwaitingReboot => "awaiting_reboot",
+        .Completed => "completed",
+        .Failed => "failed",
+    }
+}
+
+/// Parses a `DscRunStatus` from its canonical database representation.
+pub fn DscRunStatus.parse(raw: str) -> DscRunStatus fails { vaelget.core.CoreError } {
+    match raw {
+        "running" => .Running,
+        "awaiting_reboot" => .AwaitingReboot,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        _ => fail record_error("invalid DscRunStatus: $raw"),
+    }
+}
+
+/// Status of a persisted machine configuration step.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DscStepStatus {
+    /// The step has not started.
+    Pending,
+    /// The step may have started applying external changes.
+    Running,
+    /// The step completed.
+    Completed,
+    /// The step was skipped.
+    Skipped,
+    /// The step awaits a reboot.
+    RebootPending,
+    /// The step failed.
+    Failed,
+}
+
+/// Returns the canonical database representation.
+pub fn DscStepStatus.as_str(s: DscStepStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Running => "running",
+        .Completed => "completed",
+        .Skipped => "skipped",
+        .RebootPending => "reboot_pending",
+        .Failed => "failed",
+    }
+}
+
+/// Parses a `DscStepStatus` from its canonical database representation.
+pub fn DscStepStatus.parse(raw: str) -> DscStepStatus fails { vaelget.core.CoreError } {
+    match raw {
+        "pending" => .Pending,
+        "running" => .Running,
+        "completed" => .Completed,
+        "skipped" => .Skipped,
+        "reboot_pending" => .RebootPending,
+        "failed" => .Failed,
+        _ => fail record_error("invalid DscStepStatus: $raw"),
+    }
+}
+
+/// Persisted checkpoint for a machine configuration run.
+@derive(Eq, Show)
+pub struct DscRunRecord {
+    pub run_id: str,
+    pub profile_id: str,
+    pub profile_sha256: str,
+    pub profile_path: Option<str>,
+    pub status: DscRunStatus,
+    pub reboot_policy: str,
+    pub reboot_reason: Option<str>,
+    pub started_at: str,
+    pub updated_at: str,
+    pub boot_id: Option<str>,
+    pub resume_scope: Option<str>,
+    pub target_triple: str,
+    pub profile_section: Option<str>,
+}
+
+/// Persisted checkpoint for one step of a machine configuration run.
+@derive(Eq, Show)
+pub struct DscStepRecord {
+    pub run_id: str,
+    pub seq: i64,
+    pub step_id: str,
+    pub scope: str,
+    pub ensure: str,
+    pub status: DscStepStatus,
+    pub action: str,
+    pub detail: Option<str>,
+    pub reboot_triggered: bool,
+    pub updated_at: str,
+    pub target_version: Option<str>,
+}
+
+priv fn read_dsc_run(rows: bsqlite.RowSet, i: u64) -> DscRunRecord fails { vaelget.core.CoreError } {
+    DscRunRecord {
+        run_id: row_str(rows, i, 0)?,
+        profile_id: row_str(rows, i, 1)?,
+        profile_sha256: row_str(rows, i, 2)?,
+        profile_path: row_opt_str(rows, i, 3)?,
+        status: DscRunStatus.parse(row_str(rows, i, 4)?)?,
+        reboot_policy: row_str(rows, i, 5)?,
+        reboot_reason: row_opt_str(rows, i, 6)?,
+        started_at: row_str(rows, i, 7)?,
+        updated_at: row_str(rows, i, 8)?,
+        boot_id: row_opt_str(rows, i, 9)?,
+        resume_scope: row_opt_str(rows, i, 10)?,
+        target_triple: row_str(rows, i, 11)?,
+        profile_section: row_opt_str(rows, i, 12)?,
+    }
+}
+
+priv fn read_dsc_step(rows: bsqlite.RowSet, i: u64) -> DscStepRecord fails { vaelget.core.CoreError } {
+    DscStepRecord {
+        run_id: row_str(rows, i, 0)?,
+        seq: row_i64(rows, i, 1)?,
+        step_id: row_str(rows, i, 2)?,
+        scope: row_str(rows, i, 3)?,
+        ensure: row_str(rows, i, 4)?,
+        status: DscStepStatus.parse(row_str(rows, i, 5)?)?,
+        action: row_str(rows, i, 6)?,
+        detail: row_opt_str(rows, i, 7)?,
+        reboot_triggered: row_bool(rows, i, 8)?,
+        updated_at: row_str(rows, i, 9)?,
+        target_version: row_opt_str(rows, i, 10)?,
+    }
+}
+
+priv fn write_dsc_step_update(
+    mut db: bsqlite.Database,
+    run_id: str,
+    step: DscStepRecord,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if step.run_id != run_id {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "DSC step owner mismatch" }
+    }
+    let changed = exec_params_changes(
+        mut db,
+        "UPDATE dsc_run_steps SET status=?3,detail=?4,reboot_triggered=?5,updated_at=?6 WHERE run_id=?1 AND step_id=?2",
+        [
+            bsqlite.OwnedVal.text(run_id),
+            bsqlite.OwnedVal.text(step.step_id),
+            bsqlite.OwnedVal.text(step.status.as_str()),
+            opt_text_param(step.detail),
+            bsqlite.OwnedVal.bool(step.reboot_triggered),
+            bsqlite.OwnedVal.text(step.updated_at),
+        ],
+        "could not update DSC step",
+    )?
+    if changed == 0 {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "DSC step not found" }
+    }
+}
+
+priv fn read_dsc_steps_on(
+    mut db: bsqlite.Database,
+    run_id: str,
+) -> Vec<DscStepRecord> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut db,
+        "SELECT run_id,seq,step_id,scope,ensure,status,action,detail,reboot_triggered,updated_at,target_version FROM dsc_run_steps WHERE run_id=?1 ORDER BY seq,step_id",
+        [bsqlite.OwnedVal.text(run_id)],
+        "could not query DSC steps",
+    )?
+    let out: Vec<DscStepRecord> = []
+    for i in 0..rows.len() {
+        out.push(read_dsc_step(rows, i)?)
+    }
+    out
+}
+
+/// Atomically creates a run and all its initial steps.
+pub fn StateStore.create_dsc_run(
+    mut s: StateStore,
+    run: DscRunRecord,
+    steps: Vec<DscStepRecord>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    run_tx(mut s.db, "could not commit DSC run") { tx =>
+        try {
+            exec_params_sql(
+                mut tx,
+                "INSERT INTO dsc_runs(run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at,boot_id,resume_scope,target_triple,profile_section) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                [
+                    bsqlite.OwnedVal.text(run.run_id),
+                    bsqlite.OwnedVal.text(run.profile_id),
+                    bsqlite.OwnedVal.text(run.profile_sha256),
+                    opt_text_param(run.profile_path),
+                    bsqlite.OwnedVal.text(run.status.as_str()),
+                    bsqlite.OwnedVal.text(run.reboot_policy),
+                    opt_text_param(run.reboot_reason),
+                    bsqlite.OwnedVal.text(run.started_at),
+                    bsqlite.OwnedVal.text(run.updated_at),
+                    opt_text_param(run.boot_id),
+                    opt_text_param(run.resume_scope),
+                    bsqlite.OwnedVal.text(run.target_triple),
+                    opt_text_param(run.profile_section),
+                ],
+                "could not create DSC run",
+            )?
+            for step in steps {
+                if step.run_id != run.run_id {
+                    fail vaelget.core.CoreError.InvalidIdentity { message: "DSC step owner mismatch" }
+                }
+                exec_params_sql(
+                    mut tx,
+                    "INSERT INTO dsc_run_steps(run_id,seq,step_id,scope,ensure,status,action,detail,reboot_triggered,updated_at,target_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    [
+                        bsqlite.OwnedVal.text(step.run_id),
+                        bsqlite.OwnedVal.Int(step.seq),
+                        bsqlite.OwnedVal.text(step.step_id),
+                        bsqlite.OwnedVal.text(step.scope),
+                        bsqlite.OwnedVal.text(step.ensure),
+                        bsqlite.OwnedVal.text(step.status.as_str()),
+                        bsqlite.OwnedVal.text(step.action),
+                        opt_text_param(step.detail),
+                        bsqlite.OwnedVal.bool(step.reboot_triggered),
+                        bsqlite.OwnedVal.text(step.updated_at),
+                        opt_text_param(step.target_version),
+                    ],
+                    "could not create DSC step",
+                )?
+            }
+        }
+    }?
+}
+
+/// Inserts or updates a step for `run_id`; mismatched owners fail closed.
+pub fn StateStore.upsert_dsc_step(
+    mut s: StateStore,
+    run_id: str,
+    step: DscStepRecord,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if step.run_id != run_id {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "DSC step owner mismatch" }
+    }
+    exec_params_sql(
+        mut s.db,
+        "INSERT INTO dsc_run_steps(run_id,seq,step_id,scope,ensure,status,action,detail,reboot_triggered,updated_at,target_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(run_id,step_id) DO UPDATE SET seq=excluded.seq,scope=excluded.scope,ensure=excluded.ensure,status=excluded.status,action=excluded.action,detail=excluded.detail,reboot_triggered=excluded.reboot_triggered,updated_at=excluded.updated_at,target_version=excluded.target_version",
+        [
+            bsqlite.OwnedVal.text(run_id),
+            bsqlite.OwnedVal.Int(step.seq),
+            bsqlite.OwnedVal.text(step.step_id),
+            bsqlite.OwnedVal.text(step.scope),
+            bsqlite.OwnedVal.text(step.ensure),
+            bsqlite.OwnedVal.text(step.status.as_str()),
+            bsqlite.OwnedVal.text(step.action),
+            opt_text_param(step.detail),
+            bsqlite.OwnedVal.bool(step.reboot_triggered),
+            bsqlite.OwnedVal.text(step.updated_at),
+            opt_text_param(step.target_version),
+        ],
+        "could not upsert DSC step",
+    )?
+}
+
+/// Commits an existing step update and its run transition atomically.
+pub fn StateStore.record_dsc_step_and_run_status(
+    mut s: StateStore,
+    run_id: str,
+    step: DscStepRecord,
+    status: DscRunStatus,
+    reboot_reason: Option<str>,
+    boot_id: Option<str>,
+    resume_scope: Option<str>,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    run_tx(mut s.db, "could not commit DSC checkpoint") { tx =>
+        try {
+            write_dsc_step_update(mut tx, run_id, step)?
+            let changed = exec_params_changes(
+                mut tx,
+                "UPDATE dsc_runs SET status=?2,reboot_reason=?3,boot_id=?4,resume_scope=?5,updated_at=?6 WHERE run_id=?1",
+                [
+                    bsqlite.OwnedVal.text(run_id),
+                    bsqlite.OwnedVal.text(status.as_str()),
+                    opt_text_param(reboot_reason),
+                    opt_text_param(boot_id),
+                    opt_text_param(resume_scope),
+                    bsqlite.OwnedVal.text(step.updated_at),
+                ],
+                "could not update DSC checkpoint",
+            )?
+            if changed == 0 {
+                fail vaelget.core.CoreError.InvalidIdentity { message: "DSC run not found" }
+            }
+        }
+    }?
+}
+
+/// Updates the status and reboot reason; completion also discards reboot metadata.
+pub fn StateStore.update_dsc_run_status(
+    mut s: StateStore,
+    run_id: str,
+    status: DscRunStatus,
+    reboot_reason: Option<str>,
+    updated_at: str,
+) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let changed = exec_params_changes(
+        mut s.db,
+        "UPDATE dsc_runs SET status=?2,reboot_reason=?3,updated_at=?4,boot_id=CASE WHEN ?2='completed' THEN NULL ELSE boot_id END,resume_scope=CASE WHEN ?2='completed' THEN NULL ELSE resume_scope END WHERE run_id=?1",
+        [
+            bsqlite.OwnedVal.text(run_id),
+            bsqlite.OwnedVal.text(status.as_str()),
+            opt_text_param(reboot_reason),
+            bsqlite.OwnedVal.text(updated_at),
+        ],
+        "could not update DSC run",
+    )?
+    if changed == 0 {
+        fail vaelget.core.CoreError.InvalidIdentity { message: "DSC run not found" }
+    }
+}
+
+/// Loads a run and its ordered steps from the same database snapshot.
+pub fn StateStore.get_dsc_run(
+    mut s: StateStore,
+    run_id: str,
+) -> Option<(DscRunRecord, Vec<DscStepRecord>)> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let run_rows = query_params_sql(
+        mut s.db,
+        "SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at,boot_id,resume_scope,target_triple,profile_section FROM dsc_runs WHERE run_id=?1",
+        [bsqlite.OwnedVal.text(run_id)],
+        "could not read DSC run",
+    )?
+    if run_rows.is_empty() {
+        return .None
+    }
+    let run = read_dsc_run(run_rows, 0)?
+    let steps = read_dsc_steps_on(mut s.db, run_id)?
+    .Some((run, steps))
+}
+
+/// Returns ordered steps for `run_id`.
+pub fn StateStore.list_dsc_steps(
+    mut s: StateStore,
+    run_id: str,
+) -> Vec<DscStepRecord> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    read_dsc_steps_on(mut s.db, run_id)?
+}
+
+/// Returns the most recently updated run, breaking timestamp ties by insertion order.
+pub fn StateStore.latest_dsc_run(
+    mut s: StateStore,
+    profile_id: Option<str>,
+) -> Option<(DscRunRecord, Vec<DscStepRecord>)> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_params_sql(
+        mut s.db,
+        "SELECT run_id FROM dsc_runs WHERE (?1 IS NULL OR profile_id=?1) ORDER BY updated_at DESC,rowid DESC LIMIT 1",
+        [opt_text_param(profile_id)],
+        "could not query latest DSC run",
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let id = row_str(rows, 0, 0)?
+    s.get_dsc_run(id)?
+}
+
+/// Lists runs by most recent update, breaking ties by insertion order.
+pub fn StateStore.list_dsc_runs(mut s: StateStore) -> Vec<DscRunRecord> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let rows = query_sql(
+        mut s.db,
+        "SELECT run_id,profile_id,profile_sha256,profile_path,status,reboot_policy,reboot_reason,started_at,updated_at,boot_id,resume_scope,target_triple,profile_section FROM dsc_runs ORDER BY updated_at DESC,rowid DESC",
+        "could not query DSC runs",
+    )?
+    let out: Vec<DscRunRecord> = []
+    for i in 0..rows.len() {
+        out.push(read_dsc_run(rows, i)?)
+    }
+    out
+}

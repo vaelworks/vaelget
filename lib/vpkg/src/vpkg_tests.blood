@@ -1,0 +1,575 @@
+namespace vaelget.vpkg;
+
+priv fn t_mkdir(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn t_write(path: str, text: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.write_text(path, text) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn t_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.read(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn t_exists(path: str) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.exists(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn t_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn t_symlink(target: str, link: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.symlink(target, link) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn raw_tar_vpkg(entries: Vec<(str, str, tar.Kind, str)>) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let opts = tar.Options {
+        validate_paths: false,
+        allow_backslash: true,
+        fold_ascii_case: false,
+        skip_root_entry: false,
+    }
+    let w = tar.Writer.for_format(.Gnu, opts)
+    let tar_buf: Vec<u8> = []
+    for entry in entries {
+        let (path, link, kind, body) = entry
+        let body_bytes = std.bytes.of_str(body)
+        let hdr = tar.Header {
+            path: path.clone(),
+            link: link.clone(),
+            kind: kind,
+            size: if kind is .Regular { body_bytes.len() } else { 0 },
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            uname: "",
+            gname: "",
+        }
+        if kind is .Regular {
+            w.write_entry(hdr, body_bytes.view_of(), mut tar_buf) catch {
+                e => fail vaelget.core.CoreError.Archive { message: std.text.show(e) },
+            }
+        } else {
+            w.begin_entry(hdr, mut tar_buf) catch {
+                e => fail vaelget.core.CoreError.Archive { message: std.text.show(e) },
+            }
+            w.end_entry(mut tar_buf) catch {
+                e => fail vaelget.core.CoreError.Archive { message: std.text.show(e) },
+            }
+        }
+    }
+    w.finish(mut tar_buf) catch {
+        e => fail vaelget.core.CoreError.Archive { message: std.text.show(e) },
+    }
+    std.compress.zstd.compress(tar_buf.view_of())
+}
+
+priv fn test_signing_key(seed_byte: u8) -> vaelget.core.SigningKeyPair {
+    let seed: [u8; 32] = [seed_byte; 32]
+    vaelget.core.SigningKeyPair.from_seed(seed)
+}
+
+priv fn case_deterministic_pack(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let src = std.path.join(base, "src")
+    t_mkdir(std.path.join(src, "bin"))?
+    t_mkdir(std.path.join(src, "files/assets"))?
+    t_mkdir(std.path.join(src, "scripts"))?
+
+    let toml_raw = """
+schema_version = 1
+
+[package]
+id = "neotales/hello-vpkg"
+name = "Hello Vpkg"
+version = "0.1.0"
+kind = "package"
+
+[install]
+script = "scripts/install.js"
+"""
+    t_write(std.path.join(src, "vpkg.toml"), toml_raw)?
+    t_write(std.path.join(src, "bin/hello"), "#!/bin/sh\necho hello\n")?
+    t_write(std.path.join(src, "files/assets/note.txt"), "note\n")?
+    t_write(
+        std.path.join(src, "scripts/install.js"),
+        "export function install(vg) { vg.installBin('bin/hello'); }\n",
+    )?
+
+    let vpkg_a = std.path.join(base, "a.vpkg")
+    let vpkg_b = std.path.join(base, "b.vpkg")
+    let meta_a = pack_vpkg_from_dir(src, vpkg_a)?
+    let meta_b = pack_vpkg_from_dir(src, vpkg_b)?
+    assert(meta_a.sha256 == meta_b.sha256)
+    assert(meta_a.archive_bytes == meta_b.archive_bytes)
+    assert(meta_a.file_count == 3)
+    assert(t_read(vpkg_a)? == t_read(vpkg_b)?)
+
+    let info = inspect_vpkg(vpkg_a)?
+    assert(!info.is_manifest_only())
+    assert(info.manifest.package.id.as_str() == "neotales/hello-vpkg")
+    assert(info.checksums.contains("bin/hello"))
+    assert(info.checksums.contains("files/assets/note.txt"))
+    assert(info.checksums.contains("scripts/install.js"))
+    assert(info.checksums.contains("vpkg.toml"))
+
+    // Wrong archive hash fails closed and leaves staging untouched.
+    let staging = std.path.join(base, "staging")
+    let bad_hash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert((try unpack_vpkg(vpkg_a, staging, .Some(bad_hash), [], .None)).is_err())
+    assert(!t_exists(staging)?)
+
+    let unpacked = unpack_vpkg(vpkg_a, staging, .Some(meta_a.sha256), [], .None)?
+    assert(!unpacked.is_manifest_only())
+    assert(unpacked.bin_files == ["hello"])
+    assert(unpacked.staging_files == ["bin/hello", "assets/note.txt"])
+    assert(unpacked.install_script.is_some())
+    assert(t_lstat(std.path.join(staging, "bin/hello"))?.kind is .File)
+    assert(t_lstat(std.path.join(staging, "assets/note.txt"))?.kind is .File)
+}
+
+test "deterministic packing inspects and unpacks vpkg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-det")?
+        let r = try { case_deterministic_pack(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_builder(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let src = std.path.join(base, "src")
+    t_mkdir(std.path.join(src, "bin"))?
+    t_mkdir(std.path.join(src, "scripts"))?
+
+    let toml_raw = """
+schema_version = 1
+
+[package]
+id = "neotales/builder-app"
+name = "Builder App"
+version = "1.2.3"
+kind = "package"
+
+[install]
+script = "scripts/install.js"
+"""
+    let payload = "#!/bin/sh\necho built\n"
+    let script = "export function install(vg) { vg.installBin('bin/built'); }\n"
+    t_write(std.path.join(src, "vpkg.toml"), toml_raw)?
+    t_write(std.path.join(src, "bin/built"), payload)?
+    t_write(std.path.join(src, "scripts/install.js"), script)?
+
+    let packed_path = std.path.join(base, "packed.vpkg")
+    let packed_meta = pack_vpkg_from_dir(src, packed_path)?
+
+    let b = VpkgBuilder.from_toml(toml_raw)?
+    b.compression_level(3)
+    b.add_bin("built", std.bytes.of_str(payload).view_of())?
+    b.add_script("install.js", std.bytes.of_str(script).view_of())?
+    assert(b.manifest().package.id.as_str() == "neotales/builder-app")
+    assert(b.manifest_toml() == toml_raw)
+    let (_, built_meta) = b.build_bytes()?
+    assert(built_meta.sha256 == packed_meta.sha256)
+    assert(built_meta.archive_bytes == packed_meta.archive_bytes)
+    assert(built_meta.file_count == 2)
+
+    // for_binary builds a single-binary .vpkg in memory without a manifest file.
+    let bin_id = vaelget.core.PackageId.new("neotales/mycli")?
+    let bin_builder = VpkgBuilder.for_binary(bin_id, "0.3.0", "mycli", std.bytes.of_str("#!/bin/sh\necho cli\n").view_of())?
+    let bin_vpkg = std.path.join(base, "mycli.vpkg")
+    let bin_meta = bin_builder.write_to_file(bin_vpkg)?
+    assert(bin_meta.file_count == 1)
+    let bin_info = inspect_vpkg(bin_vpkg)?
+    assert(bin_info.manifest.package.id.as_str() == "neotales/mycli")
+    assert(bin_info.manifest.package.version == "0.3.0")
+    assert(bin_info.manifest.install.bin.is_some())
+    assert(bin_info.checksums.contains("bin/mycli"))
+
+    // from_manifest_json embeds vpkg.json rather than vpkg.toml.
+    let parsed = vaelget.manifest.VaelManifest.parse(toml_raw, .Toml)?
+    let jb = VpkgBuilder.from_manifest_json(parsed)?
+    jb.add_bin("built", std.bytes.of_str(payload).view_of())?
+    jb.add_script("install.js", std.bytes.of_str(script).view_of())?
+    let (json_bytes, _) = jb.build_bytes()?
+    let json_info = inspect_vpkg_bytes(json_bytes.view_of())?
+    assert(json_info.entries.contains("vpkg.json"))
+    assert(!json_info.entries.contains("vpkg.toml"))
+
+    // Unpack JSON-manifest archive and check manifest_toml is synthesized.
+    let stage = std.path.join(base, "json-stage")
+    let unpacked = unpack_vpkg_bytes(json_bytes.view_of(), stage, .None, [], .None)?
+    assert(!unpacked.manifest_toml.is_empty())
+    assert(unpacked.bin_files == ["built"])
+
+    // files/bin/... is rejected in both VpkgBuilder and directory packing.
+    assert((try b.add_file("bin/wrong", std.bytes.of_str("x").view_of(), true)).is_err())
+    let bad_src = std.path.join(base, "bad-src")
+    t_mkdir(std.path.join(bad_src, "files/bin"))?
+    t_write(std.path.join(bad_src, "vpkg.toml"), toml_raw)?
+    t_write(std.path.join(bad_src, "files/bin/wrong"), "x")?
+    assert((try pack_vpkg_from_dir(bad_src, std.path.join(base, "bad.vpkg"))).is_err())
+}
+
+test "builder matches dir pack and supports for_binary and json manifest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-builder")?
+        let r = try { case_builder(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_manifest_only(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let ext_toml = """
+schema_version = 1
+
+[package]
+id = "neotales/ext-tool"
+name = "External Tool"
+version = "0.5.0"
+kind = "external"
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.invalid/ext-tool.tar.gz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[install]
+script = "scripts/install.js"
+"""
+    let ext_builder = VpkgBuilder.from_toml(ext_toml)?
+    assert((try ext_builder.add_file("note.txt", std.bytes.of_str("nope").view_of(), false)).is_err())
+    assert((try ext_builder.add_bin("nope", std.bytes.of_str("nope").view_of())).is_err())
+    ext_builder.add_script("install.js", std.bytes.of_str("export function install(vg) {}\n").view_of())?
+    let (ext_bytes, ext_meta) = ext_builder.build_bytes()?
+    assert(ext_meta.file_count == 1)
+
+    let ext_info = inspect_vpkg_bytes(ext_bytes.view_of())?
+    assert(ext_info.is_manifest_only())
+    let ext_stage = std.path.join(base, "ext-stage")
+    let ext_unpacked = unpack_vpkg_bytes(ext_bytes.view_of(), ext_stage, .None, [], .None)?
+    assert(ext_unpacked.is_manifest_only())
+    assert(ext_unpacked.install_script.is_some())
+
+    let meta_src = std.path.join(base, "meta-src")
+    t_mkdir(meta_src)?
+    t_write(
+        std.path.join(meta_src, "vpkg.toml"),
+        """
+schema_version = 1
+
+[package]
+id = "neotales/meta-bundle"
+name = "Meta Bundle"
+version = "2.0.0"
+kind = "meta"
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "neotales/ext-tool"
+""",
+    )?
+    let meta_vpkg = std.path.join(base, "meta-bundle.vpkg")
+    let meta_packed = pack_vpkg_from_dir(meta_src, meta_vpkg)?
+    assert(meta_packed.file_count == 0)
+    let meta_info = inspect_vpkg(meta_vpkg)?
+    assert(meta_info.is_manifest_only())
+
+    let meta_stage = std.path.join(base, "meta-stage")
+    let meta_unpacked = unpack_vpkg(meta_vpkg, meta_stage, .Some(meta_packed.sha256), [], .None)?
+    assert(meta_unpacked.is_manifest_only())
+    assert(meta_unpacked.install_script.is_none())
+
+    let meta_builder = VpkgBuilder.new(meta_info.manifest)?
+    assert((try meta_builder.add_script("install.js", std.bytes.of_str("").view_of())).is_err())
+}
+
+test "manifest-only external and meta vpkg containers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-meta")?
+        let r = try { case_manifest_only(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_signatures(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let id = vaelget.core.PackageId.new("neotales/signed")?
+    let builder = VpkgBuilder.for_binary(id, "1.0.0", "app", std.bytes.of_str("binary-content").view_of())?
+    let artifact = std.path.join(base, "signed.vpkg")
+    let meta = builder.write_to_file(artifact)?
+
+    let key = test_signing_key(7u8)
+    let other = test_signing_key(9u8)
+    let (sidecar, _) = sign_artifact_file(artifact, key, .None)?
+    assert(sidecar == "$artifact.sig")
+
+    // Default sidecar verifies and unpacks.
+    let stage_ok = std.path.join(base, "stage-ok")
+    let unpacked = unpack_vpkg(artifact, stage_ok, .Some(meta.sha256), [key.public_key()], .None)?
+    assert(unpacked.bin_files == ["app"])
+
+    // Wrong key fails closed.
+    let stage_bad = std.path.join(base, "stage-bad")
+    assert((try unpack_vpkg(artifact, stage_bad, .None, [other.public_key()], .Some(sidecar.clone()))).is_err())
+    assert(!t_exists(stage_bad)?)
+
+    // Detached sig without trusted keys fails closed.
+    assert((try unpack_vpkg(artifact, stage_bad, .None, [], .Some(sidecar.clone()))).is_err())
+
+    // Tampered artifact fails closed.
+    t_write(artifact, "tampered")?
+    assert((try verify_artifact_signature(artifact, .None, [key.public_key()])).is_err())
+    assert((try unpack_vpkg(artifact, stage_bad, .None, [key.public_key()], .None)).is_err())
+}
+
+test "signature verification succeeds and rejects tampered or wrong key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-sig")?
+        let r = try { case_signatures(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_rejects(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let manifest_toml = """
+schema_version = 1
+[package]
+id = "neotales/check"
+name = "Check"
+version = "1.0.0"
+kind = "package"
+"""
+    let manifest_json = "{\"schema_version\":1,\"package\":{\"id\":\"neotales/dual\",\"version\":\"1.0.0\"}}"
+    let bad_sum = "0000000000000000000000000000000000000000000000000000000000000000"
+
+    // 1. Per-file checksum mismatch.
+    let bad_cksum = "$bad_sum  vpkg.toml\n"
+    let tampered = raw_tar_vpkg([
+        ("CHECKSUMS.sha256", "", .Regular, bad_cksum),
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+    ])?
+    assert((try inspect_vpkg_bytes(tampered.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(tampered.view_of(), std.path.join(base, "t1"), .None, [], .None)).is_err())
+
+    // 2. Dual manifests (both vpkg.json and vpkg.toml).
+    let dual_cksum = "${vaelget.core.sha256_hex(std.bytes.of_str(manifest_json).view_of())}  vpkg.json\n${vaelget.core.sha256_hex(std.bytes.of_str(manifest_toml).view_of())}  vpkg.toml\n"
+    let dual = raw_tar_vpkg([
+        ("CHECKSUMS.sha256", "", .Regular, dual_cksum),
+        ("vpkg.json", "", .Regular, manifest_json),
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+    ])?
+    assert((try inspect_vpkg_bytes(dual.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(dual.view_of(), std.path.join(base, "t2"), .None, [], .None)).is_err())
+
+    // 3. Case-insensitive path collision.
+    let collide = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/Config.txt", "", .Regular, "A"),
+        ("files/config.txt", "", .Regular, "B"),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(collide.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(collide.view_of(), std.path.join(base, "t3"), .None, [], .None)).is_err())
+
+    // 4. Path traversal with ..
+    let trav = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/../escape.txt", "", .Regular, "bad"),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(trav.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(trav.view_of(), std.path.join(base, "t4"), .None, [], .None)).is_err())
+
+    // 5. Symlink entry.
+    let sym = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/link", "/etc/passwd", .Symlink, ""),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(sym.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(sym.view_of(), std.path.join(base, "t5"), .None, [], .None)).is_err())
+
+    // 6. Hardlink entry.
+    let hard = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/hard", "vpkg.toml", .Hardlink, ""),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(hard.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(hard.view_of(), std.path.join(base, "t6"), .None, [], .None)).is_err())
+
+    // 7. files/bin/ entry inside raw archive.
+    let fbin = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/bin/sneaky", "", .Regular, "bad"),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(fbin.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(fbin.view_of(), std.path.join(base, "t7"), .None, [], .None)).is_err())
+
+    // 8. Duplicate exact entry.
+    let dup = raw_tar_vpkg([
+        ("vpkg.toml", "", .Regular, manifest_toml.clone()),
+        ("files/a.txt", "", .Regular, "1"),
+        ("files/a.txt", "", .Regular, "2"),
+        ("CHECKSUMS.sha256", "", .Regular, ""),
+    ])?
+    assert((try inspect_vpkg_bytes(dup.view_of())).is_err())
+}
+
+test "rejects checksum mismatch, dual manifests, collisions, traversal, and links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-reject")?
+        let r = try { case_rejects(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_host_symlinks(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let real_file = std.path.join(base, "real.txt")
+    t_write(real_file, "secret")?
+
+    let src = std.path.join(base, "src")
+    t_mkdir(std.path.join(src, "files"))?
+    t_write(
+        std.path.join(src, "vpkg.toml"),
+        """
+schema_version = 1
+[package]
+id = "neotales/sym-src"
+version = "1.0.0"
+""",
+    )?
+    t_symlink(real_file, std.path.join(src, "files/escape.txt"))?
+    assert((try pack_vpkg_from_dir(src, std.path.join(base, "out.vpkg"))).is_err())
+
+    // Symlinked .vpkg file must fail inspect and unpack.
+    let id = vaelget.core.PackageId.new("neotales/real")?
+    let b = VpkgBuilder.for_binary(id, "1.0.0", "app", std.bytes.of_str("bin").view_of())?
+    let real_vpkg = std.path.join(base, "real.vpkg")
+    let _ = b.write_to_file(real_vpkg)?
+    let sym_vpkg = std.path.join(base, "sym.vpkg")
+    t_symlink(real_vpkg, sym_vpkg)?
+    assert((try inspect_vpkg(sym_vpkg)).is_err())
+    assert((try unpack_vpkg(sym_vpkg, std.path.join(base, "stage1"), .None, [], .None)).is_err())
+
+    // Symlinked staging directory must fail unpack.
+    let target_dir = std.path.join(base, "outside")
+    t_mkdir(target_dir)?
+    let sym_stage = std.path.join(base, "sym-stage")
+    t_symlink(target_dir, sym_stage)?
+    assert((try unpack_vpkg(real_vpkg, sym_stage, .None, [], .None)).is_err())
+}
+
+test "rejects host symlinks in source dir, archive path, and staging dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-sym")?
+        let r = try { case_host_symlinks(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_bomb_and_payloads(base: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let b = VpkgBuilder.from_toml(
+        """
+schema_version = 1
+[package]
+id = "neotales/bomb-test"
+version = "0.1.0"
+""",
+    )?
+    // 18 MiB of zeros compresses well under 32 KiB (>100:1 past the 16 MiB floor).
+    let zeros = Vec.filled<u8>(18 * 1024 * 1024, 0u8)
+    b.add_file("zero.bin", zeros.view_of(), false)?
+    let (bytes, _) = b.build_bytes()?
+    assert(bytes.len() < 32 * 1024)
+    assert((try inspect_vpkg_bytes(bytes.view_of())).is_err())
+    assert((try unpack_vpkg_bytes(bytes.view_of(), base, .None, [], .None)).is_err())
+
+    // Declared payload enforcement.
+    let missing_bin = VpkgBuilder.from_toml(
+        """
+[package]
+id = "neotales/missing"
+version = "1.0.0"
+[install]
+bin = "bin/app"
+""",
+    )?
+    assert((try missing_bin.build_bytes()).is_err())
+    missing_bin.add_bin("app", std.bytes.of_str("ok").view_of())?
+    let (_, ok_meta) = missing_bin.build_bytes()?
+    assert(ok_meta.file_count == 1)
+
+    // Platform-filtered payloads require at least one match across categories.
+    let filtered = VpkgBuilder.from_toml(
+        """
+[package]
+id = "neotales/filtered"
+version = "1.0.0"
+[[install.bins]]
+src = "tool"
+os = ["linux"]
+[[install.copy_dirs]]
+src = "windows-data"
+root = "data"
+dest = "windows-data"
+os = ["windows"]
+""",
+    )?
+    assert((try filtered.build_bytes()).is_err())
+    filtered.add_bin("tool.exe", std.bytes.of_str("win").view_of())?
+    let (_, fmeta) = filtered.build_bytes()?
+    assert(fmeta.file_count == 1)
+
+    // copy_dirs src = "." with app:bin/... trampoline works when a payload exists.
+    let rt = VpkgBuilder.from_toml(
+        """
+schema_version = 1
+[package]
+id = "neotales/demo-rt"
+version = "1.0.0"
+[[install.copy_dirs]]
+src = "."
+root = "app"
+dest = "."
+[[install.bins]]
+src = "app:bin/demo-rt"
+""",
+    )?
+    assert((try rt.build_bytes()).is_err())
+    rt.add_bin("demo-rt", std.bytes.of_str("rt").view_of())?
+    let (_, rmeta) = rt.build_bytes()?
+    assert(rmeta.file_count == 1)
+}
+
+test "rejects decompression bomb and validates declared payloads" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-vpkg-bomb")?
+        let r = try { case_bomb_and_payloads(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}

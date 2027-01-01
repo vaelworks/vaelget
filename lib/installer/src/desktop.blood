@@ -1,0 +1,327 @@
+namespace vaelget.installer;
+
+/// Rendered launcher or registration file artifact.
+@derive(Eq, Show)
+pub struct RenderedFile {
+    pub rel_path: str,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Parameters for rendering a cross-platform desktop shortcut or OS menu entry.
+@derive(Eq, Show)
+pub struct LauncherEntry {
+    pub os: vaelget.core.TargetOs,
+    pub package_id: str,
+    pub name: str,
+    pub exec: str,
+    pub icon: Option<str> = .None,
+    pub comment: Option<str> = .None,
+    pub categories: Vec<str> = [],
+    pub terminal: bool = false,
+    pub mime_types: Vec<str> = [],
+}
+
+/// Parameters for rendering a cross-platform file-extension / MIME registration.
+@derive(Eq, Show)
+pub struct FileExtensionEntry {
+    pub os: vaelget.core.TargetOs,
+    pub package_id: str,
+    pub extension: str,
+    pub mime_type: str,
+    pub app_name: str,
+    pub exec: str,
+    pub icon: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+/// Resolves an executable reference (`app:<rel>`, `bin:<name>`, or `<name>`) against
+/// `PlatformRoots`.
+pub fn resolve_launcher_exec(
+    roots: vaelget.config.PlatformRoots,
+    exec_ref: str,
+    target_os: vaelget.core.TargetOs,
+) -> str needs { std.sys.Fs } {
+    let base_dir = if exec_ref.starts_with("app:") {
+        roots.get(.App)
+    } else {
+        roots.get(.Bin)
+    }
+    let rel = if strip_prefix_opt(exec_ref, "app:") is .Some(a) {
+        a
+    } else if strip_prefix_opt(exec_ref, "bin:") is .Some(b) {
+        b
+    } else {
+        exec_ref.clone()
+    }
+    let candidate = std.path.join(base_dir, rel)
+    if target_os == .Windows && !path_exists_quiet(candidate) {
+        let lower = ascii_lower(rel)
+        if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+            let exts: Vec<str> = [".exe", ".cmd", ".bat"]
+            for ext in exts {
+                let probed = std.path.join(base_dir, "$rel$ext")
+                if path_exists_quiet(probed) {
+                    candidate = probed
+                    break
+                }
+            }
+        }
+    }
+    candidate
+}
+
+/// Renders launcher files using the bare executable reference stripped of `bin:`/`app:`.
+pub fn render_launcher_files(entry: LauncherEntry) -> Vec<RenderedFile> {
+    let exec_target = if strip_prefix_opt(entry.exec, "bin:") is .Some(b) {
+        b
+    } else if strip_prefix_opt(entry.exec, "app:") is .Some(a) {
+        a
+    } else {
+        entry.exec.clone()
+    }
+    render_launcher_files_with_exec(entry, exec_target, false)
+}
+
+/// Renders launcher files using an explicit resolved executable path.
+/// When `is_desktop_shortcut` is `true`, Linux `.desktop` files are marked executable (`0o755`).
+pub fn render_launcher_files_with_exec(
+    entry: LauncherEntry,
+    resolved_exec: str,
+    is_desktop_shortcut: bool,
+) -> Vec<RenderedFile> {
+    let slug = slugify(entry.name)
+    match entry.os {
+        .Linux | .Any => {
+            let term_s = if entry.terminal { "true" } else { "false" }
+            let out = "[Desktop Entry]\nType=Application\nVersion=1.0\nName=${entry.name}\nExec=${quote_desktop_exec(resolved_exec)}\n"
+            if entry.icon is .Some(ic) {
+                out.push("Icon=$ic\n")
+            }
+            if entry.comment is .Some(c) {
+                out.push("Comment=$c\n")
+            }
+            out.push("Terminal=$term_s\n")
+            if !entry.categories.is_empty() {
+                out.push("Categories=${std.text.join(entry.categories, ";")};\n")
+            }
+            if !entry.mime_types.is_empty() {
+                out.push("MimeType=${std.text.join(entry.mime_types, ";")};\n")
+            }
+            [RenderedFile {
+                rel_path: "${entry.package_id}-$slug.desktop",
+                bytes: std.bytes.of_str(out),
+                executable: is_desktop_shortcut,
+            }]
+        },
+        .Macos => {
+            let name_esc = xml_escape(entry.name)
+            let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleName</key>\n  <string>$name_esc</string>\n  <key>CFBundleIdentifier</key>\n  <string>org.vaelget.${entry.package_id}.$slug</string>\n  <key>CFBundleExecutable</key>\n  <string>$slug</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n</dict>\n</plist>\n"
+            let launcher = "#!/bin/sh\nexec ${posix_single_quote(resolved_exec)} \"$$@\"\n"
+            [
+                RenderedFile {
+                    rel_path: "${entry.package_id}-$slug.app/Contents/Info.plist",
+                    bytes: std.bytes.of_str(plist),
+                    executable: false,
+                },
+                RenderedFile {
+                    rel_path: "${entry.package_id}-$slug.app/Contents/MacOS/$slug",
+                    bytes: std.bytes.of_str(launcher),
+                    executable: true,
+                },
+            ]
+        },
+        .Windows => {
+            let escaped = escape_cmd_literal(resolved_exec)
+            let cmd = "@echo off\r\nstart \"\" \"$escaped\" %*\r\n"
+            [RenderedFile {
+                rel_path: "${entry.package_id}-$slug.cmd",
+                bytes: std.bytes.of_str(cmd),
+                executable: false,
+            }]
+        },
+    }
+}
+
+/// Renders a hidden Linux MIME handler `.desktop` entry for `RegisterFileExtension`
+/// (`<pkg>-mime-<ext>.desktop` in `SafeRoot.Menu`).
+pub fn render_mime_handler_desktop(
+    entry: FileExtensionEntry,
+    resolved_exec: str,
+) -> (str, Vec<u8>) {
+    let ext_no_dot = strip_prefix_or_self(entry.extension, ".")
+    let out = "[Desktop Entry]\nType=Application\nVersion=1.0\nNoDisplay=true\nName=${entry.app_name}\nExec=${quote_desktop_exec(resolved_exec)} %f\n"
+    if entry.icon is .Some(ic) {
+        out.push("Icon=$ic\n")
+    }
+    if entry.description is .Some(desc) {
+        out.push("Comment=$desc\n")
+    }
+    out.push("MimeType=${entry.mime_type};\n")
+    ("${entry.package_id}-mime-$ext_no_dot.desktop", std.bytes.of_str(out))
+}
+
+/// Renders a cross-platform file-extension / MIME registration artifact with default `User` scope.
+pub fn render_file_extension(entry: FileExtensionEntry) -> (str, Vec<u8>) {
+    let exec_target = if strip_prefix_opt(entry.exec, "bin:") is .Some(b) {
+        b
+    } else if strip_prefix_opt(entry.exec, "app:") is .Some(a) {
+        a
+    } else {
+        entry.exec.clone()
+    }
+    render_file_extension_with_scope(entry, .User, exec_target)
+}
+
+/// Renders a cross-platform file-extension / MIME registration artifact with scope and resolved exec path.
+pub fn render_file_extension_with_scope(
+    entry: FileExtensionEntry,
+    scope: vaelget.core.InstallScope,
+    resolved_exec: str,
+) -> (str, Vec<u8>) {
+    let ext_no_dot = strip_prefix_or_self(entry.extension, ".")
+    let desc = match entry.description {
+        .Some(d) => d.clone(),
+        .None => entry.app_name.clone(),
+    }
+    match entry.os {
+        .Linux | .Any => {
+            let icon_tag = match entry.icon {
+                .Some(ic) => "    <icon name=\"${xml_escape(ic)}\"/>\n",
+                .None => "",
+            }
+            let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n  <mime-type type=\"${xml_escape(entry.mime_type)}\">\n    <comment>${xml_escape(desc)}</comment>\n$icon_tag    <glob pattern=\"*.${xml_escape(ext_no_dot)}\"/>\n  </mime-type>\n</mime-info>\n"
+            ("${entry.package_id}-$ext_no_dot.xml", std.bytes.of_str(xml))
+        },
+        .Macos => {
+            let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>UTExportedTypeDeclarations</key>\n  <array>\n    <dict>\n      <key>UTTypeIdentifier</key>\n      <string>org.vaelget.${entry.package_id}.$ext_no_dot</string>\n      <key>UTTypeDescription</key>\n      <string>${xml_escape(desc)}</string>\n      <key>UTTypeTagSpecification</key>\n      <dict>\n        <key>public.filename-extension</key>\n        <array><string>$ext_no_dot</string></array>\n        <key>public.mime-type</key>\n        <string>${xml_escape(entry.mime_type)}</string>\n      </dict>\n    </dict>\n  </array>\n</dict>\n</plist>\n"
+            ("${entry.package_id}-$ext_no_dot.plist", std.bytes.of_str(plist))
+        },
+        .Windows => {
+            let hive = match scope {
+                .Project | .User => "HKEY_CURRENT_USER",
+                .Global => "HKEY_LOCAL_MACHINE",
+            }
+            let prog_id = "Vaelget.${entry.package_id}.$ext_no_dot"
+            let mime_esc = escape_reg_string(entry.mime_type)
+            let desc_esc = escape_reg_string(desc)
+            let exec_esc = escape_reg_string(resolved_exec)
+            let reg = "Windows Registry Editor Version 5.00\r\n\r\n[$hive\\Software\\Classes\\.$ext_no_dot]\r\n@=\"$prog_id\"\r\n\"Content Type\"=\"$mime_esc\"\r\n\r\n[$hive\\Software\\Classes\\$prog_id]\r\n@=\"$desc_esc\"\r\n\r\n[$hive\\Software\\Classes\\$prog_id\\shell\\open\\command]\r\n@=\"\\\"$exec_esc\\\" \\\"%1\\\"\"\r\n"
+            ("${entry.package_id}-$ext_no_dot.reg", std.bytes.of_str(reg))
+        },
+    }
+}
+
+/// Creates a native Windows `.lnk` shortcut via `WScript.Shell` on live Windows.
+/// Returns `None` under sandbox mode or non-Windows hosts.
+pub fn create_windows_lnk_shortcut(
+    dest_dir: str,
+    package_id: str,
+    name: str,
+    resolved_exec: str,
+    icon: Option<str>,
+    comment: Option<str>,
+    sandboxed: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if sandboxed || vaelget.core.TargetOs.current() != .Windows {
+        return .None
+    }
+    let slug = slugify(name)
+    let lnk_path = std.path.join(dest_dir, "$package_id-$slug.lnk")
+    let esc_lnk = escape_ps_single(lnk_path)
+    let esc_exec = escape_ps_single(resolved_exec)
+    let ps = "$$ws = New-Object -ComObject WScript.Shell; $$s = $$ws.CreateShortcut('$esc_lnk'); $$s.TargetPath = '$esc_exec';"
+    if comment is .Some(desc) {
+        ps.push(" $$s.Description = '${escape_ps_single(desc)}';")
+    }
+    if icon is .Some(ic) {
+        ps.push(" $$s.IconLocation = '${escape_ps_single(ic)}';")
+    }
+    ps.push(" $$s.Save()")
+    let ok = neotales.exec.Command.new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .stdin_text("")
+        .stdout(.Null)
+        .stderr(.Null)
+        .status_ok() ?? false
+    if ok && path_exists_quiet(lnk_path) {
+        .Some(lnk_path)
+    } else {
+        .None
+    }
+}
+
+/// Registers a `.app` bundle or app artifact with macOS Launch Services (`lsregister`) on live macOS.
+pub fn register_macos_launch_services(path: str, sandboxed: bool) -> bool needs { std.sys.Process } {
+    if sandboxed || vaelget.core.TargetOs.current() != .Macos {
+        return false
+    }
+    let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    neotales.exec.Command.new(lsregister)
+        .args(["-f", path.clone()])
+        .stdin_text("")
+        .stdout(.Null)
+        .stderr(.Null)
+        .status_ok() ?? false
+}
+
+priv fn quote_desktop_exec(exec: str) -> str {
+    let has_ws = false
+    for i in 0..exec.len() {
+        let b = exec.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            has_ws = true
+            break
+        }
+    }
+    if has_ws {
+        let escaped = exec
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        "\"$escaped\""
+    } else {
+        exec.clone()
+    }
+}
+
+priv fn slugify(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let last_dash = false
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            last_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            last_dash = false
+        } else if !last_dash && out.len() > 0 {
+            out.push_byte('-')
+            last_dash = true
+        }
+    }
+    let s = out.to_str() catch {
+        std.Malformed {} => return "app",
+    }
+    let trimmed = trim_trailing_byte(s, '-')
+    if trimmed.is_empty() { "app" } else { trimmed }
+}
+
+priv fn escape_cmd_literal(input: str) -> str {
+    input.replace("%", "%%").replace("\"", "")
+}
+
+priv fn escape_reg_string(input: str) -> str {
+    input.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn escape_ps_single(s: str) -> str {
+    s
+        .replace("'", "''")
+        .replace("\u{2018}", "\u{2018}\u{2018}")
+        .replace("\u{2019}", "\u{2019}\u{2019}")
+        .replace("\u{201a}", "\u{201a}\u{201a}")
+        .replace("\u{201b}", "\u{201b}\u{201b}")
+}

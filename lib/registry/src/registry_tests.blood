@@ -1,0 +1,665 @@
+namespace vaelget.registry;
+
+priv fn rt_mkdir(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_write(path: str, text: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.write_text(path, text) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.write(path, bytes.to_vec()) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.read(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_exists(path: str) -> bool needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.exists(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_remove(path: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.remove(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.lstat(path) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_symlink(target: str, link: str) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    std.sys.Fs.symlink(target, link) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn rt_key(seed_byte: u8) -> vaelget.core.SigningKeyPair {
+    let seed: [u8; 32] = [seed_byte; 32]
+    vaelget.core.SigningKeyPair.from_seed(seed)
+}
+
+priv fn rt_linux() -> vaelget.core.TargetTriple fails { vaelget.core.CoreError } {
+    vaelget.core.TargetTriple.new(.Linux, .X86_64, .None)?
+}
+
+priv fn rt_windows() -> vaelget.core.TargetTriple fails { vaelget.core.CoreError } {
+    vaelget.core.TargetTriple.new(.Windows, .X86_64, .None)?
+}
+
+priv fn rt_id(name: str) -> vaelget.core.PackageId fails { vaelget.core.CoreError } {
+    if name.contains("/") {
+        vaelget.core.PackageId.new(name)?
+    } else {
+        vaelget.core.PackageId.new("test/$name")?
+    }
+}
+
+priv fn rt_alias(name: str) -> vaelget.core.PackageAlias fails { vaelget.core.CoreError } {
+    vaelget.core.PackageAlias.new(name)?
+}
+
+priv fn rt_tag(name: str) -> vaelget.core.PackageTag fails { vaelget.core.CoreError } {
+    vaelget.core.PackageTag.new(name)?
+}
+
+priv fn rt_meta_manifest(name: str, version: str, deps: str) -> vaelget.manifest.VaelManifest fails { vaelget.core.CoreError } {
+    let pkg_id = rt_id(name)?.as_str()
+    let raw = """
+schema_version = 1
+[package]
+id = "$pkg_id"
+name = "$pkg_id"
+version = "$version"
+kind = "meta"
+$deps
+[[targets]]
+os = "linux"
+arch = "x86_64"
+[targets.ospm]
+provider = "apt"
+package = "$name"
+"""
+    vaelget.manifest.VaelManifest.parse(raw, .Toml)?
+}
+
+priv fn rt_dep(name: str, req: str) -> str fails { vaelget.core.CoreError } {
+    let pkg_id = rt_id(name)?.as_str()
+    "\n[[dependencies]]\nid = \"$pkg_id\"\nversion_req = \"$req\"\n"
+}
+
+priv fn rt_external_manifest(name: str, version: str) -> vaelget.manifest.VaelManifest fails { vaelget.core.CoreError } {
+    let pkg_id = rt_id(name)?.as_str()
+    let raw = """
+schema_version = 1
+[package]
+id = "$pkg_id"
+name = "$pkg_id"
+version = "$version"
+kind = "external"
+
+[[sources]]
+os = "linux"
+arch = "x86_64"
+url = "https://example.invalid/$name-$version.tar.gz"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+format = "tar.gz"
+"""
+    vaelget.manifest.VaelManifest.parse(raw, .Toml)?
+}
+
+priv fn rt_pack_hello(base: str, pkg_id: str, ver: str, body: str) -> (str, vaelget.vpkg.VpkgMetadata) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let src = std.path.join(base, "pkg-$ver")
+    let bin_dir = std.path.join(src, "bin")
+    rt_mkdir(bin_dir)?
+    rt_write(
+        std.path.join(src, "vpkg.toml"),
+        """
+schema_version = 1
+[package]
+id = "$pkg_id"
+name = "Hello Linux"
+version = "$ver"
+kind = "package"
+
+[[install.bins]]
+src = "bin/hello"
+""",
+    )?
+    rt_write(std.path.join(bin_dir, "hello"), body)?
+    let out = std.path.join(base, "hello-$ver.vpkg")
+    let meta = vaelget.vpkg.pack_vpkg_from_dir(src, out)?
+    (out, meta)
+}
+
+priv fn case_init_publish_and_meta_resolution(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let reg_dir = std.path.join(base, "registry")
+    let feed = init_feed(reg_dir, "local-test", .Some("https://feeds.example.invalid/"))?
+    assert(feed.schema_version == 2)
+    assert(feed.snapshot_version == 1)
+    assert(feed.base_url == .Some("https://feeds.example.invalid"))
+    assert(rt_exists(std.path.join(reg_dir, "feed.json"))?)
+    assert(rt_exists(std.path.join(reg_dir, "catalog.ndjson.zst"))?)
+    assert(rt_exists(std.path.join(reg_dir, "aliases.ndjson.zst"))?)
+    assert(rt_exists(std.path.join(reg_dir, "tags.ndjson.zst"))?)
+    assert(rt_exists(std.path.join(reg_dir, "index.json"))?)
+    assert(rt_exists(std.path.join(reg_dir, "index.json.zst"))?)
+
+    // Strict unknown-field rejection on FeedDescriptor.
+    let bad_feed = "{\"schema_version\":2,\"name\":\"x\",\"snapshot_version\":1,\"generated_at\":\"2026-01-01T00:00:00Z\",\"extra\":true}"
+    assert((try FeedDescriptor.from_json(bad_feed)).is_err())
+
+    // Pack and publish concrete .vpkg package.
+    let (vpkg_path, packed) = rt_pack_hello(base, "test/hello-linux-x86_64", "0.1.0", "#!/bin/sh\necho hi\n")?
+    let pub_pkg = publish_vpkg(reg_dir, vpkg_path, false)?
+    assert(pub_pkg.sha256 == packed.sha256)
+    assert(rt_exists(std.path.join(reg_dir, "index/t/test/hello-linux-x86_64.ndjson"))?)
+    assert(rt_exists(std.path.join(reg_dir, "packages/t/test/hello-linux-x86_64/vpkg.0.1.0.json"))?)
+    assert(rt_exists(std.path.join(reg_dir, "packages/t/test/hello-linux-x86_64/hello-linux-x86_64-0.1.0.vpkg"))?)
+
+    // Idempotent republish returns Unchanged; mutated content fails without force, succeeds with force.
+    assert(!(publish_vpkg_idempotent(reg_dir, vpkg_path, false)?).was_published())
+    let (mut_vpkg, mut_meta) = rt_pack_hello(std.path.join(base, "mut"), "test/hello-linux-x86_64", "0.1.0", "#!/bin/sh\necho mut\n")?
+    assert((try publish_vpkg_idempotent(reg_dir, mut_vpkg, false)).is_err())
+    assert((publish_vpkg_idempotent(reg_dir, mut_vpkg, true)?).was_published())
+
+    // Publish manifest-only metapackage via publish_to_feed; reject kind = "package" in publish_manifest.
+    let pkg_toml = std.path.join(base, "bad-pkg.toml")
+    rt_write(pkg_toml, "schema_version = 1\n[package]\nid = \"test/bad\"\nversion = \"1.0.0\"\nkind = \"package\"\n")?
+    assert((try publish_manifest(reg_dir, pkg_toml, false)).is_err())
+
+    let meta_manifest = std.path.join(base, "hello.toml")
+    rt_write(
+        meta_manifest,
+        """
+schema_version = 1
+[package]
+id = "test/hello"
+name = "Hello"
+version = "0.1.0"
+kind = "meta"
+description = "Cross-platform hello metapackage"
+tags = ["demo", "cli"]
+aliases = ["hi-unapproved"]
+
+[[targets]]
+os = "linux"
+arch = "x86_64"
+package = "test/hello-linux-x86_64"
+version = "^0.1.0"
+
+[[targets]]
+os = "windows"
+arch = "x86_64"
+[targets.ospm]
+provider = "winget"
+package = "NeoTales.Hello"
+""",
+    )?
+    assert((publish_to_feed(reg_dir, meta_manifest, false)?).was_published())
+    assert(!(publish_to_feed(reg_dir, meta_manifest, false)?).was_published())
+
+    // Verify derived index.json and index.json.zst round-trip cleanly.
+    let idx_from_json = RegistryIndex.from_json_bytes(rt_read_bytes(std.path.join(reg_dir, "index.json"))?.view_of())?
+    let idx_from_zst = RegistryIndex.from_zst(rt_read_bytes(std.path.join(reg_dir, "index.json.zst"))?.view_of())?
+    assert(idx_from_json == idx_from_zst)
+    assert(idx_from_json.packages.len() == 2)
+
+    // Security invariant: manifest-declared aliases are never auto-approved.
+    let client = RegistryClient.open(reg_dir)?
+    assert(client.aliases()?.is_empty())
+    assert((try client.resolve_ref("hi-unapproved")).is_err())
+
+    // Search, list, get_package_info, and tag filtering.
+    let all_pkgs = list_packages(client)?
+    assert(all_pkgs.len() == 2)
+    let search_hits = search_packages(client, "hello", [])?
+    assert(search_hits.len() == 2)
+    let tag_hits = search_packages(client, "", [rt_tag("demo")?, rt_tag("cli")?])?
+    assert(tag_hits.len() == 1)
+    assert(tag_hits[0].entry.id == rt_id("hello")?)
+    let info = get_package_info(client, "test/hello")?
+    assert(info.versions.len() == 1)
+
+    // Metapackage target resolution (Linux -> Vpkg, Windows -> Ospm).
+    let linux_res = resolve_metapackage(client, rt_id("hello")?, .None, rt_linux()?, .NativeFirst)?
+    match linux_res {
+        .Vpkg { id, sha256, .. } => {
+            assert(id == rt_id("hello-linux-x86_64")?)
+            assert(sha256 == mut_meta.sha256)
+        },
+        _ => fail reg_err("expected Vpkg resolution on Linux"),
+    }
+    let win_res = resolve_package_for_target(client, rt_id("hello")?, .None, rt_windows()?, .NativeFirst)?
+    match win_res {
+        .Ospm { ospm, .. } => {
+            assert(ospm.provider.as_str() == "winget")
+            assert(ospm.package == "NeoTales.Hello")
+        },
+        _ => fail reg_err("expected Ospm resolution on Windows"),
+    }
+    assert((try resolve_metapackage(client, rt_id("hello-linux-x86_64")?, .None, rt_linux()?, .NativeFirst)).is_err())
+    assert((try resolve_package_for_target(client, rt_id("hello")?, .None, rt_windows()?, .NativeOnly)).is_err())
+
+    // Fetch artifact and verify checksum + offline LocalRegistry.
+    let fetched = std.path.join(base, "downloaded.vpkg")
+    let sha = fetch_artifact(client, linux_res, fetched)?
+    assert(sha == mut_meta.sha256)
+    assert(verify_downloaded_artifact(fetched, sha, [], .None)?.is_none())
+    assert((try verify_downloaded_artifact(fetched, "0000000000000000000000000000000000000000000000000000000000000000", [], .None)).is_err())
+
+    let local = LocalRegistry.open(reg_dir)?
+    assert(local.index()?.packages.len() == 2)
+    assert(local.show(rt_id("hello")?)?.versions.len() == 1)
+
+    // Rebuild index from shards after deleting index.json and corrupting catalog.ndjson.zst.
+    rt_remove(std.path.join(reg_dir, "index.json"))?
+    rt_write_bytes(std.path.join(reg_dir, "catalog.ndjson.zst"), std.bytes.of_str("corrupt").view_of())?
+    let rebuilt = rebuild_feed_index(reg_dir)?
+    assert(rebuilt.snapshot_version > feed.snapshot_version)
+    let report = verify_feed(mut client, FeedVerificationPolicy.unsigned())?
+    assert(report.package_count == 2)
+    assert(rt_exists(std.path.join(reg_dir, "index.json"))?)
+}
+
+test "local feed init, publish vpkg and manifest, index rebuild, search, and meta resolution" {
+    provide { std.sys.Host, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-reg-basic")?
+        let r = try { case_init_publish_and_meta_resolution(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_signing_tamper_and_txn_recovery(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let reg_dir = std.path.join(base, "signed-feed")
+    let _ = init_feed(reg_dir, "corp-feed", .Some("https://feeds.example.invalid"))?
+    let key = rt_key(7u8)
+    let other_key = rt_key(9u8)
+
+    let (vpkg_path, packed) = rt_pack_hello(base, "test/widget-tool", "1.0.0", "#!/bin/sh\necho widget\n")?
+    let (sig_path, _) = vaelget.vpkg.sign_artifact_file(vpkg_path, key, .None)?
+    let _ = publish_vpkg(reg_dir, vpkg_path, false)?
+    let _ = publish_manifest_value(reg_dir, rt_meta_manifest("alias-widget", "1.0.0", rt_dep("widget-tool", "^1.0")?)?, false)?
+
+    // Detached artifact signature stored alongside .vpkg and verified cleanly.
+    let reg_sig = std.path.join(reg_dir, "packages/t/test/widget-tool/widget-tool-1.0.0.vpkg.sig")
+    let reg_vpkg = std.path.join(reg_dir, "packages/t/test/widget-tool/widget-tool-1.0.0.vpkg")
+    assert(rt_exists(reg_sig)?)
+    assert(verify_downloaded_artifact(reg_vpkg, packed.sha256, [key.public_key()], .Some(reg_sig.clone()))?.is_some())
+    assert((try verify_downloaded_artifact(reg_vpkg, packed.sha256, [other_key.public_key()], .Some(reg_sig))).is_err())
+    let _ = sig_path
+
+    let desc = sign_feed(reg_dir, key, .Some(3600))?
+    assert(desc.expires_at.is_some())
+    assert(rt_exists(std.path.join(reg_dir, "feed.json.sig"))?)
+
+    let opts = FeedOpenOptions.local(reg_dir, FeedVerificationPolicy.signed([key.public_key()]))
+    let (client, summary) = open_feed(opts)?
+    assert(summary.signature_verified)
+    assert(summary.index_verified)
+    assert(summary.metadata.package_count == 2)
+    assert(summary.verified_key_id == .Some(key.public_key().key_id()))
+
+    // Wrong key fails closed.
+    let bad_opts = FeedOpenOptions.local(reg_dir, FeedVerificationPolicy.signed([other_key.public_key()]))
+    assert((try open_feed(bad_opts)).is_err())
+
+    // Missing signature fails closed when required.
+    let sig_file = std.path.join(reg_dir, "feed.json.sig")
+    let saved_sig = rt_read_bytes(sig_file)?
+    rt_remove(sig_file)?
+    assert((try open_feed(opts)).is_err())
+
+    // Cross-domain package signature written to feed.json.sig fails closed.
+    let feed_file = std.path.join(reg_dir, "feed.json")
+    let feed_bytes = rt_read_bytes(feed_file)?
+    let pkg_env = key.sign_bytes(feed_bytes.view_of())
+    rt_write(sig_file, std.json.encode(pkg_env))?
+    assert((try verify_feed(mut client, FeedVerificationPolicy.signed([key.public_key()]))).is_err())
+    rt_write_bytes(sig_file, saved_sig.view_of())?
+
+    // Tampered shard breaks Merkle index_sha256 check.
+    let shard_path = std.path.join(reg_dir, "index/t/test/widget-tool.ndjson")
+    let saved_shard = rt_read_bytes(shard_path)?
+    rt_write(shard_path, "{}\n")?
+    assert((try verify_feed(mut client, FeedVerificationPolicy.signed([key.public_key()]))).is_err())
+    rt_write_bytes(shard_path, saved_shard.view_of())?
+
+    // Tampered feed.json bytes break signature verification.
+    let saved_feed = rt_read_bytes(feed_file)?
+    let tampered_feed = std.text.from_utf8(saved_feed.clone()) catch {
+        _ => fail vaelget.core.CoreError.Registry { message: "feed.json not utf-8" },
+    }
+    tampered_feed.push(" ")
+    rt_write(feed_file, tampered_feed)?
+    assert((try verify_feed(mut client, FeedVerificationPolicy.signed([key.public_key()]))).is_err())
+    rt_write_bytes(feed_file, saved_feed.view_of())?
+
+    // Missing catalog.ndjson.zst fails closed during resolution.
+    let cat_path = std.path.join(reg_dir, "catalog.ndjson.zst")
+    let saved_cat = rt_read_bytes(cat_path)?
+    rt_remove(cat_path)?
+    assert((try client.resolve(rt_id("alias-widget")?, .None, rt_linux()?)).is_err())
+    assert((try client.resolve_dependency_graph(rt_id("alias-widget")?, .None, rt_linux()?, Map.new())).is_err())
+    rt_write_bytes(cat_path, saved_cat.view_of())?
+
+    // Pending .vaelget-feed.txn fails verify_feed and recovers on next mutation.
+    let txn_stage = std.path.join(reg_dir, ".recover-test.tmp")
+    rt_write(txn_stage, "recovered")?
+    rt_write(
+        std.path.join(reg_dir, ".vaelget-feed.txn"),
+        "{\"entries\":[{\"stage_rel\":\".recover-test.tmp\",\"target_rel\":\"recovered.marker\"}]}",
+    )?
+    assert((try verify_feed(mut client, FeedVerificationPolicy.unsigned())).is_err())
+    let _ = update_feed_expiry(reg_dir, 7200)?
+    assert(rt_exists(std.path.join(reg_dir, "recovered.marker"))?)
+    assert(!rt_exists(std.path.join(reg_dir, ".vaelget-feed.txn"))?)
+
+    // Expired signed feed fails closed.
+    let exp_desc = FeedDescriptor.from_json_bytes(rt_read_bytes(feed_file)?.view_of())?
+    exp_desc.expires_at = .Some("2020-01-01T00:00:00Z")
+    let exp_bytes = exp_desc.to_json_bytes()?
+    rt_write_bytes(feed_file, exp_bytes.view_of())?
+    let exp_env = key.sign_feed_bytes(exp_bytes.view_of())
+    let exp_sig = vaelget.core.FeedSignatureFile.from_single(exp_env)
+    rt_write(sig_file, exp_sig.to_json())?
+    assert((try client.verify_client_trust([key.public_key()], true)).is_err())
+}
+
+test "ed25519 feed signing, tamper detection, domain separation, expiry, and WAL recovery" {
+    provide { std.sys.Host, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-reg-sig")?
+        let r = try { case_signing_tamper_and_txn_recovery(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_aliases_pinning_yank_and_prune(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    let reg_dir = std.path.join(base, "feed")
+    init_registry(reg_dir, "alias-test", .None)?
+    let _ = publish_manifest_value(reg_dir, rt_external_manifest("pin-tool", "1.0.0")?, false)?
+    let _ = publish_manifest_value(reg_dir, rt_external_manifest("pin-tool", "2.0.0")?, false)?
+    let _ = publish_manifest_value(reg_dir, rt_external_manifest("other-tool", "1.0.0")?, false)?
+
+    let pkg_id = rt_id("pin-tool")?
+    let other_id = rt_id("other-tool")?
+
+    // Alias approval, conflict fail-closed, force reassign, search, resolve_package, and revoke.
+    assert((try approve_alias(reg_dir, rt_alias("ghost")?, rt_id("missing")?, false)).is_err())
+    assert(approve_alias(reg_dir, rt_alias("pt")?, pkg_id, false)?)
+    assert(!approve_alias(reg_dir, rt_alias("pt")?, pkg_id, false)?)
+    assert((try approve_alias(reg_dir, rt_alias("pt")?, other_id, false)).is_err())
+    assert(approve_alias(reg_dir, rt_alias("pt")?, other_id, true)?)
+    assert(approve_alias(reg_dir, rt_alias("pt")?, pkg_id, true)?)
+
+    let client = RegistryClient.open(reg_dir)?
+    let resolved = resolve_package(client, "pt", .None, rt_linux()?)?
+    assert(resolved.id == pkg_id)
+    assert(resolved.version == "2.0.0")
+
+    let alias_hits = search_packages(client, "pt", [])?
+    assert(!alias_hits.is_empty())
+    assert(alias_hits[0].entry.id == pkg_id)
+    assert(alias_hits[0].matched_alias == .Some(rt_alias("pt")?))
+
+    // set_package_latest pins older version idempotently.
+    assert(set_package_latest(reg_dir, pkg_id, "1.0.0")?)
+    let snap1 = FeedDescriptor.from_json_bytes(rt_read_bytes(std.path.join(reg_dir, "feed.json"))?.view_of())?.snapshot_version
+    assert(!set_package_latest(reg_dir, pkg_id, "1.0.0")?)
+    let snap2 = FeedDescriptor.from_json_bytes(rt_read_bytes(std.path.join(reg_dir, "feed.json"))?.view_of())?.snapshot_version
+    assert(snap1 == snap2)
+    let client_pinned = RegistryClient.open(reg_dir)?
+    assert(resolve_package(client_pinned, "pt", .None, rt_linux()?)?.version == "1.0.0")
+    assert(resolve_package(client_pinned, "pt", .Some("=2.0.0"), rt_linux()?)?.version == "2.0.0")
+    assert((try set_package_latest(reg_dir, pkg_id, "9.9.9")).is_err())
+
+    // Yank 2.0.0 succeeds; cannot yank 1.0.0 while approved alias targets pkg_id; after revoke it succeeds.
+    assert(yank_version(reg_dir, pkg_id, "2.0.0", true)?)
+    assert(!yank_version(reg_dir, pkg_id, "2.0.0", true)?)
+    assert((try set_package_latest(reg_dir, pkg_id, "2.0.0")).is_err())
+    assert((try yank_version(reg_dir, pkg_id, "1.0.0", true)).is_err())
+    assert(revoke_alias(reg_dir, rt_alias("pt")?)?)
+    assert(!revoke_alias(reg_dir, rt_alias("pt")?)?)
+    assert(yank_version(reg_dir, pkg_id, "1.0.0", true)?)
+    let client_yanked = RegistryClient.open(reg_dir)?
+    let _ = verify_feed(mut client_yanked, FeedVerificationPolicy.unsigned())?
+
+    // Unyanking restores 1.0.0 into catalog cleanly.
+    assert(yank_version(reg_dir, pkg_id, "1.0.0", false)?)
+    let client_unyanked = RegistryClient.open(reg_dir)?
+    assert(client_unyanked.resolve(pkg_id, .None, rt_linux()?)? is .External { .. })
+
+    // prune_registry removes orphaned files without touching referenced files.
+    let orphan = std.path.join(reg_dir, "packages/t/test/pin-tool/orphan.bin")
+    rt_write(orphan, "garbage")?
+    let removed = prune_registry(reg_dir)?
+    assert(removed == 1)
+    assert(!rt_exists(orphan)?)
+    assert(rt_exists(std.path.join(reg_dir, "packages/t/test/pin-tool/vpkg.1.0.0.json"))?)
+}
+
+test "aliases, latest pinning, yank/unyank, and orphan pruning" {
+    provide { std.sys.Host, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-reg-ops")?
+        let r = try { case_aliases_pinning_yank_and_prune(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_semver_graph_and_legacy_v1(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    // Diamond intersection & backtracking.
+    let reg_dir = std.path.join(base, "graph")
+    init_registry(reg_dir, "graph", .None)?
+    let versions: Vec<str> = ["1.1.0", "1.5.0", "2.0.0"]
+    for v in versions {
+        let _ = publish_manifest_value(reg_dir, rt_meta_manifest("d", v, "")?, false)?
+    }
+    let _ = publish_manifest_value(reg_dir, rt_meta_manifest("b", "1.0.0", rt_dep("d", ">=1.0, <2.0")?)?, false)?
+    let _ = publish_manifest_value(reg_dir, rt_meta_manifest("c", "1.0.0", rt_dep("d", ">=1.2")?)?, false)?
+    let _ = publish_manifest_value(reg_dir, rt_meta_manifest("c", "2.0.0", rt_dep("d", "^2.0")?)?, false)?
+    let a_deps = rt_dep("b", "*")?
+    a_deps.push(rt_dep("c", "*")?)
+    a_deps.push("\n[[dependencies]]\nid = \"test/missing\"\noptional = true\n")
+    let _ = publish_manifest_value(reg_dir, rt_meta_manifest("a", "1.0.0", a_deps)?, false)?
+
+    let client = RegistryClient.open(reg_dir)?
+    let graph = client.resolve_dependency_graph(rt_id("a")?, .None, rt_linux()?, Map.new())?
+    assert(graph.install_order.len() == 4)
+    assert(graph.install_order[0].id == rt_id("d")?)
+    assert(graph.install_order[0].version == "1.5.0")
+    assert(graph.install_order[3].is_root)
+
+    // Cycle detection (2-cycle).
+    let cyc_dir = std.path.join(base, "cycle")
+    init_registry(cyc_dir, "cycle", .None)?
+    let _ = publish_manifest_value(cyc_dir, rt_meta_manifest("a", "1.0.0", rt_dep("b", "*")?)?, false)?
+    let _ = publish_manifest_value(cyc_dir, rt_meta_manifest("b", "1.0.0", rt_dep("a", "*")?)?, false)?
+    let cyc_client = RegistryClient.open(cyc_dir)?
+    let cyc_res = try cyc_client.resolve_dependency_graph(rt_id("a")?, .None, rt_linux()?, Map.new())
+    assert(cyc_res.is_err())
+
+    // Legacy v1 TOML registry read + latest_compatible_version zero-major and yank rules.
+    let v1_dir = std.path.join(base, "v1")
+    rt_mkdir(std.path.join(v1_dir, "index/t/test"))?
+    rt_write(
+        std.path.join(v1_dir, "registry.toml"),
+        "schema_version = 1\nname = \"legacy\"\n\n[[packages]]\nid = \"test/pkg\"\nname = \"pkg\"\nkind = \"package\"\nlatest_version = \"2.0.0\"\ntags = []\n",
+    )?
+    rt_write(
+        std.path.join(v1_dir, "index/t/test/pkg.toml"),
+        """
+id = "test/pkg"
+name = "pkg"
+
+[[versions]]
+version = "0.1.1"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+
+[[versions]]
+version = "0.2.0"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+
+[[versions]]
+version = "1.0.0"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+
+[[versions]]
+version = "1.4.0"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+
+[[versions]]
+version = "1.5.0"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+yanked = true
+
+[[versions]]
+version = "2.0.0"
+kind = "package"
+sha256 = "x"
+artifact = "x"
+manifest_toml = ""
+""",
+    )?
+    let v1_client = RegistryClient.open("file://$v1_dir")?
+    assert(v1_client.latest_compatible_version(rt_id("pkg")?, "0.1.0", false)?.map(|move v| v.version.clone()) == .Some("0.1.1"))
+    assert(v1_client.latest_compatible_version(rt_id("pkg")?, "1.0.0", false)?.map(|move v| v.version.clone()) == .Some("1.4.0"))
+    assert(v1_client.latest_compatible_version(rt_id("pkg")?, "1.0.0", true)?.map(|move v| v.version.clone()) == .Some("2.0.0"))
+    assert(v1_client.latest_compatible_version(rt_id("pkg")?, "2.0.0", true)?.is_none())
+}
+
+test "semver dependency backtracking, cycle detection, and legacy v1 upgrades" {
+    provide { std.sys.Host, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-reg-graph")?
+        let r = try { case_semver_graph_and_legacy_v1(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}
+
+priv fn case_paths_symlinks_and_http_guards(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Dns } fails { vaelget.core.CoreError } {
+    // 27-bucket shard and path-traversal rejection.
+    assert(package_shard(rt_id("alpha/one")?) == "a")
+    assert(package_shard(rt_id("9scope/one")?) == "0")
+    assert((try package_manifest_rel_path(rt_id("test/pkg")?, "../1.0.0")).is_err())
+    assert((try package_vpkg_rel_path(rt_id("test/pkg")?, "1.0.0/../../x")).is_err())
+    assert((try package_sig_rel_path(rt_id("test/pkg")?, "1.0.0\\evil")).is_err())
+
+    // Symlinked root rejected without creating files in target.
+    let real_root = std.path.join(base, "real-root")
+    rt_mkdir(real_root)?
+    let sentinel = std.path.join(real_root, "sentinel.txt")
+    rt_write(sentinel, "keep")?
+    let linked_root = std.path.join(base, "linked-root")
+    rt_symlink(real_root, linked_root)?
+    assert((try init_feed(linked_root, "bad", .None)).is_err())
+    assert(!rt_exists(std.path.join(real_root, "feed.json"))?)
+
+    // Symlinked target file rejected without modifying outside target.
+    let reg_dir = std.path.join(base, "sym-feed")
+    init_registry(reg_dir, "sym-test", .None)?
+    let outside = std.path.join(base, "outside.bin")
+    let orig_cat = rt_read_bytes(std.path.join(reg_dir, "catalog.ndjson.zst"))?
+    rt_write_bytes(outside, orig_cat.view_of())?
+    rt_remove(std.path.join(reg_dir, "catalog.ndjson.zst"))?
+    rt_symlink(outside, std.path.join(reg_dir, "catalog.ndjson.zst"))?
+    assert((try init_feed(reg_dir, "sym-test", .None)).is_err())
+    assert(rt_lstat(std.path.join(reg_dir, "catalog.ndjson.zst"))?.kind == .Symlink)
+    assert(rt_read_bytes(outside)? == orig_cat)
+
+    // HTTPS-only guards and stubbed remote HTTP behavior.
+    assert((try FeedSource.parse("http://insecure.example.invalid")).is_err())
+    assert((try RemoteRegistry.open("http://insecure.example.invalid")).is_err())
+    assert((try RegistryClient.open("http://insecure.example.invalid")).is_err())
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        provide {
+            http.Client.Redirects(http.RedirectConfig {
+                max_redirects: 5u32,
+                strip_sensitive_cross_origin: true,
+                allow_https_downgrade: false,
+            })
+        } {
+            let redir_hdrs = http.ClientHeaders.new()
+            redir_hdrs.set("Location", "http://downgrade.example.invalid/feed.json") catch {
+                _ => fail reg_err("invalid Location header in test"),
+            }
+            http.ClientStubCtrl.on_get("/feed.json", 404u16, "")
+            http.ClientStubCtrl.on_get("/fail", 500u16, "boom")
+            http.ClientStubCtrl.on_get("/big", 200u16, "0123456789abcdef")
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                .Get,
+                http.StubMatch.Exact { path: "/downgrade" },
+                302u16,
+                move redir_hdrs,
+                [],
+            ))
+            assert(fetch_https_bytes_with_client("https://reg.example.invalid/feed.json", MAX_FETCH_BYTES)?.is_none())
+            assert((try fetch_https_bytes_with_client("https://reg.example.invalid/fail", MAX_FETCH_BYTES)).is_err())
+            assert((try fetch_https_bytes_with_client("https://reg.example.invalid/big", 8)).is_err())
+            assert((try fetch_https_bytes_with_client("https://reg.example.invalid/downgrade", MAX_FETCH_BYTES)).is_err())
+            assert((try fetch_https_bytes_with_client("http://reg.example.invalid/feed.json", MAX_FETCH_BYTES)).is_err())
+        }
+    }
+
+    // API search JSON parsing (wrapped and list shapes).
+    let wrapped = "{\"packages\":[{\"id\":\"test/jq\",\"name\":\"jq\",\"kind\":\"external\",\"latest_version\":\"1.7.1\",\"description\":\"JSON\",\"tags\":[\"json\"]}]}"
+    let parsed_w = parse_api_search_response(std.bytes.of_str(wrapped).view_of())?
+    assert(parsed_w.len() == 1)
+    assert(parsed_w[0].latest_version == "1.7.1")
+    let list_json = "[{\"id\":\"test/jq\",\"name\":\"jq\",\"kind\":\"external\",\"latest\":\"1.7.1\",\"summary\":\"JSON\"}]"
+    let parsed_l = parse_api_search_response(std.bytes.of_str(list_json).view_of())?
+    assert(parsed_l.len() == 1)
+
+    // Duration and RFC-3339 parsing.
+    assert(parse_duration_spec("30s")? == 30)
+    assert(parse_duration_spec("2m")? == 120)
+    assert(parse_duration_spec("1h")? == 3600)
+    assert(parse_duration_spec("2d")? == 172_800)
+    assert(parse_duration_spec("1w")? == 604_800)
+    assert((try parse_duration_spec("0s")).is_err())
+    let epoch = parse_rfc3339_utc("2026-02-28T12:34:56Z")?
+    assert(format_epoch_rfc3339(epoch) == "2026-02-28T12:34:56Z")
+    assert((try parse_rfc3339_utc("2025-02-29T00:00:00Z")).is_err())
+    assert((try parse_rfc3339_utc("2026-01-01T00:00:00+02:00")).is_err())
+}
+
+test "path traversal, symlink safety, HTTPS guards, and RFC-3339 duration parsing" {
+    provide { std.sys.Host, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelget-reg-sec")?
+        let r = try { case_paths_symlinks_and_http_guards(tmp.path())? }
+        tmp.close()?
+        r?
+    }
+}

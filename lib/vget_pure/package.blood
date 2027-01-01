@@ -1,0 +1,13 @@
+/// Pure-Blood `vget` CLI binary (no C FFI) for static musl and windows-arm64 cross-builds.
+Package {
+    name: "vaelget.vget_pure"
+    version: "0.0.0-alpha.0"
+    entry: "vaelget.vget_pure.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "vaelget.vget_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }
+        Dep { name: "vaelget.script", caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

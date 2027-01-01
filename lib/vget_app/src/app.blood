@@ -1,0 +1,2870 @@
+namespace vaelget.vget_app;
+
+/// Runs `vget` with injected OS/provider/output services and returns the exit status code.
+pub fn run_cli_with_services(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput, vaelget.script.VshEvaluator } {
+    match parse_cli(args.view_of()) {
+        .Version => {
+            CliOutput.write_stdout("vget $VERSION\n")
+            0
+        },
+        .Help { text } => {
+            CliOutput.write_stdout(text)
+            0
+        },
+        .Error { message } => {
+            eprint_line(style_error(message, .None))
+            2
+        },
+        .Run { cli } => {
+            let color_mode = cli.options.color
+            dispatch_cli(cli) catch {
+                err => {
+                    let level = stderr_color(color_mode)
+                    eprint_line(style_error(err.display(), level))
+                    1
+                },
+            }
+        },
+    }
+}
+
+/// Testable CLI entry point backed by host environment, filesystem, network, process, and stdio layers.
+pub fn run_cli(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } {
+    provide {
+        vaelget.ospm.ExecutableProbe.Path,
+        vaelget.ospm.ProcessRunner.Live,
+        vaelget.ospm.HttpTransport.Denied,
+        CliOutput.Live,
+    } {
+        run_cli_with_services(args)
+    }
+}
+
+priv fn dedup_preserve_order(items: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for item in items {
+        if seen.insert(item.clone()) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn sanitize_identity_segment(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        let lower: u32 = if ch >= 0x41 && ch <= 0x5A { ch + 32 } else { ch }
+        let ok = (lower >= 0x61 && lower <= 0x7A)
+            || (lower >= 0x30 && lower <= 0x39)
+            || lower == 0x2D
+            || lower == 0x5F
+            || lower == 0x2E
+        if ok {
+            let b = std.bytes.Bytes.new()
+            push_utf8_scalar(mut b, lower)
+            out.push(b.to_str() catch { _ => "-" })
+        } else {
+            out.push("-")
+        }
+    }
+    let start: u64 = 0
+    while start < out.len() && (out.byte(start) == '-' || out.byte(start) == '.') {
+        start += 1
+    }
+    let end = out.len()
+    while end > start && (out.byte(end - 1) == '-' || out.byte(end - 1) == '.') {
+        end -= 1
+    }
+    let trimmed = out[start..end].clone()
+    if trimmed.is_empty() { "my-package" } else { trimmed }
+}
+
+priv fn derive_dir_package_id(dir: str) -> str needs { std.sys.Fs } {
+    let resolved = abs_path(dir)
+    let stem = std.path.file_name(resolved) catch {
+        NotFound {} => "my-package",
+    }
+    let clean = if stem.is_empty() { "my-package" } else { stem }
+    "local/${sanitize_identity_segment(clean)}"
+}
+
+priv fn resolve_project_for_cmd(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    cmd: Command,
+) -> Option<str> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let need = scope == .Project || opts.project.is_some()
+    let is_env_cmd = match cmd {
+        .Which { .. } | .Exec { .. } | .Env { .. } => true,
+        _ => false,
+    }
+    if need || (opts.scope.is_none() && is_env_cmd) {
+        let cwd = abs_path(".")
+        return .Some(vaelget.config.discover_project_root(cwd, opts.project)?)
+    }
+    .None
+}
+
+priv fn dispatch_cli(
+    cli: ParsedCli,
+) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.ospm.ExecutableProbe, vaelget.ospm.ProcessRunner, vaelget.ospm.HttpTransport, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let opts = cli.options
+    let scope = effective_scope(opts)
+    let target = resolve_target(opts)?
+    let project = resolve_project_for_cmd(opts, scope, cli.command)?
+
+    match cli.command {
+        .Apply {
+            profile, diff, reboot_policy, resume, resume_on_boot,
+            ignore_reboot_barrier, status, vars, deny_scripts,
+            accept_script_modules, verify_sig, pub_key, section,
+        } => {
+            if status is .Some(run_id) {
+                show_dsc_status(opts, scope, project, run_id)?
+                return 0
+            }
+            handle_dsc_apply(
+                opts, scope, project, target, profile, diff, reboot_policy,
+                resume, resume_on_boot, ignore_reboot_barrier, vars.view_of(),
+                deny_scripts, accept_script_modules.view_of(), verify_sig, pub_key, section,
+            )?
+        },
+        .Resume {
+            run_id, reboot_policy, ignore_reboot_barrier, vars, deny_scripts,
+            accept_script_modules, verify_sig, pub_key, section,
+        } => {
+            handle_dsc_apply(
+                opts, scope, project, target, .None, false, reboot_policy,
+                .Some(run_id.clone()), false, ignore_reboot_barrier, vars.view_of(),
+                deny_scripts, accept_script_modules.view_of(), verify_sig, pub_key, section,
+            )?
+        },
+        .Status { run_id } => {
+            show_dsc_status(opts, scope, project, run_id)?
+            0
+        },
+        .Drift { profile, vars, section } => {
+            handle_dsc_drift(opts, scope, project, target, profile, vars.view_of(), section)?
+        },
+        .Keygen { out, pub_out } => {
+            cmd_keygen(opts, out, pub_out)?
+            0
+        },
+        .Sign { artifact, key, output } => {
+            cmd_sign(opts, artifact, key, output)?
+            0
+        },
+        .VerifySig { artifact, sig, pubkeys } => {
+            cmd_verify_sig(opts, scope, project, target, artifact, sig, pubkeys.view_of())?
+            0
+        },
+        .Init { dir, id, version, kind, format, no_types } => {
+            cmd_init(opts, dir, id, version, kind, format, no_types)?
+            0
+        },
+        .Types { output } => {
+            cmd_types(opts, output)?
+            0
+        },
+        .Pack { source, output, out_dir, vars, sign_key } => {
+            cmd_pack(opts, source, output, out_dir, vars.view_of(), sign_key)?
+            0
+        },
+        .PackBin { binary, id, version, name, output } => {
+            cmd_pack_bin(opts, binary, id, version, name, output)?
+            0
+        },
+        .InstallBin { binary, id, version, name, side_by_side, no_activate } => {
+            cmd_install_bin(opts, scope, project, target, binary, id, version, name, side_by_side, no_activate)?
+            0
+        },
+        .Demands { target: tgt } => {
+            cmd_demands(opts, scope, project, target, tgt)?
+            0
+        },
+        .Inspect { file } => {
+            cmd_inspect(opts, scope, target, file)?
+            0
+        },
+        .Validate { manifest, section } => {
+            handle_validate(manifest, opts.json, scope, section)?
+            0
+        },
+        .Render { source, format, output, out_dir, write, check, vars, section } => {
+            handle_render(source, format, output, out_dir, write, check, vars.view_of(), opts.json, section, scope)?
+            0
+        },
+        .Plan { target: tgt, provider, verify_sig, pubkeys, section, vars } => {
+            cmd_plan(opts, scope, project, target, tgt, provider, verify_sig, pubkeys.view_of(), section, vars.view_of())?
+            0
+        },
+        .Install {
+            targets, provider, verify_sig, sig, pubkeys, side_by_side,
+            no_deps, no_activate, deny_scripts, deny_services,
+            deny_scheduled_tasks, deny_kill_processes, accept_script_modules,
+            accept_all_demands, no_desktop, no_menu, no_file_extensions,
+            no_xdg, interactive, pin,
+        } => {
+            cmd_install(
+                opts, scope, project, target, targets.view_of(), provider,
+                verify_sig, sig, pubkeys.view_of(), side_by_side, no_deps,
+                no_activate, deny_scripts, deny_services, deny_scheduled_tasks,
+                deny_kill_processes, accept_script_modules.view_of(),
+                accept_all_demands, no_desktop, no_menu, no_file_extensions,
+                no_xdg, interactive, pin,
+            )?
+            0
+        },
+        .Uninstall {
+            package_ids, version, all_versions, purge, cascade,
+            deny_scripts, accept_script_modules,
+        } => {
+            cmd_uninstall(
+                opts, scope, project, target, package_ids.view_of(), version,
+                all_versions, purge, cascade, deny_scripts, accept_script_modules.view_of(),
+            )?
+            0
+        },
+        .Autoremove { deny_scripts, accept_script_modules } => {
+            cmd_autoremove(opts, scope, project, target, deny_scripts, accept_script_modules.view_of())?
+            0
+        },
+        .Outdated { allow_major } => {
+            cmd_outdated(opts, scope, project, allow_major)?
+            0
+        },
+        .Upgrade {
+            package_id, all, allow_major, deny_scripts, accept_script_modules,
+            verify_sig, pub_key, no_deps, ignore_pin,
+        } => {
+            cmd_upgrade(
+                opts, scope, project, target, package_id, all, allow_major,
+                deny_scripts, accept_script_modules.view_of(), verify_sig,
+                pub_key, no_deps, ignore_pin,
+            )?
+            0
+        },
+        .List { compact } => {
+            cmd_list(opts, scope, project, compact)?
+            0
+        },
+        .Info { target: tgt } => {
+            cmd_info(opts, scope, project, target, tgt)?
+            0
+        },
+        .Search { query, tags } => {
+            cmd_search(opts, scope, project, query, tags.view_of())?
+            0
+        },
+        .Pin { packages } => {
+            cmd_set_pin(opts, scope, project, packages.view_of(), true)?
+            0
+        },
+        .Unpin { packages } => {
+            cmd_set_pin(opts, scope, project, packages.view_of(), false)?
+            0
+        },
+        .Pins => {
+            cmd_pins(opts, scope, project)?
+            0
+        },
+        .Use { target: tgt, version } => {
+            cmd_use(opts, scope, project, target, tgt, version)?
+            0
+        },
+        .Versions { package_id } => {
+            cmd_versions(opts, scope, project, package_id)?
+            0
+        },
+        .Verify { package_id } => {
+            cmd_verify(opts, scope, project, package_id)?
+        },
+        .Which { binary } => {
+            cmd_which(opts, scope, project, target, binary)?
+            0
+        },
+        .Exec { binary, args } => {
+            cmd_exec(opts, scope, project, target, binary, args.view_of())?
+        },
+        .Env { action } => {
+            cmd_env(opts, scope, project, target, action)?
+            0
+        },
+        .Shell { action } => {
+            cmd_shell(opts, scope, project, target, action)?
+            0
+        },
+        .Completion { shell } => {
+            let kind = vaelget.env.ShellKind.parse(shell)?
+            CliOutput.write_stdout(completion_text(kind))
+            0
+        },
+        .Config { action } => {
+            cmd_config(opts, scope, project, action)?
+            0
+        },
+        .Sources { action } => {
+            cmd_sources(opts, scope, project, target, action)?
+            0
+        },
+        .Doctor => {
+            cmd_doctor(opts, scope, project, target)?
+        },
+    }
+}
+
+priv fn cmd_keygen(
+    opts: CliOptions,
+    out: str,
+    pub_out: Option<str>,
+) needs { std.sys.Fs, std.sys.Random, CliOutput } fails { vaelget.core.CoreError } {
+    let public_path = pub_out ?? "${out}.pub"
+    if out == public_path {
+        fail vaelget.core.CoreError.Archive { message: "key paths must differ" }
+    }
+    let check_paths: Vec<str> = [out.clone(), public_path.clone()]
+    for p in check_paths {
+        let exists = std.sys.Fs.exists(p) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if exists && !opts.force {
+            fail vaelget.core.CoreError.Archive {
+                message: "$p exists; use --force",
+            }
+        }
+    }
+    if opts.force {
+        if (try std.sys.Fs.exists(out)) == .Ok(true) {
+            std.sys.Fs.remove(out) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+        }
+    }
+    let key = vaelget.core.SigningKeyPair.generate()?
+    ensure_parent_dir(out)?
+    key.write_private_key_file(out)?
+    let public = key.public_key()
+    ensure_parent_dir(public_path)?
+    let encoded = public.to_encoded()
+    let pub_text = "$encoded\n"
+    std.sys.Fs.write_atomic(public_path, std.bytes.of_str(pub_text).view_of()) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("key_id", public.key_id())
+        w.field_str("public_key", encoded)
+        w.field_str("private_key_path", out)
+        w.field_str("public_key_path", public_path)
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("generated key ${public.key_id()}: $out and $public_path")
+    }
+}
+
+priv fn cmd_sign(
+    opts: CliOptions,
+    artifact: str,
+    key_path: str,
+    output: Option<str>,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let key = vaelget.core.SigningKeyPair.read_private_key_file(key_path)?
+    let (sig_path, envelope) = vaelget.vpkg.sign_artifact_file(artifact, key, output)?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("artifact", artifact)
+        w.field_str("signature_path", sig_path)
+        w.field_str("key_id", envelope.key_id)
+        w.field_str("sha256", envelope.sha256)
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("signed $artifact -> $sig_path (key ${envelope.key_id}, sha256 ${envelope.sha256})")
+    }
+}
+
+priv fn cmd_verify_sig(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    artifact: str,
+    sig: Option<str>,
+    pubkeys: [str],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let keys = parse_public_keys(pubkeys)?
+    if pubkeys.is_empty() {
+        let cfg = active_config(opts, scope, project)?
+        if is_package_artifact(artifact) {
+            let manifest = inspect_local_manifest(artifact, target)?
+            for k in cfg.trust.keys_for_package(manifest.package.id.as_str())? {
+                keys.push(k.clone())
+            }
+        } else {
+            for entry in cfg.trust.trusted_keys {
+                if entry.packages.is_empty() || entry.packages.contains("*") {
+                    keys.push(vaelget.core.VerifyingKey.parse(entry.public_key)?)
+                }
+            }
+        }
+    }
+    let key = vaelget.vpkg.verify_artifact_signature(artifact, sig, keys)?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("artifact", artifact)
+        w.field_bool("verified", true)
+        w.field_str("key_id", key.key_id())
+        w.field_str("public_key", key.to_encoded())
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        let kind_label = if is_package_artifact(artifact) { "(package artifact)" } else { "(unscoped file)" }
+        print_line("verified $kind_label $artifact with key ${key.key_id()}")
+    }
+}
+
+priv fn render_init_template(
+    id: str,
+    version: str,
+    kind: InitKindArg,
+    format: InitFormatArg,
+) -> str {
+    let kind_str = match kind {
+        .Package => "package",
+        .Meta => "meta",
+        .External => "external",
+    }
+    let name_parts = id.split("/")
+    let pkg_name = name_parts[name_parts.len() - 1]
+    match format {
+        .Toml => "[package]\nid = \"$id\"\nname = \"$pkg_name\"\nversion = \"$version\"\nkind = \"$kind_str\"\n",
+        .Yaml => "schema_version: 1\npackage:\n  id: $id\n  name: $pkg_name\n  version: $version\n  kind: $kind_str\n",
+        .Vsh | .Vash => "import \"vaelget/config\"\n\nvar ver = \"$version\"\nif ($$ctx.vars.version != null && $$ctx.vars.version != undefined) { ver = $$ctx.vars.version }\ndefine-config({\n  schema_version: 1,\n  package: {\n    id: \"$id\",\n    name: \"$pkg_name\",\n    version: $$ver,\n    kind: \"$kind_str\"\n  }\n})\n",
+        .Ts | .Vts | .Js | .Vjs => "import { defineConfig } from \"vaelget:config\";\n\nexport default defineConfig((ctx) => ({\n  schemaVersion: 1,\n  package: {\n    id: \"$id\",\n    name: \"$pkg_name\",\n    version: ctx.vars.version ?? \"$version\",\n    kind: \"$kind_str\",\n  },\n}));\n",
+    }
+}
+
+priv fn cmd_init(
+    opts: CliOptions,
+    dir: Option<str>,
+    id: Option<str>,
+    version: str,
+    kind: InitKindArg,
+    format: InitFormatArg,
+    no_types: bool,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let target_dir = dir ?? "."
+    std.sys.Fs.make_dir_all(target_dir) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let raw_id = match id {
+        .Some(explicit) => explicit.clone(),
+        .None => derive_dir_package_id(target_dir),
+    }
+    let pkg_id = vaelget.core.PackageId.new(raw_id)?
+    let _ = semver.Version.parse(version) catch {
+        _ => fail vaelget.core.CoreError.Manifest {
+            message: "invalid SemVer --version '$version'",
+        },
+    }
+    let filename = match format {
+        .Ts => "vpkg.ts",
+        .Vts => "vpkg.vts",
+        .Js => "vpkg.js",
+        .Vjs => "vpkg.vjs",
+        .Vsh => "vpkg.vsh",
+        .Vash => "vpkg.vash",
+        .Toml => "vpkg.toml",
+        .Yaml => "vpkg.yaml",
+    }
+    let manifest_path = std.path.join(target_dir, filename)
+    if is_file(manifest_path) && !opts.force {
+        fail vaelget.core.CoreError.Manifest {
+            message: "$manifest_path already exists; pass `--force` to overwrite",
+        }
+    }
+    let content = render_init_template(pkg_id.as_str(), version, kind, format)
+    std.sys.Fs.write(manifest_path, std.bytes.of_str(content)) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let written_types: Option<str> = .None
+    let is_script = match format {
+        .Ts | .Vts | .Js | .Vjs => true,
+        _ => false,
+    }
+    if is_script && !no_types {
+        let dts_path = std.path.join(target_dir, "vaelget.d.ts")
+        if !is_file(dts_path) || opts.force {
+            std.sys.Fs.write(dts_path, std.bytes.of_str(vaelget.script.CONFIG_TYPES_DTS)) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            written_types = .Some(dts_path)
+        }
+    }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("package_id", pkg_id.as_str())
+        w.field_str("version", version)
+        w.field_str("manifest", manifest_path)
+        match written_types {
+            .Some(t) => w.field_str("types", t),
+            .None => w.field_null("types"),
+        }
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("initialized ${pkg_id.as_str()} $version at $manifest_path")
+        if written_types is .Some(dts) {
+            print_line("wrote TypeScript declarations at $dts")
+        }
+    }
+}
+
+priv fn cmd_types(
+    opts: CliOptions,
+    output: Option<str>,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    if output is .Some(path) {
+        if is_file(path) && !opts.force {
+            fail vaelget.core.CoreError.Manifest {
+                message: "$path already exists; pass `--force` to overwrite",
+            }
+        }
+        ensure_parent_dir(path)?
+        std.sys.Fs.write(path, std.bytes.of_str(vaelget.script.CONFIG_TYPES_DTS)) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if opts.json {
+            print_line(pretty_json("{\"types\":${json_quote(path)}}"))
+        } else {
+            print_line("wrote $path")
+        }
+    } else {
+        CliOutput.write_stdout(vaelget.script.CONFIG_TYPES_DTS)
+    }
+}
+
+priv fn resolve_single_pack_output(
+    id: vaelget.core.PackageId,
+    version: str,
+    output: Option<str>,
+    out_dir: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if output is .Some(out) {
+        return out.clone()
+    }
+    let filename = "${id.file_slug()}-$version.vpkg"
+    match out_dir {
+        .Some(dir) => {
+            std.sys.Fs.make_dir_all(dir) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            std.path.join(dir, filename)
+        },
+        .None => filename,
+    }
+}
+
+priv fn print_single_pack_result(
+    out_path: str,
+    meta: vaelget.vpkg.VpkgMetadata,
+    key: Option<vaelget.core.SigningKeyPair>,
+    json_mode: bool,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let sig_path: Option<str> = match key {
+        .Some(k) => {
+            let (p, _) = vaelget.vpkg.sign_artifact_file(out_path, k, .None)?
+            .Some(p)
+        },
+        .None => .None,
+    }
+    if json_mode {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", meta.id.as_str())
+        w.field_str("version", meta.version)
+        w.field_str("path", out_path)
+        w.field_str("sha256", meta.sha256)
+        w.field_u64("archive_bytes", meta.archive_bytes)
+        w.field_u64("file_count", meta.file_count)
+        match sig_path {
+            .Some(s) => w.field_str("signature", s),
+            .None => w.field_null("signature"),
+        }
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("packed ${meta.id.as_str()} ${meta.version} -> $out_path (sha256: ${meta.sha256})")
+        if sig_path is .Some(s) {
+            print_line("signature: $s")
+        }
+    }
+}
+
+priv fn cmd_pack(
+    opts: CliOptions,
+    source: str,
+    output: Option<str>,
+    out_dir: Option<str>,
+    raw_vars: [str],
+    sign_key: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let key: Option<vaelget.core.SigningKeyPair> = match sign_key {
+        .Some(k) => .Some(vaelget.core.SigningKeyPair.read_private_key_file(k)?),
+        .None => .None,
+    }
+    if output.is_some() && out_dir.is_some() {
+        fail vaelget.core.CoreError.Archive {
+            message: "pass either `--output <path>` or `--out-dir <dir>`, not both",
+        }
+    }
+    let vars = parse_var_pairs(raw_vars)?
+    if is_file(source) {
+        if !vaelget.script.is_config_script_path(source) {
+            fail vaelget.core.CoreError.Archive {
+                message: "pack expects a package directory or vpkg.vsh/vpkg.ts/vpkg.vts config file (got $source)",
+            }
+        }
+        pack_from_config_script(source, dirname_or_dot(source), output, out_dir, vars, key, opts.json)?
+        return
+    }
+    if !is_dir(source) {
+        fail vaelget.core.CoreError.Archive {
+            message: "package source does not exist: $source",
+        }
+    }
+    if vaelget.script.find_config_script_in_dir(source) is .Some(cfg_path) {
+        pack_from_config_script(cfg_path, source, output, out_dir, vars, key, opts.json)?
+        return
+    }
+    if vaelget.vpkg.discover_declarative_manifest(source) is .Some(manifest_path) {
+        let raw = read_text_bounded(manifest_path, MAX_CONFIG_FILE_BYTES)?
+        let fmt = vaelget.manifest.ManifestFormat.from_path(manifest_path)?
+        let manifest = vaelget.manifest.VaelManifest.parse(raw, fmt)?
+        let out_path = resolve_single_pack_output(manifest.package.id, manifest.package.version, output, out_dir)?
+        let meta = vaelget.vpkg.pack_vpkg_from_dir(source, out_path)?
+        print_single_pack_result(out_path, meta, key, opts.json)?
+        return
+    }
+    fail vaelget.core.CoreError.Archive {
+        message: "missing vpkg.vts/vpkg.ts/vpkg.vsh/vpkg.json/vpkg.toml/vpkg.yaml in $source",
+    }
+}
+
+priv fn pack_from_config_script(
+    config_path: str,
+    base_dir: str,
+    output: Option<str>,
+    out_dir: Option<str>,
+    vars: std.OrderedMap<str, str>,
+    key: Option<vaelget.core.SigningKeyPair>,
+    json_mode: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let eval = vaelget.script.eval_config_output_file(
+        config_path,
+        vars,
+        vaelget.script.ScriptOptions.default(),
+    )?
+    match eval.kind {
+        .MachineProfile { .. } => fail vaelget.core.CoreError.Manifest {
+            message: "machine profiles cannot be packed; use `vget apply`",
+        },
+        .Single { manifest } => {
+            let builder = vaelget.vpkg.VpkgBuilder.from_manifest_json(manifest.clone())?
+            attach_default_dirs(mut builder, base_dir)?
+            let out_path = resolve_single_pack_output(manifest.package.id, manifest.package.version, output, out_dir)?
+            let meta = builder.write_to_file(out_path)?
+            print_single_pack_result(out_path, meta, key, json_mode)?
+        },
+        .Bundle { bundle } => {
+            if output.is_some() {
+                fail vaelget.core.CoreError.Archive {
+                    message: "`--output <file>` cannot be used with a multi-package bundle; use `--out-dir <dir>`",
+                }
+            }
+            let dir = out_dir ?? "."
+            std.sys.Fs.make_dir_all(dir) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("packages")
+            w.begin_array()
+            for entry in bundle.packages {
+                let filename = "${entry.manifest.package.id.file_slug()}-${entry.manifest.package.version}.vpkg"
+                let out_path = std.path.join(dir, filename)
+                let meta = build_bundle_vpkg(base_dir, entry, out_path)?
+                let sig_p: Option<str> = match key {
+                    .Some(k) => {
+                        let (sp, _) = vaelget.vpkg.sign_artifact_file(out_path, k, .None)?
+                        .Some(sp)
+                    },
+                    .None => .None,
+                }
+                if json_mode {
+                    w.begin_object()
+                    w.field_str("id", meta.id.as_str())
+                    w.field_str("version", meta.version)
+                    w.field_str("path", out_path)
+                    w.field_str("sha256", meta.sha256)
+                    w.field_u64("archive_bytes", meta.archive_bytes)
+                    w.field_u64("file_count", meta.file_count)
+                    match sig_p {
+                        .Some(sp) => w.field_str("signature_path", sp),
+                        .None => w.field_null("signature_path"),
+                    }
+                    w.end_object()
+                } else {
+                    print_line("packed ${meta.id.as_str()} ${meta.version} -> $out_path (sha256: ${meta.sha256})")
+                    if sig_p is .Some(sp) {
+                        print_line("signature: $sp")
+                    }
+                }
+            }
+            w.end_array()
+            if bundle.meta is .Some(meta_m) {
+                let rendered = meta_m.to_toml_string()?
+                let sha = vaelget.core.sha256_hex(std.bytes.of_str(rendered).view_of())
+                let meta_path = std.path.join(dir, "${meta_m.package.id.file_slug()}-${meta_m.package.version}.toml")
+                std.sys.Fs.write(meta_path, std.bytes.of_str(rendered)) catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                let sig_p: Option<str> = match key {
+                    .Some(k) => {
+                        let (sp, _) = vaelget.vpkg.sign_artifact_file(meta_path, k, .None)?
+                        .Some(sp)
+                    },
+                    .None => .None,
+                }
+                if json_mode {
+                    w.key("meta")
+                    w.begin_object()
+                    w.field_str("id", meta_m.package.id.as_str())
+                    w.field_str("version", meta_m.package.version)
+                    w.field_str("path", meta_path)
+                    w.field_str("sha256", sha)
+                    match sig_p {
+                        .Some(sp) => w.field_str("signature_path", sp),
+                        .None => w.field_null("signature_path"),
+                    }
+                    w.end_object()
+                } else {
+                    print_line("wrote meta ${meta_m.package.id.as_str()} ${meta_m.package.version} -> $meta_path (sha256: $sha)")
+                }
+            } else if json_mode {
+                w.field_null("meta")
+            }
+            w.end_object()
+            if json_mode {
+                print_line(pretty_json(w.finish()))
+            }
+        },
+    }
+}
+
+priv fn cmd_pack_bin(
+    opts: CliOptions,
+    binary: str,
+    id: str,
+    version: str,
+    name: Option<str>,
+    output: Option<str>,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let pkg_id = vaelget.core.PackageId.new(id)?
+    let out_path = output ?? "${pkg_id.file_slug()}-$version.vpkg"
+    let meta = vaelget.vpkg.pack_binary(binary, pkg_id, version, name, out_path)?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", meta.id.as_str())
+        w.field_str("version", meta.version)
+        w.field_str("path", out_path)
+        w.field_str("sha256", meta.sha256)
+        w.field_u64("archive_bytes", meta.archive_bytes)
+        w.field_u64("file_count", meta.file_count)
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("packed binary ${meta.id.as_str()} ${meta.version} -> $out_path (sha256: ${meta.sha256})")
+    }
+}
+
+priv fn cmd_install_bin(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    binary: str,
+    id: Option<str>,
+    version: str,
+    name: Option<str>,
+    side_by_side: bool,
+    no_activate: bool,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    if cfg.trust.require_signatures {
+        fail vaelget.core.CoreError.Installer {
+            message: "install-bin installs an unsigned raw binary and is forbidden when [trust].require_signatures = true",
+        }
+    }
+    if opts.root.is_none() && target.os != vaelget.core.TargetOs.current() && !opts.dry_run {
+        fail vaelget.core.CoreError.Installer {
+            message: "refusing cross-OS install for ${target.os.as_str()} without `--root <sandbox>`",
+        }
+    }
+    let raw_id = match id {
+        .Some(explicit) => explicit.clone(),
+        .None => {
+            let stem = path_file_stem(binary) ?? "tool"
+            "local/${sanitize_identity_segment(stem)}"
+        },
+    }
+    let pkg_id = vaelget.core.PackageId.new(raw_id)?
+    if opts.dry_run {
+        let sbs_note = if side_by_side { " (side-by-side)" } else { "" }
+        print_line("[dry-run] would install binary ${pkg_id.as_str()} ($binary) version $version in ${scope.display_label()} scope$sbs_note")
+        return
+    }
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let prep_opts = vaelget.installer.PrepareOptions {
+        scope: scope,
+        target: target.clone(),
+        allow_file_urls: opts.allow_file_urls,
+        expected_sha256: .None,
+        deny_scripts: false,
+        deny_services: false,
+        deny_scheduled_tasks: false,
+        deny_kill_processes: false,
+        accepted_script_modules: Set.new(),
+        features: cfg.features,
+        allowed_external_hosts: cfg.network.allowed_external_hosts,
+    }
+    let bin_spec = vaelget.installer.BinaryInstall {
+        path: binary.clone(),
+        id: pkg_id.clone(),
+        version: version.clone(),
+        bin_name: name.clone(),
+    }
+    let store = open_writable_store(opts, scope, project)?
+    let res = try {
+        if side_by_side {
+            let rep = vaelget.installer.install_binary_side_by_side_with_store(
+                bin_spec, bases, opts.root, project, mut store, prep_opts, !no_activate, opts.force,
+            )?
+            let zero: u64 = 0
+            (true, rep.version.id, rep.version.version, rep.version.install_dir, rep.version.active, zero)
+        } else {
+            let stage = std.r#test.TempDir.with_prefix("vaelget-bin-") catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let sres = try {
+                let compiled = vaelget.installer.prepare_binary(bin_spec, stage.path(), prep_opts)?
+                let roots = vaelget.config.PlatformRoots.resolve_with_project(
+                    scope, target.os, bases, pkg_id, opts.root, project,
+                )?
+                let iopts = compiled.install_options(opts.force, opts.root.is_some())
+                let out = vaelget.installer.execute_compiled_install_with_store(
+                    compiled, stage.path(), roots, mut store, iopts, [], true,
+                )?
+                (false, out.package_id, out.version, out.install_dir ?? "", true, out.artifacts.len())
+            }
+            let _ = try stage.close()
+            sres?
+        }
+    }
+    vaelget.state.StateStore.close(move store)
+    let (is_sbs, out_id, out_ver, out_dir, out_active, count) = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", out_id)
+        w.field_str("version", out_ver)
+        w.field_str("scope", scope.as_str())
+        w.field_bool("side_by_side", is_sbs)
+        w.field_bool("active", out_active)
+        if !out_dir.is_empty() { w.field_str("install_dir", out_dir) }
+        w.field_u64("artifacts", count)
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        let level = stdout_color(opts.color)
+        if is_sbs {
+            print_line("${paint(level, .Success, "installed", true)} ${paint(level, .Brand, out_id, true)} ${paint(level, .Version, out_ver, false)} side-by-side at $out_dir (active=$out_active)")
+        } else {
+            print_line("${paint(level, .Success, "installed", true)} ${paint(level, .Brand, out_id, true)} ${paint(level, .Version, out_ver, false)} ($count artifacts)")
+        }
+    }
+}
+
+priv fn inspect_local_manifest(
+    target_path: str,
+    target: vaelget.core.TargetTriple,
+) -> vaelget.manifest.VaelManifest needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let _ = target
+    if is_dir(target_path) {
+        if vaelget.script.find_config_script_in_dir(target_path) is .Some(cfg_path) {
+            let eval = vaelget.script.eval_config_output_file(cfg_path, std.OrderedMap.new(), vaelget.script.ScriptOptions.default())?
+            match eval.kind {
+                .Single { manifest } => return manifest,
+                _ => fail vaelget.core.CoreError.Manifest { message: "expected a single package manifest" },
+            }
+        }
+        if vaelget.vpkg.discover_declarative_manifest(target_path) is .Some(mp) {
+            let raw = read_text_bounded(mp, MAX_CONFIG_FILE_BYTES)?
+            let fmt = vaelget.manifest.ManifestFormat.from_path(mp)?
+            return vaelget.manifest.VaelManifest.parse(raw, fmt)?
+        }
+        fail vaelget.core.CoreError.Manifest { message: "no manifest found in $target_path" }
+    }
+    if path_ext_lower(target_path) == "vpkg" {
+        return vaelget.vpkg.inspect_vpkg(target_path)?.manifest
+    }
+    if vaelget.script.is_config_script_path(target_path) {
+        let eval = vaelget.script.eval_config_output_file(target_path, std.OrderedMap.new(), vaelget.script.ScriptOptions.default())?
+        match eval.kind {
+            .Single { manifest } => return manifest,
+            _ => fail vaelget.core.CoreError.Manifest { message: "expected a single package manifest" },
+        }
+    }
+    let raw = read_text_bounded(target_path, MAX_CONFIG_FILE_BYTES)?
+    let fmt = vaelget.manifest.ManifestFormat.from_path(target_path)?
+    vaelget.manifest.VaelManifest.parse(raw, fmt)?
+}
+
+priv fn resolve_target_manifest(
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+) -> vaelget.manifest.VaelManifest needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_file(tgt) || is_dir(tgt) {
+        return inspect_local_manifest(tgt, target)?
+    }
+    let client = open_configured_feed(opts, cfg, .None)?
+    let (id, ver_req) = lookup_package_ref(client, tgt)?
+    let artifact = client.resolve(id, ver_req, target)?
+    match artifact {
+        .Vpkg { manifest, .. } => manifest,
+        .External { manifest, .. } => manifest,
+        .VpkgUrl { .. } => fail vaelget.core.CoreError.Registry {
+            message: "target '$tgt' resolves to a remote .vpkg URL whose manifest is not indexed locally",
+        },
+        .Ospm { ospm, .. } => fail vaelget.core.CoreError.Registry {
+            message: "target '$tgt' resolves to OS package manager ${ospm.provider.as_str()}:${ospm.package}",
+        },
+    }
+}
+
+priv fn cmd_demands(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let manifest = resolve_target_manifest(opts, cfg, target, tgt)?
+    let report = manifest.demands_report(scope, target)
+    if opts.json {
+        print_line(demands_report_to_json(report))
+    } else {
+        CliOutput.write_stdout(render_demands_report(report, Set.new(), stdout_color(opts.color)))
+    }
+}
+
+priv fn cmd_inspect(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+    file: str,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let info = vaelget.vpkg.inspect_vpkg(file)?
+    let demands_report = info.manifest.demands_report(scope, target)
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", info.manifest.package.id.as_str())
+        w.field_str("name", info.manifest.package.name)
+        w.field_str("version", info.manifest.package.version)
+        w.field_str("kind", info.manifest.package.kind.as_str())
+        w.field_str("archive_sha256", info.archive_sha256)
+        w.key("entries")
+        w.begin_array()
+        for e in info.entries { w.str(e) }
+        w.end_array()
+        w.field_raw("demands", demands_report_to_json(demands_report)) catch {
+            _ => w.field_null("demands"),
+        }
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("${sanitize_terminal_text(info.manifest.package.id.as_str())} ${sanitize_terminal_text(info.manifest.package.version)} (${info.manifest.package.kind.as_str()})")
+        print_line("archive sha256: ${info.archive_sha256}")
+        print_line("demands: tmp=${info.manifest.demands.tmp}, services=${info.manifest.demands.services}, env=${info.manifest.demands.env}, machine=${info.manifest.demands.machine}, folders=${info.manifest.demands.folders.len()}, win_registry=${info.manifest.demands.win_registry.len()}")
+        print_line("entries (${info.entries.len()}):")
+        for e in info.entries {
+            print_line("  ${sanitize_terminal_text(e)}")
+        }
+        CliOutput.write_stdout(render_demands_report(demands_report, Set.new(), stdout_color(opts.color)))
+    }
+}
+
+priv fn effective_meta_preference(
+    provider: Option<str>,
+) -> vaelget.manifest.MetaTargetPreference needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    if provider is .Some(raw) {
+        return vaelget.manifest.parse_provider_preference(raw)?
+    }
+    if std.sys.Env.var("VAELGET_PROVIDER") is .Some(raw) {
+        if !raw.trim().is_empty() {
+            return vaelget.manifest.parse_provider_preference(raw)?
+        }
+    }
+    .NativeFirst
+}
+
+priv fn check_and_accept_demands(
+    manifest: vaelget.manifest.VaelManifest,
+    scope: vaelget.core.InstallScope,
+    target: vaelget.core.TargetTriple,
+    sandboxed: bool,
+    yes: bool,
+    accept_all_demands: bool,
+    accept_modules: [str],
+    demands_policy: vaelget.config.DemandsPolicy,
+) -> Set<str> fails { vaelget.core.CoreError } {
+    let accepted: Set<str> = Set.new()
+    let deny_cats: Set<str> = Set.new()
+    for d in demands_policy.deny {
+        let _ = deny_cats.insert(std.text.ascii_lower_str(d.trim()))
+    }
+    let deny_mods: Set<str> = Set.new()
+    for d in demands_policy.deny_script_modules {
+        let canon = vaelget.config.canonical_legacy_policy_module(d.trim())
+        let _ = deny_mods.insert(std.text.ascii_lower_str(canon))
+    }
+    let auto_mods: Set<str> = Set.new()
+    for m in demands_policy.auto_accept_script_modules {
+        let canon = vaelget.config.canonical_legacy_policy_module(m.trim())
+        let _ = auto_mods.insert(std.text.ascii_lower_str(canon))
+    }
+    let auto_cats: Set<str> = Set.new()
+    for c in demands_policy.auto_accept {
+        let _ = auto_cats.insert(std.text.ascii_lower_str(c.trim()))
+    }
+    let cli_mods: Set<str> = Set.new()
+    for m in accept_modules {
+        let _ = cli_mods.insert(std.text.ascii_lower_str(m.trim()))
+    }
+    let accept_all = yes || accept_all_demands || demands_policy.auto_accept_all || auto_cats.contains("*")
+
+    let priv_mods = vaelget.manifest.privileged_script_modules(manifest.demands.script_modules.view_of())
+    for m in priv_mods {
+        let lower = std.text.ascii_lower_str(m)
+        if deny_mods.contains(lower) || deny_mods.contains("*") {
+            fail vaelget.core.CoreError.Installer {
+                message: "privileged script module '$m' is denied by policy",
+            }
+        }
+        let ok = accept_all || auto_mods.contains(lower) || auto_mods.contains("*") || cli_mods.contains(lower) || cli_mods.contains("*")
+        if !ok {
+            fail vaelget.core.CoreError.Installer {
+                message: "package ${manifest.package.id.as_str()} requires privileged script module '$m'; pass --accept-demand $m or --accept-all-demands / --yes",
+            }
+        }
+        let _ = accepted.insert(m.clone())
+    }
+    let report = manifest.demands_report(scope, target)
+    for item in report.items {
+        let cat = item.category.label()
+        if deny_cats.contains(cat) || deny_cats.contains("*") {
+            fail vaelget.core.CoreError.Installer {
+                message: "demand category '$cat' is denied by policy",
+            }
+        }
+        if item.risk == .Low && demands_policy.auto_accept_low_risk {
+            continue
+        }
+        if item.category == .ScriptModules {
+            continue
+        }
+        if sandboxed && !demands_policy.prompt_in_sandbox && item.category == .Scope {
+            continue
+        }
+        let ok = accept_all || auto_cats.contains(cat) || cli_mods.contains(cat)
+        if !ok && item.risk == .High {
+            fail vaelget.core.CoreError.Installer {
+                message: "package ${manifest.package.id.as_str()} requires high-risk demand '$cat' (${item.summary}); pass --accept-demand $cat or --accept-all-demands / --yes",
+            }
+        }
+    }
+    accepted
+}
+
+priv fn cmd_plan(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+    provider: Option<str>,
+    verify_sig: bool,
+    pubkeys: [str],
+    section: Option<str>,
+    raw_vars: [str],
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let vars = parse_var_pairs(raw_vars)?
+    if try_load_machine_profile(tgt, vars, scope, section)? is .Some(profile) {
+        let store = open_command_store(opts, scope, project)?
+        let res = try build_dsc_plan(profile, target, mut store)
+        vaelget.state.StateStore.close(move store)
+        print_dsc_plan(res?, opts.json)
+        return
+    }
+    let _ = effective_meta_preference(provider)?
+    let cfg = active_config(opts, scope, project)?
+    let verify = verify_sig || !pubkeys.is_empty() || cfg.trust.require_signatures
+    let stage = std.r#test.TempDir.with_prefix("vaelget-plan-") catch {
+        err => fail vaelget.core.io_error(err),
+    }
+    let res = try {
+        let src_path = resolve_install_source_path(opts, cfg, target, tgt, stage.path(), verify, .None, pubkeys)?
+        let source = source_from_local_path(src_path, tgt)?
+        let prep_opts = vaelget.installer.PrepareOptions {
+            scope: scope,
+            target: target.clone(),
+            allow_file_urls: opts.allow_file_urls,
+            expected_sha256: .None,
+            deny_scripts: false,
+            deny_services: false,
+            deny_scheduled_tasks: false,
+            deny_kill_processes: false,
+            accepted_script_modules: Set.new(),
+            features: cfg.features,
+            allowed_external_hosts: cfg.network.allowed_external_hosts,
+        }
+        vaelget.installer.prepare_package(source, stage.path(), prep_opts)?
+    }
+    let _ = try stage.close()
+    let compiled = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("package_id", compiled.plan.package_id.as_str())
+        w.field_str("version", compiled.plan.version)
+        w.field_str("target", compiled.plan.target.to_str())
+        w.field_str("scope", compiled.plan.scope.as_str())
+        w.field_u64("actions", compiled.plan.actions.len())
+        w.key("action_details")
+        w.begin_array()
+        for act in compiled.plan.actions {
+            w.str(std.text.show(act))
+        }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("plan for ${compiled.plan.package_id.as_str()} ${compiled.plan.version} (${compiled.plan.target.to_str()}): ${compiled.plan.actions.len()} actions (scope: ${scope.display_label()})")
+        let i: u64 = 0
+        for act in compiled.plan.actions {
+            i += 1
+            print_line("  $i. ${sanitize_terminal_text(std.text.show(act))}")
+        }
+        let report = compiled.manifest.demands_report(scope, target)
+        CliOutput.write_stdout(render_demands_report(report, Set.new(), stdout_color(opts.color)))
+    }
+}
+
+priv fn source_from_local_path(
+    path: str,
+    label: str,
+) -> vaelget.installer.PackageSource needs { std.sys.Env, std.sys.Fs, std.sys.Process, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_dir(path) {
+        if vaelget.script.find_config_script_in_dir(path) is .Some(cfg_path) {
+            let eval = vaelget.script.eval_config_output_file(cfg_path, std.OrderedMap.new(), vaelget.script.ScriptOptions.default())?
+            match eval.kind {
+                .Single { manifest } => {
+                    let bdir: Option<str> = if is_real_dir(std.path.join(path, "bin")) { .Some(std.path.join(path, "bin")) } else { .None }
+                    let fdir: Option<str> = if is_real_dir(std.path.join(path, "files")) { .Some(std.path.join(path, "files")) } else { .None }
+                    let sdir: Option<str> = if is_real_dir(std.path.join(path, "scripts")) { .Some(std.path.join(path, "scripts")) } else { .None }
+                    return .Manifest { manifest: manifest, bin_dir: bdir, files_dir: fdir, scripts_dir: sdir, source_label: label.clone() }
+                },
+                _ => fail vaelget.core.CoreError.Manifest { message: "expected a single package config" },
+            }
+        }
+        if vaelget.vpkg.discover_declarative_manifest(path) is .Some(mp) {
+            let raw = read_text_bounded(mp, MAX_CONFIG_FILE_BYTES)?
+            let fmt = vaelget.manifest.ManifestFormat.from_path(mp)?
+            let manifest = vaelget.manifest.VaelManifest.parse(raw, fmt)?
+            let bdir: Option<str> = if is_real_dir(std.path.join(path, "bin")) { .Some(std.path.join(path, "bin")) } else { .None }
+            let fdir: Option<str> = if is_real_dir(std.path.join(path, "files")) { .Some(std.path.join(path, "files")) } else { .None }
+            let sdir: Option<str> = if is_real_dir(std.path.join(path, "scripts")) { .Some(std.path.join(path, "scripts")) } else { .None }
+            return .Manifest { manifest: manifest, bin_dir: bdir, files_dir: fdir, scripts_dir: sdir, source_label: label.clone() }
+        }
+        fail vaelget.core.CoreError.Manifest { message: "no package manifest found in $path" }
+    }
+    if path_ext_lower(path) == "vpkg" {
+        return .VpkgFile { path: path.clone() }
+    }
+    if vaelget.script.is_config_script_path(path) {
+        let eval = vaelget.script.eval_config_output_file(path, std.OrderedMap.new(), vaelget.script.ScriptOptions.default())?
+        match eval.kind {
+            .Single { manifest } => return .Manifest {
+                manifest: manifest, bin_dir: .None, files_dir: .None, scripts_dir: .None, source_label: label.clone(),
+            },
+            _ => fail vaelget.core.CoreError.Manifest { message: "expected a single package config" },
+        }
+    }
+    .ManifestFile { path: path.clone() }
+}
+
+priv fn resolve_install_source_path(
+    opts: CliOptions,
+    cfg: vaelget.config.VaelgetConfig,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+    stage_dir: str,
+    verify_sig: bool,
+    sig_path: Option<str>,
+    cli_pubkeys: [str],
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if is_file(tgt) || is_dir(tgt) {
+        if verify_sig && is_file(tgt) {
+            let trusted: Vec<vaelget.core.VerifyingKey> = parse_public_keys(cli_pubkeys)?
+            if cli_pubkeys.is_empty() {
+                let m = inspect_local_manifest(tgt, target)?
+                for k in cfg.trust.keys_for_package(m.package.id.as_str())? {
+                    trusted.push(k.clone())
+                }
+            }
+            let _ = vaelget.vpkg.verify_artifact_signature(tgt, sig_path, trusted)?
+        }
+        return tgt.clone()
+    }
+    let client = open_configured_feed(opts, cfg, .None)?
+    let (id, ver_req) = lookup_package_ref(client, tgt)?
+    let artifact = client.resolve(id, ver_req, target)?
+    match artifact {
+        .Vpkg { id: art_id, version, location, sha256, .. } => {
+            let dest = std.path.join(stage_dir, "${art_id.file_slug()}-$version.vpkg")
+            let _ = vaelget.registry.fetch_artifact(client, artifact, dest)?
+            if verify_sig {
+                let trusted = cfg.trust.keys_for_package(art_id.as_str())?
+                for k in parse_public_keys(cli_pubkeys)? { trusted.push(k.clone()) }
+                let sig_hint: Option<str> = match sig_path {
+                    .Some(s) => .Some(s.clone()),
+                    .None => {
+                        let sidecar = "$location.sig"
+                        if is_file(sidecar) { .Some(sidecar) } else { .None }
+                    },
+                }
+                let _ = vaelget.registry.verify_downloaded_artifact(dest, sha256, trusted.view_of(), sig_hint)?
+            }
+            dest
+        },
+        .VpkgUrl { id: art_id, version, sha256, .. } => {
+            let dest = std.path.join(stage_dir, "${art_id.file_slug()}-$version.vpkg")
+            let _ = vaelget.registry.fetch_artifact(client, artifact, dest)?
+            if verify_sig {
+                let trusted = cfg.trust.keys_for_package(art_id.as_str())?
+                for k in parse_public_keys(cli_pubkeys)? { trusted.push(k.clone()) }
+                let _ = vaelget.registry.verify_downloaded_artifact(dest, sha256, trusted.view_of(), sig_path)?
+            }
+            dest
+        },
+        .External { id: art_id, version, manifest, .. } => {
+            let path = std.path.join(stage_dir, "${art_id.file_slug()}-$version.toml")
+            let toml_text = manifest.to_toml_string()?
+            std.sys.Fs.write(path, std.bytes.of_str(toml_text)) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            path
+        },
+        .Ospm { ospm, .. } => fail vaelget.core.CoreError.Registry {
+            message: "target '$tgt' resolves to OS package manager ${ospm.provider.as_str()}:${ospm.package}; run via vpm or pass a native package",
+        },
+    }
+}
+
+priv fn cmd_install(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    raw_targets: [str],
+    provider: Option<str>,
+    verify_sig: bool,
+    sig_path: Option<str>,
+    pubkeys: [str],
+    side_by_side: bool,
+    no_deps: bool,
+    no_activate: bool,
+    deny_scripts: bool,
+    deny_services: bool,
+    deny_scheduled_tasks: bool,
+    deny_kill_processes: bool,
+    accept_modules: [str],
+    accept_all_demands: bool,
+    no_desktop: bool,
+    no_menu: bool,
+    no_file_extensions: bool,
+    no_xdg: bool,
+    _interactive: bool,
+    pin: bool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    if opts.root.is_none() && target.os != vaelget.core.TargetOs.current() && !opts.dry_run {
+        fail vaelget.core.CoreError.Installer {
+            message: "refusing cross-OS install for ${target.os.as_str()} without `--root <sandbox>`",
+        }
+    }
+    let _ = effective_meta_preference(provider)?
+    let _ = no_deps
+    let cfg = active_config(opts, scope, project)?
+    if no_desktop { cfg.features.desktop_shortcuts = false }
+    if no_menu { cfg.features.menu_entries = false }
+    if no_file_extensions { cfg.features.register_file_extensions = false }
+    if no_xdg { cfg.features.xdg_integration = false }
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let targets = dedup_preserve_order(raw_targets)
+    let verify = verify_sig || sig_path.is_some() || !pubkeys.is_empty() || cfg.trust.require_signatures
+    let multi = targets.len() > 1
+    let json_items: Vec<str> = []
+    let completed: Vec<str> = []
+    let store = if opts.dry_run {
+        let db_path = resolve_state_db_path(scope, bases, opts.root, project)?
+        if is_file(db_path) {
+            vaelget.state.StateStore.open_read_only(db_path)?
+        } else {
+            vaelget.state.StateStore.open_in_memory()?
+        }
+    } else {
+        open_writable_store(opts, scope, project)?
+    }
+    let run_res = try {
+        let idx: u64 = 0
+        while idx < targets.len() {
+            let tgt = targets[idx]
+            let stage = std.r#test.TempDir.with_prefix("vaelget-inst-") catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            let one_res = try {
+                let src_path = resolve_install_source_path(opts, cfg, target, tgt, stage.path(), verify, sig_path, pubkeys)?
+                let source = source_from_local_path(src_path, tgt)?
+                let manifest = vaelget.installer.inspect_source_manifest(source.clone(), vaelget.installer.PrepareOptions {
+                    scope: scope,
+                    target: target.clone(),
+                    allow_file_urls: opts.allow_file_urls,
+                    expected_sha256: .None,
+                    deny_scripts: deny_scripts,
+                    deny_services: deny_services,
+                    deny_scheduled_tasks: deny_scheduled_tasks,
+                    deny_kill_processes: deny_kill_processes,
+                    accepted_script_modules: Set.new(),
+                    features: cfg.features,
+                    allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
+                })?
+                let accepted_mods = check_and_accept_demands(
+                    manifest, scope, target, opts.root.is_some(),
+                    opts.yes, accept_all_demands, accept_modules, cfg.demands,
+                )?
+                let prep_opts = vaelget.installer.PrepareOptions {
+                    scope: scope,
+                    target: target.clone(),
+                    allow_file_urls: opts.allow_file_urls,
+                    expected_sha256: .None,
+                    deny_scripts: deny_scripts,
+                    deny_services: deny_services,
+                    deny_scheduled_tasks: deny_scheduled_tasks,
+                    deny_kill_processes: deny_kill_processes,
+                    accepted_script_modules: accepted_mods,
+                    features: cfg.features,
+                    allowed_external_hosts: cfg.network.allowed_external_hosts.clone(),
+                }
+                let compiled = vaelget.installer.prepare_package(source, stage.path(), prep_opts)?
+                if opts.dry_run {
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_bool("dry_run", true)
+                    w.field_str("id", compiled.plan.package_id.as_str())
+                    w.field_str("version", compiled.plan.version)
+                    w.field_str("scope", scope.as_str())
+                    w.field_bool("side_by_side", side_by_side)
+                    w.field_u64("actions", compiled.plan.actions.len())
+                    w.end_object()
+                    if opts.json {
+                        json_items.push(w.finish())
+                    } else {
+                        print_line("[dry-run] would install ${compiled.plan.package_id.as_str()} ${compiled.plan.version} in ${scope.display_label()} scope (${compiled.plan.actions.len()} actions)")
+                    }
+                } else if side_by_side {
+                    let rep = vaelget.installer.commit_compiled_side_by_side_with_store(
+                        compiled, stage.path(), bases, opts.root, project, mut store, !no_activate, opts.force,
+                    )?
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("id", rep.version.id)
+                    w.field_str("version", rep.version.version)
+                    w.field_str("scope", scope.as_str())
+                    w.field_bool("side_by_side", true)
+                    w.field_bool("active", rep.version.active)
+                    w.field_str("install_dir", rep.version.install_dir)
+                    w.end_object()
+                    if opts.json {
+                        json_items.push(w.finish())
+                    } else {
+                        let level = stdout_color(opts.color)
+                        print_line("${paint(level, .Success, "installed", true)} ${paint(level, .Brand, rep.version.id, true)} ${paint(level, .Version, rep.version.version, false)} side-by-side at ${rep.version.install_dir} (active=${rep.version.active})")
+                    }
+                } else {
+                    let pkg_id = compiled.manifest.package.id.clone()
+                    let roots = vaelget.config.PlatformRoots.resolve_with_project(
+                        scope, target.os, bases, pkg_id.clone(), opts.root, project,
+                    )?
+                    let iopts = compiled.install_options_with_features(opts.force, opts.root.is_some(), cfg.features)
+                    let out = vaelget.installer.execute_compiled_install_with_store(
+                        compiled, stage.path(), roots, mut store, iopts, [], true,
+                    )?
+                    if pin {
+                        store.set_package_pinned(pkg_id, scope, true)?
+                    }
+                    let w = std.json.Writer.new()
+                    w.begin_object()
+                    w.field_str("id", out.package_id)
+                    w.field_str("version", out.version)
+                    w.field_str("scope", scope.as_str())
+                    w.field_bool("side_by_side", false)
+                    w.field_bool("pinned", pin)
+                    w.field_u64("artifacts", out.artifacts.len())
+                    w.end_object()
+                    if opts.json {
+                        json_items.push(w.finish())
+                    } else {
+                        let level = stdout_color(opts.color)
+                        print_line("${paint(level, .Success, "installed", true)} ${paint(level, .Brand, out.package_id, true)} ${paint(level, .Version, out.version, false)} (${out.artifacts.len()} artifacts)")
+                    }
+                }
+            }
+            let _ = try stage.close()
+            match one_res {
+                .Ok(()) => completed.push(tgt.clone()),
+                .Err(err) => {
+                    if multi {
+                        let not_attempted: Vec<str> = []
+                        let j = idx + 1
+                        while j < targets.len() {
+                            not_attempted.push(targets[j].clone())
+                            j += 1
+                        }
+                        fail vaelget.core.CoreError.Installer {
+                            message: "multi-target install failed: completed: [${std.text.join(completed, ", ")}], failed: $tgt, not attempted: [${std.text.join(not_attempted, ", ")}]: ${err.display()}",
+                        }
+                    }
+                    fail err
+                },
+            }
+            idx += 1
+        }
+    }
+    vaelget.state.StateStore.close(move store)
+    run_res?
+    if opts.json {
+        if multi {
+            print_line(pretty_json("[${std.text.join(json_items, ",")}]"))
+        } else if !json_items.is_empty() {
+            print_line(pretty_json(json_items[0]))
+        }
+    }
+}
+
+priv fn cmd_uninstall(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    raw_ids: [str],
+    version: Option<str>,
+    all_versions: bool,
+    purge: bool,
+    cascade: bool,
+    deny_scripts: bool,
+    accept_modules: [str],
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let ids = dedup_preserve_order(raw_ids)
+    let multi = ids.len() > 1
+    let json_items: Vec<str> = []
+    let accepted: Set<str> = Set.new()
+    for m in accept_modules { let _ = accepted.insert(m.clone()) }
+    let store = open_writable_store(opts, scope, project)?
+    let run_res = try {
+        for raw_id in ids {
+            let pkg_id = vaelget.core.PackageId.new(raw_id)?
+            if version is .Some(ver) {
+                let removed = vaelget.installer.uninstall_version_with_store(
+                    pkg_id, ver, scope, target.os, bases, opts.root, project, mut store,
+                )?
+                if opts.json {
+                    json_items.push("{\"id\":${json_quote(pkg_id.as_str())},\"version\":${json_quote(ver)},\"scope\":${json_quote(scope.as_str())},\"removed_artifacts\":$removed}")
+                } else {
+                    print_line("uninstalled ${pkg_id.as_str()} $ver ($removed artifacts removed)")
+                }
+                continue
+            }
+            if all_versions {
+                let vers = store.list_versions(.Some(pkg_id.clone()), .Some(scope))?
+                if vers.is_empty() {
+                    fail vaelget.core.CoreError.Installer {
+                        message: "no side-by-side versions installed for ${pkg_id.as_str()} (${scope.as_str()})",
+                    }
+                }
+                let total: u64 = 0
+                for v in vers {
+                    total += vaelget.installer.uninstall_version_with_store(
+                        pkg_id, v.version, scope, target.os, bases, opts.root, project, mut store,
+                    )?
+                }
+                if opts.json {
+                    json_items.push("{\"id\":${json_quote(pkg_id.as_str())},\"all_versions\":true,\"scope\":${json_quote(scope.as_str())},\"removed_artifacts\":$total}")
+                } else {
+                    print_line("uninstalled all versions of ${pkg_id.as_str()} ($total artifacts removed)")
+                }
+                continue
+            }
+            let dependents = store.get_dependents(pkg_id, scope)?
+            if !dependents.is_empty() && !opts.force && !cascade {
+                let names: Vec<str> = []
+                for d in dependents { names.push(d.as_str()) }
+                fail vaelget.core.CoreError.Installer {
+                    message: "cannot uninstall ${pkg_id.as_str()}: required by [${std.text.join(names, ", ")}]; pass --force or --cascade",
+                }
+            }
+            let uopts = vaelget.installer.UninstallOptions {
+                roots: .None,
+                deny_scripts: deny_scripts,
+                accepted_script_modules: accepted.clone(),
+                features: cfg.features,
+                sandboxed: opts.root.is_some(),
+                target_os: target.os,
+                target_arch: target.arch,
+                shared_slot_owner: .None,
+            }
+            if cascade {
+                for dep_id in dependents {
+                    if store.get_installed(dep_id, scope)?.is_some() {
+                        let _ = vaelget.installer.uninstall_package_with_options_and_store(dep_id, scope, mut store, uopts)?
+                    }
+                }
+            }
+            let out = vaelget.installer.uninstall_package_with_options_and_store(pkg_id, scope, mut store, uopts)?
+            if purge {
+                let roots = vaelget.config.PlatformRoots.resolve_with_project(
+                    scope, target.os, bases, pkg_id, opts.root, project,
+                )?
+                let _ = try std.sys.Fs.remove_tree(roots.get(.Config))
+                let _ = try std.sys.Fs.remove_tree(roots.get(.Data))
+                let _ = try std.sys.Fs.remove_tree(roots.get(.Cache))
+            }
+            if opts.json {
+                json_items.push("{\"id\":${json_quote(out.package_id)},\"scope\":${json_quote(out.scope)},\"removed_artifacts\":${out.removed_artifacts},\"purged\":$purge}")
+            } else {
+                print_line("uninstalled ${out.package_id} (${out.removed_artifacts} artifacts removed)")
+            }
+        }
+    }
+    vaelget.state.StateStore.close(move store)
+    run_res?
+    if opts.json {
+        if multi {
+            print_line(pretty_json("[${std.text.join(json_items, ",")}]"))
+        } else if !json_items.is_empty() {
+            print_line(pretty_json(json_items[0]))
+        }
+    }
+}
+
+priv fn cmd_autoremove(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    deny_scripts: bool,
+    accept_modules: [str],
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let accepted: Set<str> = Set.new()
+    for m in accept_modules { let _ = accepted.insert(m.clone()) }
+    let uopts = vaelget.installer.UninstallOptions {
+        roots: .None,
+        deny_scripts: deny_scripts,
+        accepted_script_modules: accepted,
+        features: cfg.features,
+        sandboxed: opts.root.is_some(),
+        target_os: target.os,
+        target_arch: target.arch,
+        shared_slot_owner: .None,
+    }
+    let store = open_writable_store(opts, scope, project)?
+    let res = try {
+        let orphans = store.find_orphaned_packages(scope)?
+        let removed: Vec<str> = []
+        for id in orphans {
+            if opts.dry_run {
+                removed.push(id.as_str())
+            } else {
+                let _ = vaelget.installer.uninstall_package_with_options_and_store(id, scope, mut store, uopts)?
+                removed.push(id.as_str())
+            }
+        }
+        removed
+    }
+    vaelget.state.StateStore.close(move store)
+    let removed = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("dry_run", opts.dry_run)
+        w.key("removed")
+        w.begin_array()
+        for r in removed { w.str(r) }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else if removed.is_empty() {
+        print_line("no orphaned packages to remove")
+    } else {
+        let verb = if opts.dry_run { "would remove" } else { "removed" }
+        for r in removed {
+            print_line("$verb $r")
+        }
+    }
+}
+
+priv fn cmd_outdated(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    allow_major: bool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let client = open_configured_feed(opts, cfg, .None)?
+    let store = open_command_store(opts, scope, project)?
+    let res = try store.list_installed_packages(.Some(scope))
+    vaelget.state.StateStore.close(move store)
+    let installed = res?
+    let rows: Vec<(str, str, str)> = []
+    for pkg in installed {
+        let id = vaelget.core.PackageId.new(pkg.id)?
+        if client.latest_compatible_version_optional(id, pkg.version, allow_major)? is .Some(cand) {
+            if cand.version != pkg.version {
+                rows.push((pkg.id.clone(), pkg.version.clone(), cand.version))
+            }
+        }
+    }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for r in rows {
+            w.begin_object()
+            w.field_str("id", r.0)
+            w.field_str("current", r.1)
+            w.field_str("latest", r.2)
+            w.end_object()
+        }
+        w.end_array()
+        print_line(pretty_json(w.finish()))
+    } else if rows.is_empty() {
+        print_line("all packages are up to date")
+    } else {
+        for r in rows {
+            print_line("${r.0} ${r.1} -> ${r.2}")
+        }
+    }
+}
+
+priv fn cmd_upgrade(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    package_id: Option<str>,
+    all: bool,
+    allow_major: bool,
+    deny_scripts: bool,
+    accept_modules: [str],
+    verify_sig: bool,
+    pub_key: Option<str>,
+    no_deps: bool,
+    ignore_pin: bool,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let client = open_configured_feed(opts, cfg, .None)?
+    let store = open_command_store(opts, scope, project)?
+    let probe_res = try {
+        let pkgs = store.list_installed_packages(.Some(scope))?
+        let pinned_ids: Set<str> = Set.new()
+        for pair in store.list_pinned_packages(.Some(scope))? {
+            let _ = pinned_ids.insert(pair.0.as_str())
+        }
+        (pkgs, pinned_ids)
+    }
+    vaelget.state.StateStore.close(move store)
+    let (installed, pinned_ids) = probe_res?
+    let to_upgrade: Vec<str> = []
+    for pkg in installed {
+        if !all {
+            if package_id != .Some(pkg.id.clone()) {
+                continue
+            }
+        }
+        if !ignore_pin && pinned_ids.contains(pkg.id) {
+            if !all {
+                fail vaelget.core.CoreError.Installer {
+                    message: "package ${pkg.id} is pinned; pass --ignore-pin or run `vget unpin ${pkg.id}`",
+                }
+            }
+            continue
+        }
+        let id = vaelget.core.PackageId.new(pkg.id)?
+        if client.latest_compatible_version_optional(id, pkg.version, allow_major)? is .Some(cand) {
+            if cand.version != pkg.version {
+                to_upgrade.push("${pkg.id}@${cand.version}")
+            }
+        }
+    }
+    if to_upgrade.is_empty() {
+        if opts.json {
+            print_line("[]")
+        } else {
+            print_line("nothing to upgrade")
+        }
+        return
+    }
+    let pkeys: Vec<str> = match pub_key {
+        .Some(k) => [k.clone()],
+        .None => [],
+    }
+    let up_opts = opts.clone()
+    up_opts.force = true
+    cmd_install(
+        up_opts, scope, project, target, to_upgrade.view_of(), .None,
+        verify_sig, .None, pkeys.view_of(), false, no_deps, false,
+        deny_scripts, false, false, false, accept_modules, false,
+        false, false, false, false, false, false,
+    )?
+}
+
+priv fn cmd_list(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    compact: bool,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_command_store(opts, scope, project)?
+    let res = try {
+        let pkgs = store.list_installed_packages(.Some(scope))?
+        let pinned_list = store.list_pinned_packages(.Some(scope))?
+        let pinned_set: Set<str> = Set.new()
+        for p in pinned_list {
+            let _ = pinned_set.insert(p.0.as_str())
+        }
+        (pkgs, pinned_set)
+    }
+    vaelget.state.StateStore.close(move store)
+    let (pkgs, pinned_set) = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for p in pkgs {
+            w.begin_object()
+            w.field_str("id", p.id)
+            w.field_str("version", p.version)
+            w.field_str("scope", p.scope)
+            w.field_str("kind", p.kind)
+            w.field_bool("pinned", pinned_set.contains(p.id))
+            w.end_object()
+        }
+        w.end_array()
+        print_line(pretty_json(w.finish()))
+    } else if pkgs.is_empty() {
+        if !compact {
+            print_line("no packages installed in ${scope.display_label()} scope")
+        }
+    } else {
+        let level = stdout_color(opts.color)
+        for p in pkgs {
+            let is_pin = pinned_set.contains(p.id)
+            if compact {
+                print_line(render_compact_package_row(p.id, p.version, p.scope, is_pin))
+            } else {
+                print_line(render_package_status_with_pin(p.id, p.version, p.scope, is_pin, level))
+            }
+        }
+    }
+}
+
+priv fn cmd_info(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+    if is_file(tgt) && path_ext_lower(tgt) == "vpkg" {
+        cmd_inspect(opts, scope, target, tgt)?
+        return
+    }
+    if (try vaelget.core.PackageId.new(tgt)) is .Ok(id) {
+        let store = open_command_store(opts, scope, project)?
+        let inst = try store.get_installed(id, scope)
+        vaelget.state.StateStore.close(move store)
+        if inst is .Ok(.Some(pkg)) {
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("id", pkg.id)
+                w.field_str("version", pkg.version)
+                w.field_str("scope", pkg.scope)
+                w.field_str("kind", pkg.kind)
+                w.field_str("source", pkg.source)
+                w.field_str("manifest_sha256", pkg.manifest_sha256)
+                w.field_str("installed_at", pkg.installed_at)
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                let level = stdout_color(opts.color)
+                print_line("${paint(level, .Brand, pkg.id, true)} ${paint(level, .Version, pkg.version, false)} (${pkg.scope})")
+                print_line("  kind: ${pkg.kind}")
+                print_line("  source: ${pkg.source}")
+                print_line("  manifest_sha256: ${pkg.manifest_sha256}")
+            }
+            return
+        }
+    }
+    let cfg = active_config(opts, scope, project)?
+    let client = open_configured_feed(opts, cfg, .None)?
+    let info = vaelget.registry.get_package_info(client, tgt)?
+    if opts.json {
+        print_line(package_index_to_json(info))
+    } else {
+        CliOutput.write_stdout(format_package_info(info, stdout_color(opts.color)))
+    }
+}
+
+priv fn cmd_search(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    query: str,
+    raw_tags: [str],
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput } fails { vaelget.core.CoreError } {
+    let cfg = active_config(opts, scope, project)?
+    let client = open_configured_feed(opts, cfg, .None)?
+    let tags: Vec<vaelget.core.PackageTag> = []
+    for t in raw_tags { tags.push(vaelget.core.PackageTag.new(t)?) }
+    let matches = vaelget.registry.search_packages(client, query, tags.view_of())?
+    if opts.json {
+        print_line(search_matches_to_json(matches.view_of()))
+    } else {
+        CliOutput.write_stdout(format_search_results(matches.view_of(), stdout_color(opts.color)))
+    }
+}
+
+priv fn cmd_set_pin(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    packages: [str],
+    pinned: bool,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_writable_store(opts, scope, project)?
+    let res = try {
+        let updated: Vec<str> = []
+        for raw in packages {
+            let id = vaelget.core.PackageId.new(raw)?
+            if store.get_installed(id, scope)?.is_none() {
+                fail vaelget.core.CoreError.Installer {
+                    message: "package ${id.as_str()} (${scope.as_str()}) is not installed",
+                }
+            }
+            store.set_package_pinned(id, scope, pinned)?
+            updated.push(id.as_str())
+        }
+        updated
+    }
+    vaelget.state.StateStore.close(move store)
+    let updated = res?
+    let verb = if pinned { "pinned" } else { "unpinned" }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("pinned", pinned)
+        w.key("packages")
+        w.begin_array()
+        for u in updated { w.str(u) }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        for u in updated {
+            print_line("$verb $u")
+        }
+    }
+}
+
+priv fn cmd_pins(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let store = open_command_store(opts, scope, project)?
+    let res = try store.list_pinned_packages(.Some(scope))
+    vaelget.state.StateStore.close(move store)
+    let pins = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for p in pins {
+            w.begin_object()
+            w.field_str("id", p.0.as_str())
+            w.field_str("scope", p.1.as_str())
+            w.end_object()
+        }
+        w.end_array()
+        print_line(pretty_json(w.finish()))
+    } else if pins.is_empty() {
+        print_line("no pinned packages in ${scope.display_label()} scope")
+    } else {
+        for p in pins {
+            print_line("${p.0.as_str()} (${p.1.as_str()})")
+        }
+    }
+}
+
+priv fn cmd_use(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    tgt: str,
+    ver_arg: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let (id_str, ver) = match ver_arg {
+        .Some(v) => (tgt.clone(), v.clone()),
+        .None => {
+            let (base, parsed_v) = split_package_ref(tgt)
+            let .Some(v) = parsed_v else {
+                fail vaelget.core.CoreError.Installer {
+                    message: "specify a version: `vget use <id@version>` or `vget use <id> <version>`",
+                }
+            }
+            (base, v)
+        },
+    }
+    let pkg_id = vaelget.core.PackageId.new(id_str)?
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let store = open_writable_store(opts, scope, project)?
+    let res = try vaelget.installer.activate_version_with_store(
+        pkg_id, ver, scope, target.os, bases, opts.root, project, mut store,
+    )
+    vaelget.state.StateStore.close(move store)
+    let activated = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("id", activated.id)
+        w.field_str("version", activated.version)
+        w.field_str("scope", activated.scope)
+        w.field_str("install_dir", activated.install_dir)
+        w.field_bool("active", activated.active)
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        let level = stdout_color(opts.color)
+        print_line("${paint(level, .Success, "activated", true)} ${paint(level, .Brand, activated.id, true)} ${paint(level, .Version, activated.version, false)} (${activated.scope})")
+    }
+}
+
+priv fn cmd_versions(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    package_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let filter: Option<vaelget.core.PackageId> = match package_id {
+        .Some(raw) => .Some(vaelget.core.PackageId.new(raw)?),
+        .None => .None,
+    }
+    let store = open_command_store(opts, scope, project)?
+    let res = try store.list_versions(filter, .Some(scope))
+    vaelget.state.StateStore.close(move store)
+    let versions = res?
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for v in versions {
+            w.begin_object()
+            w.field_str("id", v.id)
+            w.field_str("version", v.version)
+            w.field_str("scope", v.scope)
+            w.field_bool("active", v.active)
+            w.field_str("install_dir", v.install_dir)
+            w.end_object()
+        }
+        w.end_array()
+        print_line(pretty_json(w.finish()))
+    } else if versions.is_empty() {
+        print_line("no side-by-side versions installed in ${scope.display_label()} scope")
+    } else {
+        for v in versions {
+            let mark = if v.active { "* " } else { "  " }
+            print_line("$mark${v.id} ${v.version} (${v.scope}) ${v.install_dir}")
+        }
+    }
+}
+
+priv fn cmd_verify(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    raw_id: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let id = vaelget.core.PackageId.new(raw_id)?
+    let store = open_command_store(opts, scope, project)?
+    let res = try vaelget.installer.verify_installed_package_with_store(id, scope, mut store)
+    vaelget.state.StateStore.close(move store)
+    let rep = res?
+    let ok = rep.is_ok()
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("package_id", rep.package_id)
+        w.field_str("scope", rep.scope)
+        w.field_bool("ok", ok)
+        w.field_u64("checked_files", rep.checked_files)
+        w.key("missing")
+        w.begin_array()
+        for m in rep.missing { w.str(m) }
+        w.end_array()
+        w.key("mismatched")
+        w.begin_array()
+        for m in rep.mismatched { w.str(m) }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else if ok {
+        print_line("verified ${rep.package_id} (${rep.checked_files} files OK)")
+    } else {
+        print_line("verification failed for ${rep.package_id}: ${rep.issues.len()} issue(s)")
+        for issue in rep.issues {
+            print_line("  ${std.text.show(issue)}")
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn find_installed_binary(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    binary: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let _ = vaelget.core.validate_filename(binary)?
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let shims_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target.os, bases, opts.root, project)?
+    let shim_candidate = std.path.join(shims_dir, binary)
+    if (try std.sys.Fs.exists(shim_candidate)) == .Ok(true) {
+        return shim_candidate
+    }
+    let store = open_command_store(opts, scope, project)?
+    let found_res = try {
+        let found = ""
+        let pkgs = store.list_installed_packages(.Some(scope))?
+        for pkg in pkgs {
+            let id = vaelget.core.PackageId.new(pkg.id)?
+            let arts = store.get_artifacts(id, scope)?
+            for a in arts {
+                if found.is_empty() && a.kind == "bin" {
+                    let leaf = std.path.file_name(a.path) catch { _ => "" }
+                    if leaf == binary {
+                        found = a.path.clone()
+                    }
+                }
+            }
+        }
+        found
+    }
+    vaelget.state.StateStore.close(move store)
+    let found = found_res?
+    if !found.is_empty() {
+        return found
+    }
+    fail vaelget.core.CoreError.Installer {
+        message: "binary '$binary' not found in ${scope.display_label()} scope",
+    }
+}
+
+priv fn cmd_which(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    binary: str,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let path = find_installed_binary(opts, scope, project, target, binary)?
+    if opts.json {
+        print_line(pretty_json("{\"binary\":${json_quote(binary)},\"path\":${json_quote(path)}}"))
+    } else {
+        print_line(path)
+    }
+}
+
+priv fn cmd_exec(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    binary: str,
+    fwd_args: [str],
+) -> u8 needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ProcessRunner, CliOutput } fails { vaelget.core.CoreError } {
+    let path = find_installed_binary(opts, scope, project, target, binary)?
+    let args_vec: Vec<str> = []
+    for a in fwd_args {
+        args_vec.push(a.clone())
+    }
+    let inv = vaelget.ospm.Invocation.new(path, args_vec)
+    let out = vaelget.ospm.ProcessRunner.capture(inv, .None) catch {
+        err => fail err.to_core_error(),
+    }
+    if !out.stdout.is_empty() {
+        CliOutput.write_stdout(out.stdout)
+    }
+    if !out.stderr.is_empty() {
+        CliOutput.write_stderr(out.stderr)
+    }
+    if out.code < 0 || out.code > 255 { 1 } else { out.code.to_u8() }
+}
+
+priv fn resolve_env_for_scope(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+) -> vaelget.env.ResolvedEnv needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let store = open_command_store(opts, scope, project)?
+    let res = try {
+        let pkgs = store.list_installed_packages(.Some(scope))?
+        let vers = store.list_versions(.None, .Some(scope))?
+        (pkgs, vers)
+    }
+    vaelget.state.StateStore.close(move store)
+    let (pkgs, vers) = res?
+    let base_env: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        base_env.insert(pair.0.clone(), pair.1.clone())
+    }
+    vaelget.env.resolve_scope_env_from_records(
+        scope, .Some(vers.view_of()), .Some(pkgs.view_of()), target.os, bases, opts.root, project, base_env,
+    )?
+}
+
+priv fn cmd_env(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    action: EnvCmd,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let resolved = resolve_env_for_scope(opts, scope, project, target)?
+    let shell_arg: Option<str> = match action {
+        .Show { shell } => shell,
+        .Export { shell } => shell,
+    }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("scope", scope.as_str())
+        w.key("path_entries")
+        w.begin_array()
+        for p in resolved.path_entries { w.str(p) }
+        w.end_array()
+        w.key("env")
+        w.begin_object()
+        resolved.env.for_each { k, v => w.field_str(k, v) }
+        w.end_object()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+        return
+    }
+    if shell_arg is .Some(sh_raw) {
+        let shell = vaelget.env.ShellKind.parse(sh_raw)?
+        let diff = vaelget.env.ShellEnvDiff.new()
+        resolved.env.for_each { k, v =>
+            let _ = try diff.set(k, v)
+        }
+        CliOutput.write_stdout(diff.render(shell))
+        return
+    }
+    let is_export = match action { .Export { .. } => true, .Show { .. } => false }
+    let prefix = if is_export { "export " } else { "" }
+    if !resolved.path_entries.is_empty() {
+        let joined = std.text.join(resolved.path_entries, ":")
+        print_line("${prefix}PATH=$joined:$$PATH")
+    }
+    resolved.env.for_each { k, v =>
+        print_line("$prefix$k=$v")
+    }
+}
+
+priv fn cmd_shell(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    action: ShellCmd,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    match action {
+        .Completion { shell } => {
+            let kind = vaelget.env.ShellKind.parse(shell)?
+            CliOutput.write_stdout(completion_text(kind))
+        },
+        .Init { shell, shims } | .Hook { shell, shims } => {
+            let kind = vaelget.env.ShellKind.parse(shell)?
+            let shims_dir: Option<str> = if shims {
+                .Some(vaelget.config.PlatformRoots.shims_dir_with_project(scope, target.os, bases, opts.root, project)?)
+            } else {
+                .None
+            }
+            CliOutput.write_stdout(vaelget.env.render_shell_hook("vget", "_vget", kind, shims_dir)?)
+        },
+        .Activate { shell, path, deactivate, hook: _ } => {
+            handle_shell_activate(opts, target, shell, path, deactivate)?
+        },
+        .Deactivate { shell, path } => {
+            handle_shell_activate(opts, target, shell, path, true)?
+        },
+    }
+}
+
+priv fn handle_shell_activate(
+    opts: CliOptions,
+    target: vaelget.core.TargetTriple,
+    shell_raw: str,
+    path: Option<str>,
+    deactivate: bool,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let shell = vaelget.env.ShellKind.parse(shell_raw)?
+    let current_env: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        current_env.insert(pair.0.clone(), pair.1.clone())
+    }
+    let resolved: Option<vaelget.env.ResolvedEnv> = if deactivate {
+        .None
+    } else {
+        let proj_root = match path {
+            .Some(p) => {
+                let a = abs_path(p)
+                if is_file(a) { dirname_or_dot(a) } else { a }
+            },
+            .None => match opts.project {
+                .Some(p) => abs_path(p),
+                .None => {
+                    let cwd = abs_path(".")
+                    match vaelget.config.discover_vaelenv_file(cwd) {
+                        .Some(ef) => dirname_or_dot(ef),
+                        .None => vaelget.config.discover_project_root(cwd, .None)?,
+                    }
+                },
+            },
+        }
+        let bases = vaelget.config.PlatformEnvBases.from_env()
+        let db_path = resolve_state_db_path(.Project, bases, opts.root, .Some(proj_root.clone()))?
+        if is_file(db_path) {
+            let store = vaelget.state.StateStore.open_read_only(db_path)?
+            let rec_res = try {
+                let pkgs = store.list_installed_packages(.Some(.Project))?
+                let vers = store.list_versions(.None, .Some(.Project))?
+                (pkgs, vers)
+            }
+            vaelget.state.StateStore.close(move store)
+            let (pkgs, vers) = rec_res?
+            .Some(vaelget.env.resolve_scope_env_from_records(
+                .Project, .Some(vers.view_of()), .Some(pkgs.view_of()), target.os, bases, opts.root, .Some(proj_root), current_env,
+            )?)
+        } else {
+            .None
+        }
+    }
+    let diff = vaelget.env.compute_shell_activation_diff(
+        current_env,
+        resolved,
+        target.os,
+        vaelget.env.HookStateVars.vget(),
+        deactivate,
+    )?
+    if shell == .Nushell && opts.json {
+        CliOutput.write_stdout(diff.to_nushell_json(target.os)?)
+    } else {
+        CliOutput.write_stdout(diff.render(shell))
+    }
+}
+
+priv fn toml_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$escaped\""
+}
+
+priv fn toml_str_array(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for item in items { parts.push(toml_quote(item)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn serialize_config_toml(cfg: vaelget.config.VaelgetConfig) -> str fails { vaelget.core.CoreError } {
+    cfg.validate()?
+    let lines: Vec<str> = [
+        "version = ${cfg.version}",
+        "disable_default_feed = ${cfg.disable_default_feed}",
+    ]
+    if cfg.default_feed is .Some(df) {
+        lines.push("default_feed = ${toml_quote(df)}")
+    }
+    lines.push("")
+    lines.push("[demands]")
+    lines.push("auto_accept_all = ${cfg.demands.auto_accept_all}")
+    lines.push("auto_accept_low_risk = ${cfg.demands.auto_accept_low_risk}")
+    lines.push("auto_accept = ${toml_str_array(cfg.demands.auto_accept.view_of())}")
+    lines.push("auto_accept_script_modules = ${toml_str_array(cfg.demands.auto_accept_script_modules.view_of())}")
+    lines.push("deny = ${toml_str_array(cfg.demands.deny.view_of())}")
+    lines.push("deny_script_modules = ${toml_str_array(cfg.demands.deny_script_modules.view_of())}")
+    lines.push("prompt_in_sandbox = ${cfg.demands.prompt_in_sandbox}")
+    lines.push("")
+    lines.push("[features]")
+    lines.push("install_services = ${cfg.features.install_services}")
+    lines.push("install_scheduled_tasks = ${cfg.features.install_scheduled_tasks}")
+    lines.push("kill_processes = ${cfg.features.kill_processes}")
+    lines.push("register_file_extensions = ${cfg.features.register_file_extensions}")
+    lines.push("xdg_integration = ${cfg.features.xdg_integration}")
+    lines.push("desktop_shortcuts = ${cfg.features.desktop_shortcuts}")
+    lines.push("menu_entries = ${cfg.features.menu_entries}")
+    lines.push("")
+    lines.push("[trust]")
+    lines.push("require_signatures = ${cfg.trust.require_signatures}")
+    lines.push("require_signed_feeds = ${cfg.trust.require_signed_feeds}")
+    for feed in cfg.feeds {
+        lines.push("")
+        lines.push("[[feeds]]")
+        lines.push("name = ${toml_quote(feed.name)}")
+        lines.push("location = ${toml_quote(feed.location)}")
+        lines.push("default = ${feed.default}")
+        if feed.require_signed is .Some(rs) {
+            lines.push("require_signed = $rs")
+        }
+        if !feed.public_keys.is_empty() {
+            lines.push("public_keys = ${toml_str_array(feed.public_keys.view_of())}")
+        }
+    }
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+priv fn persist_config(path: str, cfg: vaelget.config.VaelgetConfig) needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let raw = serialize_config_toml(cfg)?
+    ensure_parent_dir(path)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(raw).view_of()) catch {
+        err => fail vaelget.core.io_error(err),
+    }
+}
+
+priv fn cmd_config(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    action: ConfigCmd,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    match action {
+        .Path => {
+            let p = active_config_path(opts, scope, project)?
+            if opts.json {
+                print_line(pretty_json("{\"path\":${json_quote(p)}}"))
+            } else {
+                print_line(p)
+            }
+        },
+        .Show => {
+            let cfg = active_config(opts, scope, project)?
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_u64("version", cfg.version.to_u64())
+                w.field_bool("disable_default_feed", cfg.disable_default_feed)
+                match cfg.default_feed {
+                    .Some(df) => w.field_str("default_feed", df),
+                    .None => w.field_null("default_feed"),
+                }
+                w.field_u64("feeds", cfg.feeds.len())
+                w.field_bool("require_signatures", cfg.trust.require_signatures)
+                w.field_bool("require_signed_feeds", cfg.trust.require_signed_feeds)
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                CliOutput.write_stdout(serialize_config_toml(cfg)?)
+            }
+        },
+        .Init { force } => {
+            let p = active_config_path(opts, scope, project)?
+            if is_file(p) && !force && !opts.force {
+                fail vaelget.core.CoreError.Config {
+                    code: "CONFIG_EXISTS",
+                    message: "$p already exists; pass `--force` to overwrite",
+                }
+            }
+            ensure_parent_dir(p)?
+            let text = vaelget.config.VaelgetConfig.to_default_toml()
+            std.sys.Fs.write_atomic(p, std.bytes.of_str(text).view_of()) catch {
+                err => fail vaelget.core.io_error(err),
+            }
+            if opts.json {
+                print_line(pretty_json("{\"path\":${json_quote(p)},\"initialized\":true}"))
+            } else {
+                print_line("initialized config at $p")
+            }
+        },
+        .Validate { file } => {
+            let p = file ?? active_config_path(opts, scope, project)?
+            let cfg = vaelget.config.load_vaelget_config(p)?
+            cfg.validate()?
+            if opts.json {
+                print_line(pretty_json("{\"path\":${json_quote(p)},\"valid\":true,\"version\":${cfg.version}}"))
+            } else {
+                print_line("valid config: $p (version ${cfg.version})")
+            }
+        },
+    }
+}
+
+priv fn cmd_sources(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+    action: SourcesCmd,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, CliOutput, vaelget.script.VshEvaluator } fails { vaelget.core.CoreError } {
+    match action {
+        .Init { dir, name, base_url } => {
+            vaelget.registry.init_registry(dir, name, base_url)?
+            if opts.json {
+                print_line(pretty_json("{\"dir\":${json_quote(dir)},\"name\":${json_quote(name)},\"initialized\":true}"))
+            } else {
+                print_line("initialized registry '$name' at $dir")
+            }
+        },
+        .Publish { dir, artifact, force, vars } => {
+            let eff_force = force || opts.force
+            let pub_ver = if is_dir(artifact) {
+                let stage = std.r#test.TempDir.with_prefix("vaelget-pub-") catch {
+                    err => fail vaelget.core.io_error(err),
+                }
+                let res = try {
+                    let vp = std.path.join(stage.path(), "pkg.vpkg")
+                    let _ = vaelget.vpkg.pack_vpkg_from_dir(artifact, vp)?
+                    vaelget.registry.publish_vpkg(dir, vp, eff_force)?
+                }
+                let _ = try stage.close()
+                res?
+            } else if vaelget.script.is_config_script_path(artifact) {
+                let eval = vaelget.script.eval_config_output_file(
+                    artifact, parse_var_pairs(vars.view_of())?, vaelget.script.ScriptOptions.default(),
+                )?
+                match eval.kind {
+                    .Single { manifest } => {
+                        if manifest.package.kind == .Package {
+                            let stage = std.r#test.TempDir.with_prefix("vaelget-pub-") catch {
+                                err => fail vaelget.core.io_error(err),
+                            }
+                            let res = try {
+                                let b = vaelget.vpkg.VpkgBuilder.from_manifest_json(manifest)?
+                                attach_default_dirs(mut b, dirname_or_dot(artifact))?
+                                let vp = std.path.join(stage.path(), "pkg.vpkg")
+                                let _ = b.write_to_file(vp)?
+                                vaelget.registry.publish_vpkg(dir, vp, eff_force)?
+                            }
+                            let _ = try stage.close()
+                            res?
+                        } else {
+                            vaelget.registry.publish_manifest_value(dir, manifest, eff_force)?
+                        }
+                    },
+                    _ => fail vaelget.core.CoreError.Registry { message: "use `registry index` for bundle config scripts" },
+                }
+            } else if path_ext_lower(artifact) == "vpkg" {
+                vaelget.registry.publish_vpkg(dir, artifact, eff_force)?
+            } else {
+                vaelget.registry.publish_manifest(dir, artifact, eff_force)?
+            }
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("version", pub_ver.version)
+                w.field_str("kind", pub_ver.kind.as_str())
+                w.field_str("artifact", pub_ver.artifact)
+                w.field_str("sha256", pub_ver.sha256)
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                print_line("published ${pub_ver.artifact} (${pub_ver.version}, sha256: ${pub_ver.sha256})")
+            }
+        },
+        .Search { query, tags } => {
+            cmd_search(opts, scope, project, query, tags.view_of())?
+        },
+        .Tags => {
+            let cfg = active_config(opts, scope, project)?
+            let client = open_configured_feed(opts, cfg, .None)?
+            let tags = client.tags()?
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for t in tags {
+                    w.begin_object()
+                    w.field_str("tag", t.tag.as_str())
+                    w.field_u64("count", t.packages.len())
+                    w.end_object()
+                }
+                w.end_array()
+                print_line(pretty_json(w.finish()))
+            } else {
+                for t in tags {
+                    print_line("${t.tag.as_str()} (${t.packages.len()})")
+                }
+            }
+        },
+        .Aliases | .Alias { action: .List } => {
+            let cfg = active_config(opts, scope, project)?
+            let client = open_configured_feed(opts, cfg, .None)?
+            let aliases = client.aliases()?
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for a in aliases {
+                    w.begin_object()
+                    w.field_str("alias", a.alias.as_str())
+                    w.field_str("package_id", a.id.as_str())
+                    w.end_object()
+                }
+                w.end_array()
+                print_line(pretty_json(w.finish()))
+            } else {
+                for a in aliases {
+                    print_line("${a.alias.as_str()} -> ${a.id.as_str()}")
+                }
+            }
+        },
+        .ApproveAlias { dir, alias, package_id, force } | .Alias { action: .Add { dir, alias, package_id, force } } => {
+            let a = vaelget.core.PackageAlias.new(alias)?
+            let id = vaelget.core.PackageId.new(package_id)?
+            let changed = vaelget.registry.approve_alias(dir, a, id, force || opts.force)?
+            if opts.json {
+                print_line(pretty_json("{\"alias\":${json_quote(a.as_str())},\"package_id\":${json_quote(id.as_str())},\"changed\":$changed}"))
+            } else {
+                print_line("approved alias ${a.as_str()} -> ${id.as_str()}")
+            }
+        },
+        .RevokeAlias { dir, alias } | .Alias { action: .Revoke { dir, alias } } => {
+            let a = vaelget.core.PackageAlias.new(alias)?
+            let changed = vaelget.registry.revoke_alias(dir, a)?
+            if opts.json {
+                print_line(pretty_json("{\"alias\":${json_quote(a.as_str())},\"revoked\":$changed}"))
+            } else {
+                print_line("revoked alias ${a.as_str()} (changed=$changed)")
+            }
+        },
+        .Show { package_id } => {
+            let cfg = active_config(opts, scope, project)?
+            let client = open_configured_feed(opts, cfg, .None)?
+            let info = vaelget.registry.get_package_info(client, package_id)?
+            if opts.json {
+                print_line(package_index_to_json(info))
+            } else {
+                CliOutput.write_stdout(format_package_info(info, stdout_color(opts.color)))
+            }
+        },
+        .Resolve { package_id, version, provider } => {
+            let cfg = active_config(opts, scope, project)?
+            let client = open_configured_feed(opts, cfg, .None)?
+            let pref = effective_meta_preference(provider)?
+            let id = client.resolve_ref(package_id)?
+            let req = version_req_from_spec(version)?
+            let art = client.resolve_with_preference(id, req, target, pref)?
+            print_line(std.text.show(art))
+        },
+        .Index { source, out, name, base_url, force, vars, sign_key, sign_packages, expires_in, aliases } => {
+            let sk: Option<vaelget.core.SigningKeyPair> = match sign_key {
+                .Some(p) => .Some(vaelget.core.SigningKeyPair.read_private_key_file(p)?),
+                .None => .None,
+            }
+            let ttl: Option<u64> = match expires_in {
+                .Some(s) => .Some(vaelget.registry.parse_duration_spec(s)?),
+                .None => .None,
+            }
+            let rep = index_directory_into_feed(RegistryIndexOptions {
+                source: source.clone(),
+                out: out.clone(),
+                name: name.clone(),
+                base_url: base_url.clone(),
+                force: force || opts.force,
+                vars: parse_var_pairs(vars.view_of())?,
+                sign_key: sk,
+                sign_packages: sign_packages,
+                expires_in_secs: ttl,
+                aliases_file: aliases.clone(),
+            })?
+            if opts.json {
+                print_line(index_report_to_json(rep))
+            } else {
+                print_line("indexed ${rep.indexed.len()} new, ${rep.unchanged.len()} unchanged, ${rep.skipped.len()} skipped into ${rep.feed} (snapshot v${rep.snapshot_version}, signed=${rep.signed})")
+            }
+        },
+        .SetLatest { dir, package_id, version } => {
+            let id = vaelget.core.PackageId.new(package_id)?
+            let changed = vaelget.registry.set_package_latest(dir, id, version)?
+            if opts.json {
+                print_line(pretty_json("{\"id\":${json_quote(id.as_str())},\"latest\":${json_quote(version)},\"changed\":$changed}"))
+            } else {
+                print_line("set latest for ${id.as_str()} -> $version (changed=$changed)")
+            }
+        },
+        .Yank { dir, package_id, version, yanked } => {
+            let id = vaelget.core.PackageId.new(package_id)?
+            let changed = vaelget.registry.yank_version(dir, id, version, yanked)?
+            let verb = if yanked { "yanked" } else { "unyanked" }
+            if opts.json {
+                print_line(pretty_json("{\"id\":${json_quote(id.as_str())},\"version\":${json_quote(version)},\"yanked\":$yanked,\"changed\":$changed}"))
+            } else {
+                print_line("$verb ${id.as_str()} $version (changed=$changed)")
+            }
+        },
+        .Prune { dir } => {
+            let removed = vaelget.registry.prune_registry(dir)?
+            if opts.json {
+                print_line(pretty_json("{\"dir\":${json_quote(dir)},\"pruned\":$removed}"))
+            } else {
+                print_line("pruned $removed unreferenced file(s) from $dir")
+            }
+        },
+        .Sign { dir, key, expires_in } => {
+            let kp = vaelget.core.SigningKeyPair.read_private_key_file(key)?
+            let ttl: Option<u64> = match expires_in {
+                .Some(s) => .Some(vaelget.registry.parse_duration_spec(s)?),
+                .None => .None,
+            }
+            let desc = vaelget.registry.sign_feed(dir, kp, ttl)?
+            if opts.json {
+                print_line(pretty_json("{\"dir\":${json_quote(dir)},\"snapshot_version\":${desc.snapshot_version},\"signed\":true}"))
+            } else {
+                print_line("signed feed at $dir (snapshot v${desc.snapshot_version})")
+            }
+        },
+        .Verify { feed, pubkeys, require_sig } => {
+            let cfg = active_config(opts, scope, project)?
+            let resolved = resolve_active_feed(opts, cfg, feed)?
+            let client = vaelget.registry.RegistryClient.open(resolved.location)?
+            let trusted = cfg.trust.keys_for_feed(resolved.location, resolved.name)?
+            for k in parse_public_keys(resolved.public_keys.view_of())? { trusted.push(k.clone()) }
+            for k in parse_public_keys(opts.source_pubkeys.view_of())? { trusted.push(k.clone()) }
+            for k in parse_public_keys(pubkeys.view_of())? { trusted.push(k.clone()) }
+            let need_sig = require_sig || resolved.require_signed || !trusted.is_empty()
+            let rep = client.verify_feed(trusted, need_sig)?
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("name", rep.name)
+                w.field_u64("schema_version", rep.schema_version.to_u64())
+                w.field_u64("snapshot_version", rep.snapshot_version)
+                w.field_bool("signature_verified", rep.signature_verified)
+                w.field_u64("package_count", rep.package_count)
+                w.field_str("catalog_sha256", rep.catalog_sha256)
+                w.end_object()
+                print_line(pretty_json(w.finish()))
+            } else {
+                print_line("verified feed '${rep.name}' (v${rep.snapshot_version}, ${rep.package_count} packages, sig_verified=${rep.signature_verified})")
+            }
+        },
+        .List => {
+            let cfg = active_config(opts, scope, project)?
+            let level = stdout_color(opts.color)
+            if opts.json {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                if !cfg.disable_default_feed && !opts.no_default_source && !env_disables_default_feed() {
+                    w.begin_object()
+                    w.field_str("name", vaelget.config.OFFICIAL_DEFAULT_FEED_NAME)
+                    w.field_str("location", vaelget.config.OFFICIAL_DEFAULT_FEED_URL)
+                    w.field_bool("default", cfg.default_feed.is_none())
+                    w.field_bool("builtin", true)
+                    w.end_object()
+                }
+                for f in cfg.feeds {
+                    let is_def = cfg.default_feed == .Some(f.name.clone()) || f.default
+                    w.begin_object()
+                    w.field_str("name", f.name)
+                    w.field_str("location", f.location)
+                    w.field_bool("default", is_def)
+                    w.field_bool("builtin", false)
+                    w.end_object()
+                }
+                w.end_array()
+                print_line(pretty_json(w.finish()))
+            } else {
+                if !cfg.disable_default_feed && !opts.no_default_source && !env_disables_default_feed() {
+                    print_line(render_registry_row(
+                        vaelget.config.OFFICIAL_DEFAULT_FEED_NAME,
+                        vaelget.config.OFFICIAL_DEFAULT_FEED_URL,
+                        cfg.default_feed.is_none(),
+                        level,
+                    ))
+                }
+                for f in cfg.feeds {
+                    let is_def = cfg.default_feed == .Some(f.name.clone()) || f.default
+                    print_line(render_registry_row(f.name, f.location, is_def, level))
+                }
+            }
+        },
+        .Add { name, location, is_default, pubkeys, require_signed } => {
+            let _ = vaelget.core.PackageAlias.new(name)?
+            let cfg_path = active_config_path(opts, scope, project)?
+            let cfg = active_config(opts, scope, project)?
+            let kept: Vec<vaelget.config.FeedConfig> = []
+            for f in cfg.feeds {
+                if f.name != name {
+                    let fc = f.clone()
+                    if is_default { fc.default = false }
+                    kept.push(fc)
+                }
+            }
+            kept.push(vaelget.config.FeedConfig {
+                name: name.clone(),
+                location: location.clone(),
+                default: is_default,
+                require_signed: if require_signed { .Some(true) } else { .None },
+                public_keys: pubkeys.clone(),
+            })
+            cfg.feeds = kept
+            if is_default { cfg.default_feed = .Some(name.clone()) }
+            persist_config(cfg_path, cfg)?
+            print_line("added feed '$name' -> $location")
+        },
+        .Remove { name } => {
+            let cfg_path = active_config_path(opts, scope, project)?
+            let cfg = active_config(opts, scope, project)?
+            let kept: Vec<vaelget.config.FeedConfig> = []
+            let removed = false
+            for f in cfg.feeds {
+                if f.name == name {
+                    removed = true
+                } else {
+                    kept.push(f.clone())
+                }
+            }
+            if !removed {
+                fail vaelget.core.CoreError.Registry { message: "feed '$name' not found in config" }
+            }
+            cfg.feeds = kept
+            if cfg.default_feed == .Some(name.clone()) { cfg.default_feed = .None }
+            persist_config(cfg_path, cfg)?
+            print_line("removed feed '$name'")
+        },
+        .SetDefault { name } => {
+            let cfg_path = active_config_path(opts, scope, project)?
+            let cfg = active_config(opts, scope, project)?
+            cfg.default_feed = .Some(name.clone())
+            persist_config(cfg_path, cfg)?
+            print_line("default feed set to '$name'")
+        },
+    }
+}
+
+priv fn cmd_doctor(
+    opts: CliOptions,
+    scope: vaelget.core.InstallScope,
+    project: Option<str>,
+    target: vaelget.core.TargetTriple,
+) -> u8 needs { std.sys.Env, std.sys.Fs, vaelget.ospm.ExecutableProbe, CliOutput } fails { vaelget.core.CoreError } {
+    let issues: Vec<str> = []
+    let cfg_path = active_config_path(opts, scope, project)?
+    let cfg_exists = is_file(cfg_path)
+    let cfg_valid = true
+    if cfg_exists {
+        if (try vaelget.config.load_vaelget_config(cfg_path)) is .Err(err) {
+            cfg_valid = false
+            issues.push("invalid config at $cfg_path: ${err.display()}")
+        }
+    }
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let db_path = resolve_state_db_path(scope, bases, opts.root, project)?
+    let db_exists = is_file(db_path)
+    let db_readable = true
+    if db_exists {
+        match try vaelget.state.StateStore.open_read_only(db_path) {
+            .Ok(store) => vaelget.state.StateStore.close(move store),
+            .Err(err) => {
+                db_readable = false
+                issues.push("unreadable state db at $db_path: ${err.display()}")
+            },
+        }
+    }
+    let shims_dir = vaelget.config.PlatformRoots.shims_dir_with_project(scope, target.os, bases, opts.root, project)?
+    let vpm_available = vaelget.ospm.ExecutableProbe.available("vpm")
+    let healthy = issues.is_empty()
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("target", target.to_str())
+        w.field_str("scope", scope.as_str())
+        w.field_bool("healthy", healthy)
+        w.field_str("config_path", cfg_path)
+        w.field_bool("config_exists", cfg_exists)
+        w.field_bool("config_valid", cfg_valid)
+        w.field_str("state_db", db_path)
+        w.field_bool("state_db_exists", db_exists)
+        w.field_bool("state_db_readable", db_readable)
+        w.field_str("shims_dir", shims_dir)
+        w.field_bool("vpm_available", vpm_available)
+        w.key("issues")
+        w.begin_array()
+        for iss in issues { w.str(iss) }
+        w.end_array()
+        w.end_object()
+        print_line(pretty_json(w.finish()))
+    } else {
+        print_line("target: ${target.to_str()}")
+        print_line("scope: ${scope.display_label()}")
+        print_line("config: $cfg_path (exists=$cfg_exists, valid=$cfg_valid)")
+        print_line("state db: $db_path (exists=$db_exists, readable=$db_readable)")
+        print_line("shims dir: $shims_dir")
+        print_line("vpm available: $vpm_available")
+        if healthy {
+            print_line("status: healthy")
+        } else {
+            print_line("status: unhealthy")
+            for iss in issues {
+                print_line("issue: ${sanitize_terminal_text(iss)}")
+            }
+        }
+    }
+    if healthy { 0 } else { 1 }
+}

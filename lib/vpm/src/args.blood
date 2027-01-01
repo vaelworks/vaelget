@@ -1,0 +1,620 @@
+namespace vaelget.vpm;
+
+/// Canonical CLI version string printed by `vpm --version` / `vpm -V`.
+pub const VERSION: str = "0.0.0-alpha.0"
+
+/// Global flags parsed from anywhere on the command line before `--`.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub driver: Option<str> = .None,
+    pub scope: Option<vaelget.core.InstallScope> = .None,
+    pub root: Option<str> = .None,
+    pub config: Option<str> = .None,
+    pub winget_store: Option<str> = .None,
+    pub json: bool = false,
+    pub dry_run: bool = false,
+    pub yes: bool = false,
+}
+
+/// Returns empty default CLI options.
+pub fn CliOptions.default() -> CliOptions {
+    CliOptions {
+        driver: .None,
+        scope: .None,
+        root: .None,
+        config: .None,
+        winget_store: .None,
+        json: false,
+        dry_run: false,
+        yes: false,
+    }
+}
+
+/// Planned operation kinds accepted by `vpm plan <action>`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum PlanAction {
+    Search,
+    Show,
+    Install,
+    List,
+    Outdated,
+    Upgrade,
+    Uninstall,
+    Refresh,
+}
+
+/// Target shell for hidden completion generation commands.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Nushell,
+}
+
+/// Subcommands of `vpm source` (alias `sources`).
+@derive(Eq, Show)
+pub enum SourceCmd {
+    List,
+    Add { driver: str, name: str, url: str },
+    Remove { driver: str, name: str },
+}
+
+/// Subcommands of `vpm pins` (when given a subcommand).
+@derive(Eq, Show)
+pub enum PinCmd {
+    List,
+    Add { target: str, version: str },
+    Remove { target: str },
+}
+
+/// Subcommands of `vpm bundle`.
+@derive(Eq, Show)
+pub enum BundleCmd {
+    Validate { file: str },
+    Plan { file: str },
+    Apply { target: str },
+}
+
+/// Subcommands of `vpm config`.
+@derive(Eq, Show)
+pub enum ConfigCmd {
+    Check { file: str },
+    CheckNeoenv { file: str },
+}
+
+/// Parsed `vpm` command.
+@derive(Eq, Show)
+pub enum Command {
+    Providers,
+    Doctor,
+    Search { query: str },
+    Info { target: str },
+    Install { target: str },
+    Uninstall { target: str },
+    Upgrade { target: Option<str> },
+    List { query: Option<str> },
+    Refresh,
+    Pin { target: str, version: str },
+    Unpin { target: str },
+    Pins { action: PinCmd },
+    Source { action: SourceCmd },
+    Bundle { action: BundleCmd },
+    Plan { action: PlanAction, target: Option<str> },
+    Apply { digest: str },
+    Config { action: ConfigCmd },
+    Completion { shell: ShellKind },
+}
+
+/// Successful parse result containing options and command.
+@derive(Eq, Show)
+pub struct ParsedCli {
+    pub options: CliOptions,
+    pub command: Command,
+}
+
+/// Outcome of parsing CLI arguments.
+@derive(Eq, Show)
+pub enum ParseOutcome {
+    Run { cli: ParsedCli },
+    Help { text: str },
+    Version,
+    Error { message: str },
+}
+
+priv struct RawFlags {
+    driver: Option<str> = .None,
+    scope_raw: Option<str> = .None,
+    root: Option<str> = .None,
+    config: Option<str> = .None,
+    winget_store: Option<str> = .None,
+    json: bool = false,
+    dry_run: bool = false,
+    yes: bool = false,
+    help: bool = false,
+    version: bool = false,
+}
+
+priv fn split_eq(arg: str) -> Option<(str, str)> {
+    let pos = arg.find("=") catch {
+        NotFound {} => return .None,
+    }
+    .Some((arg[0..pos].clone(), arg[pos + 1..arg.len()].clone()))
+}
+
+priv struct UsageError {
+    pub message: str,
+}
+
+priv fn usage_err(msg: str) -> UsageError {
+    UsageError { message: msg.clone() }
+}
+
+priv fn parse_raw_args(args: [str]) -> (RawFlags, Vec<str>) fails { UsageError } {
+    let flags = RawFlags {}
+    let positionals: Vec<str> = []
+    let after_dd = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if after_dd {
+            positionals.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        match arg {
+            "-h" | "--help" => {
+                flags.help = true
+                i += 1
+            },
+            "-V" | "--version" => {
+                flags.version = true
+                i += 1
+            },
+            "--json" => {
+                flags.json = true
+                i += 1
+            },
+            "--dry-run" => {
+                flags.dry_run = true
+                i += 1
+            },
+            "-y" | "--yes" => {
+                flags.yes = true
+                i += 1
+            },
+            "-D" | "--driver" => {
+                if i + 1 >= args.len() {
+                    fail usage_err("missing value for $arg")
+                }
+                flags.driver = .Some(args[i + 1].clone())
+                i += 2
+            },
+            "--scope" => {
+                if i + 1 >= args.len() {
+                    fail usage_err("missing value for --scope")
+                }
+                flags.scope_raw = .Some(args[i + 1].clone())
+                i += 2
+            },
+            "--root" => {
+                if i + 1 >= args.len() {
+                    fail usage_err("missing value for --root")
+                }
+                flags.root = .Some(args[i + 1].clone())
+                i += 2
+            },
+            "--config" => {
+                if i + 1 >= args.len() {
+                    fail usage_err("missing value for --config")
+                }
+                flags.config = .Some(args[i + 1].clone())
+                i += 2
+            },
+            "--winget-store" => {
+                if i + 1 >= args.len() {
+                    fail usage_err("missing value for --winget-store")
+                }
+                flags.winget_store = .Some(args[i + 1].clone())
+                i += 2
+            },
+            _ => {
+                if split_eq(arg) is .Some(pair) {
+                    match pair.0 {
+                        "--driver" | "-D" => {
+                            flags.driver = .Some(pair.1.clone())
+                            i += 1
+                            continue
+                        },
+                        "--scope" => {
+                            flags.scope_raw = .Some(pair.1.clone())
+                            i += 1
+                            continue
+                        },
+                        "--root" => {
+                            flags.root = .Some(pair.1.clone())
+                            i += 1
+                            continue
+                        },
+                        "--config" => {
+                            flags.config = .Some(pair.1.clone())
+                            i += 1
+                            continue
+                        },
+                        "--winget-store" => {
+                            flags.winget_store = .Some(pair.1.clone())
+                            i += 1
+                            continue
+                        },
+                        _ => {
+                            if arg.starts_with("-") {
+                                fail usage_err("unexpected argument '${pair.0}'")
+                            }
+                        },
+                    }
+                }
+                if arg.starts_with("-") && arg != "-" {
+                    fail usage_err("unexpected argument '$arg'")
+                }
+                positionals.push(arg.clone())
+                i += 1
+            },
+        }
+    }
+    (flags, positionals)
+}
+
+priv fn finalize_options(move raw: RawFlags) -> CliOptions fails { UsageError } {
+    let scope: Option<vaelget.core.InstallScope> = match raw.scope_raw {
+        .None => .None,
+        .Some(s) => {
+            let parsed = vaelget.core.InstallScope.parse(s) catch {
+                err => fail usage_err(err.display()),
+            }
+            .Some(parsed)
+        },
+    }
+    CliOptions {
+        driver: raw.driver,
+        scope: scope,
+        root: raw.root,
+        config: raw.config,
+        winget_store: raw.winget_store,
+        json: raw.json,
+        dry_run: raw.dry_run,
+        yes: raw.yes,
+    }
+}
+
+priv fn parse_plan_action(raw: str) -> PlanAction fails { UsageError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "search" => .Search,
+        "show" | "info" => .Show,
+        "install" => .Install,
+        "list" => .List,
+        "outdated" => .Outdated,
+        "upgrade" => .Upgrade,
+        "uninstall" => .Uninstall,
+        "refresh" => .Refresh,
+        _ => fail usage_err("invalid plan action '$raw' (expected search, show, install, list, outdated, upgrade, uninstall, or refresh)"),
+    }
+}
+
+priv fn parse_shell(raw: str) -> ShellKind fails { UsageError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "bash" => .Bash,
+        "zsh" => .Zsh,
+        "fish" => .Fish,
+        "powershell" | "pwsh" => .Powershell,
+        "nushell" => .Nushell,
+        _ => fail usage_err("invalid shell '$raw' (expected bash, zsh, fish, powershell, pwsh, or nushell)"),
+    }
+}
+
+priv fn require_exact(pos: [str], start: u64, count: u64, usage: str) fails { UsageError } {
+    let got = pos.len() - start
+    if got < count {
+        fail usage_err("missing required argument; usage: $usage")
+    }
+    if got > count {
+        fail usage_err("unexpected argument '${pos[start + count]}'; usage: $usage")
+    }
+}
+
+priv fn parse_command(pos: [str]) -> Command fails { UsageError } {
+    let cmd = pos[0]
+    match cmd {
+        "providers" | "drivers" => {
+            require_exact(pos, 1, 0, "vpm providers")?
+            .Providers
+        },
+        "doctor" | "dr" => {
+            require_exact(pos, 1, 0, "vpm doctor")?
+            .Doctor
+        },
+        "search" | "find" => {
+            require_exact(pos, 1, 1, "vpm search <[provider:]query>")?
+            .Search { query: pos[1].clone() }
+        },
+        "info" | "show" => {
+            require_exact(pos, 1, 1, "vpm info <[provider:]package[@exact-version]>")?
+            .Info { target: pos[1].clone() }
+        },
+        "install" | "i" | "add" => {
+            require_exact(pos, 1, 1, "vpm install <[provider:]package[@exact-version]>")?
+            .Install { target: pos[1].clone() }
+        },
+        "uninstall" | "rm" | "remove" => {
+            require_exact(pos, 1, 1, "vpm uninstall <[provider:]package>")?
+            .Uninstall { target: pos[1].clone() }
+        },
+        "upgrade" | "up" | "update" => {
+            let got = pos.len() - 1
+            if got == 0 {
+                .Upgrade { target: .None }
+            } else if got == 1 {
+                .Upgrade { target: .Some(pos[1].clone()) }
+            } else {
+                fail usage_err("unexpected argument '${pos[2]}'; usage: vpm upgrade [<[provider:]package>]")
+            }
+        },
+        "list" | "ls" => {
+            let got = pos.len() - 1
+            if got == 0 {
+                .List { query: .None }
+            } else if got == 1 {
+                .List { query: .Some(pos[1].clone()) }
+            } else {
+                fail usage_err("unexpected argument '${pos[2]}'; usage: vpm list [query]")
+            }
+        },
+        "refresh" | "sync" => {
+            require_exact(pos, 1, 0, "vpm refresh")?
+            .Refresh
+        },
+        "pin" => {
+            require_exact(pos, 1, 2, "vpm pin <[provider:]package> <version>")?
+            .Pin { target: pos[1].clone(), version: pos[2].clone() }
+        },
+        "unpin" => {
+            require_exact(pos, 1, 1, "vpm unpin <[provider:]package>")?
+            .Unpin { target: pos[1].clone() }
+        },
+        "pins" => {
+            if pos.len() == 1 {
+                .Pins { action: .List }
+            } else {
+                match pos[1] {
+                    "list" | "ls" => {
+                        require_exact(pos, 2, 0, "vpm pins list")?
+                        .Pins { action: .List }
+                    },
+                    "add" => {
+                        require_exact(pos, 2, 2, "vpm pins add <[provider:]package> <version>")?
+                        .Pins { action: .Add { target: pos[2].clone(), version: pos[3].clone() } }
+                    },
+                    "remove" | "rm" => {
+                        require_exact(pos, 2, 1, "vpm pins remove <[provider:]package>")?
+                        .Pins { action: .Remove { target: pos[2].clone() } }
+                    },
+                    other => fail usage_err("unrecognized subcommand '$other' for pins (expected list, add, or remove)"),
+                }
+            }
+        },
+        "source" | "sources" => {
+            if pos.len() == 1 {
+                fail usage_err("missing subcommand for source (expected add, list, or remove)")
+            }
+            match pos[1] {
+                "list" | "ls" => {
+                    require_exact(pos, 2, 0, "vpm source list")?
+                    .Source { action: .List }
+                },
+                "add" => {
+                    require_exact(pos, 2, 3, "vpm source add <driver> <name> <url>")?
+                    .Source {
+                        action: .Add {
+                            driver: pos[2].clone(),
+                            name: pos[3].clone(),
+                            url: pos[4].clone(),
+                        },
+                    }
+                },
+                "remove" | "rm" => {
+                    require_exact(pos, 2, 2, "vpm source remove <driver> <name>")?
+                    .Source {
+                        action: .Remove {
+                            driver: pos[2].clone(),
+                            name: pos[3].clone(),
+                        },
+                    }
+                },
+                other => fail usage_err("unrecognized subcommand '$other' for source (expected add, list, or remove)"),
+            }
+        },
+        "bundle" => {
+            if pos.len() == 1 {
+                fail usage_err("missing subcommand for bundle (expected apply, plan, or validate)")
+            }
+            match pos[1] {
+                "validate" | "check" => {
+                    require_exact(pos, 2, 1, "vpm bundle validate <file>")?
+                    .Bundle { action: .Validate { file: pos[2].clone() } }
+                },
+                "plan" => {
+                    require_exact(pos, 2, 1, "vpm bundle plan <file>")?
+                    .Bundle { action: .Plan { file: pos[2].clone() } }
+                },
+                "apply" => {
+                    require_exact(pos, 2, 1, "vpm bundle apply <file-or-digest>")?
+                    .Bundle { action: .Apply { target: pos[2].clone() } }
+                },
+                other => fail usage_err("unrecognized subcommand '$other' for bundle (expected apply, plan, or validate)"),
+            }
+        },
+        "plan" => {
+            if pos.len() < 2 {
+                fail usage_err("missing required argument; usage: vpm plan <action> [target]")
+            }
+            let action = parse_plan_action(pos[1])?
+            if pos.len() == 2 {
+                .Plan { action: action, target: .None }
+            } else if pos.len() == 3 {
+                .Plan { action: action, target: .Some(pos[2].clone()) }
+            } else {
+                fail usage_err("unexpected argument '${pos[3]}'; usage: vpm plan <action> [target]")
+            }
+        },
+        "apply" => {
+            require_exact(pos, 1, 1, "vpm apply <digest>")?
+            .Apply { digest: pos[1].clone() }
+        },
+        "config" => {
+            if pos.len() == 1 {
+                fail usage_err("missing subcommand for config (expected check or check-neoenv)")
+            }
+            match pos[1] {
+                "check" => {
+                    require_exact(pos, 2, 1, "vpm config check <file>")?
+                    .Config { action: .Check { file: pos[2].clone() } }
+                },
+                "check-neoenv" => {
+                    require_exact(pos, 2, 1, "vpm config check-neoenv <file>")?
+                    .Config { action: .CheckNeoenv { file: pos[2].clone() } }
+                },
+                other => fail usage_err("unrecognized subcommand '$other' for config (expected check or check-neoenv)"),
+            }
+        },
+        "completion" | "completions" => {
+            require_exact(pos, 1, 1, "vpm completion <shell>")?
+            .Completion { shell: parse_shell(pos[1])? }
+        },
+        "shell" => {
+            if pos.len() < 3 || (pos[1] != "completion" && pos[1] != "completions") {
+                fail usage_err("unrecognized subcommand for shell")
+            }
+            require_exact(pos, 2, 1, "vpm shell completion <shell>")?
+            .Completion { shell: parse_shell(pos[2])? }
+        },
+        other => fail usage_err("unrecognized subcommand '$other'"),
+    }
+}
+
+/// Parses `vpm` CLI arguments (without `argv[0]`, matching `std.os.args()`).
+pub fn parse_cli(args: [str]) -> ParseOutcome {
+    let (raw, positionals) = parse_raw_args(args) catch {
+        err => return .Error { message: err.message },
+    }
+    if raw.version {
+        return .Version
+    }
+    if raw.help {
+        if !positionals.is_empty() {
+            return .Help { text: subcommand_help_text(positionals[0]) }
+        }
+        return .Help { text: help_text() }
+    }
+    if positionals.is_empty() {
+        return .Error { message: "missing subcommand; run 'vpm --help' for usage" }
+    }
+    if positionals[0] == "help" {
+        if positionals.len() == 1 {
+            return .Help { text: help_text() }
+        }
+        if positionals[1] == "self" {
+            return .Error { message: "unrecognized subcommand 'self'" }
+        }
+        return .Help { text: subcommand_help_text(positionals[1]) }
+    }
+    let options = finalize_options(move raw) catch {
+        err => return .Error { message: err.message },
+    }
+    let command = parse_command(positionals.view_of()) catch {
+        err => return .Error { message: err.message },
+    }
+    .Run { cli: ParsedCli { options: options, command: command } }
+}
+
+/// Top-level `vpm --help` output (no ANSI escapes, hides `completion`/`shell`/`self`).
+pub fn help_text() -> str {
+    let lines: Vec<str> = [
+        "Universal OS package manager CLI (neotales.ospm + Vaelget foundations)",
+        "",
+        "Usage: vpm [OPTIONS] <COMMAND>",
+        "",
+        "Commands:",
+        "  install       Install a package [aliases: i, add]",
+        "  uninstall     Uninstall a package [aliases: rm, remove]",
+        "  upgrade       Upgrade package(s) [aliases: up, update]",
+        "  search        Search package catalogs [aliases: find]",
+        "  list          List installed packages [aliases: ls]",
+        "  info          Show package target details [aliases: show]",
+        "  providers     List configured providers and availability [aliases: drivers]",
+        "  refresh       Refresh provider metadata [aliases: sync]",
+        "  pin           Pin a package to an exact version",
+        "  unpin         Remove a package version pin",
+        "  pins          Manage persisted exact version pins",
+        "  source        Manage persisted package sources (add, list, remove) [aliases: sources]",
+        "  bundle        Validate, plan, or apply Bundle v1 files (apply, plan, validate)",
+        "  plan          Create a non-executing provider plan",
+        "  apply         Apply a persisted bundle plan digest",
+        "  config        Strict configuration validation (check, check-neoenv)",
+        "  doctor        Diagnose OS package-manager setup and integration [aliases: dr]",
+        "",
+        "Options:",
+        "  -D, --driver <DRIVER>          Select a provider driver ID (never a directory)",
+        "      --scope <SCOPE>            Target scope: project, user, global|machine|system|host",
+        "      --root <ROOT>              Select the VPM configuration/state root directory",
+        "      --config <FILE>            Select an explicit bundle configuration file",
+        "      --winget-store <STORE>     Select winget --source filter ('*' or 'all' omits it)",
+        "      --dry-run                  Preview the command invocation without executing it",
+        "      --json                     Emit machine-readable JSON output",
+        "  -y, --yes                      Accept approvals without prompting",
+        "  -h, --help                     Print help",
+        "  -V, --version                  Print version",
+    ]
+    let text = std.text.join(lines, "\n")
+    text.push("\n")
+    text
+}
+
+priv fn subcommand_help_text(sub: str) -> str {
+    match sub {
+        "install" | "i" | "add" => "Usage: vpm install [OPTIONS] <[provider:]package[@exact-version]>\n",
+        "uninstall" | "rm" | "remove" => "Usage: vpm uninstall [OPTIONS] <[provider:]package>\n",
+        "upgrade" | "up" | "update" => "Usage: vpm upgrade [OPTIONS] [<[provider:]package>]\n",
+        "search" | "find" => "Usage: vpm search [OPTIONS] <[provider:]query>\n",
+        "list" | "ls" => "Usage: vpm list [OPTIONS] [query]\n",
+        "info" | "show" => "Usage: vpm info [OPTIONS] <[provider:]package[@exact-version]>\n",
+        "providers" | "drivers" => "Usage: vpm providers [OPTIONS]\n",
+        "refresh" | "sync" => "Usage: vpm refresh [OPTIONS]\n",
+        "pin" => "Usage: vpm pin [OPTIONS] <[provider:]package> <version>\n",
+        "unpin" => "Usage: vpm unpin [OPTIONS] <[provider:]package>\n",
+        "pins" => "Usage: vpm pins [list | add <[provider:]package> <version> | remove <[provider:]package>]\n",
+        "source" | "sources" => "Usage: vpm source <add <driver> <name> <url> | list | remove <driver> <name>>\n",
+        "bundle" => "Usage: vpm bundle <apply <file-or-digest> | plan <file> | validate <file>>\n",
+        "plan" => "Usage: vpm plan [OPTIONS] <action> [target]\n",
+        "apply" => "Usage: vpm apply [OPTIONS] <digest>\n",
+        "config" => "Usage: vpm config <check <file> | check-neoenv <file>>\n",
+        "doctor" | "dr" => "Usage: vpm doctor [OPTIONS]\n",
+        _ => help_text(),
+    }
+}
+
+/// Returns shell completion script text (omits `self`).
+pub fn completion_text(shell: ShellKind) -> str {
+    let words = "providers drivers doctor dr search find show info install i add uninstall rm remove upgrade up update list ls refresh sync pin unpin pins source sources bundle plan apply config completion"
+    match shell {
+        .Bash => "complete -W \"$words\" vpm",
+        .Zsh => "#compdef vpm\n_arguments '1:command:($words)'",
+        .Fish => "complete -c vpm -f -a '$words'",
+        .Powershell => "Register-ArgumentCompleter -Native -CommandName vpm -ScriptBlock { param($$w) 'providers','drivers','doctor','dr','search','find','show','info','install','uninstall','upgrade','list','refresh','pin','unpin','pins','source','sources','bundle','plan','apply','config','completion' }",
+        .Nushell => "export extern \"vpm\" [ command: string ]",
+    }
+}

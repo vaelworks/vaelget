@@ -1,0 +1,31 @@
+Workspace {
+    toolchain: "0.0.29"
+    members: [
+        "lib/core"
+        "lib/config"
+        "lib/state"
+        "lib/env"
+        "lib/manifest"
+        "lib/vpkg"
+        "lib/script"
+        "lib/script_vsh"
+        "lib/registry"
+        "lib/ospm"
+        "lib/installer"
+        "lib/vget_app"
+        "lib/vget"
+        "lib/vget_pure"
+        "lib/vpm"
+    ]
+    grants: [
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/ospm/linux" }, via: ["neotales.ospm", "neotales.ospm.linux"], caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/ospm/unix" }, via: ["neotales.ospm", "neotales.ospm.unix"], caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/ospm/windows" }, via: ["neotales.ospm", "neotales.ospm.windows"], caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/ospm/lang_tools" }, via: ["neotales.ospm", "neotales.ospm.lang_tools"], caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/dotenv" }, via: ["vaelshell.engine", "neotales.dotenv"], caps: [.Env, .Fs, .Random] }
+        Grant { source: .Git { url: "https://github.com/neotales/blood.git", path: "lib/os/env" }, via: ["vaelshell.engine", "neotales.os.env"], caps: [.Env], allow_ffi: true }
+        Grant { source: .Git { url: "https://github.com/vaelworks/vaelshell.git", path: "pkg/posix" }, via: ["vaelshell.engine", "vaelshell.posix"], caps: [.Clock, .Fs, .Process] }
+    ]
+}

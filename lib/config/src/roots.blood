@@ -1,0 +1,1136 @@
+namespace vaelget.config;
+
+/// Optional bundle bin roots, scoped explicitly rather than merged.
+@derive(Eq, Show)
+pub struct BinDirectories {
+    /// User-scoped binary directory override.
+    pub user: Option<str> = .None,
+    /// Global-scoped binary directory override.
+    pub global: Option<str> = .None,
+    /// Project-scoped binary directory override.
+    pub project: Option<str> = .None,
+}
+
+/// Returns default empty [[BinDirectories]].
+pub fn BinDirectories.default() -> BinDirectories {
+    BinDirectories { user: .None, global: .None, project: .None }
+}
+
+/// Precedence inputs for binary root resolution: explicit > environment > config.
+@derive(Eq, Show)
+pub struct BinRootOverrides {
+    /// Explicit CLI flag override.
+    pub explicit: Option<str> = .None,
+    /// Environment override (e.g., `VAELGET_BIN_DIR` / `NEOGET_BIN_DIR`).
+    pub environment: Option<str> = .None,
+    /// Configured user-scope directory from bundle.
+    pub user: Option<str> = .None,
+    /// Configured global-scope directory from bundle.
+    pub global: Option<str> = .None,
+    /// Configured project-scope directory from bundle.
+    pub project: Option<str> = .None,
+}
+
+/// Returns default empty [[BinRootOverrides]].
+pub fn BinRootOverrides.default() -> BinRootOverrides {
+    BinRootOverrides {
+        explicit: .None,
+        environment: .None,
+        user: .None,
+        global: .None,
+        project: .None,
+    }
+}
+
+/// Injected platform bases for binary root resolution.
+@derive(Eq, Show)
+pub enum BinRootPlatform {
+    /// Linux / macOS.
+    Unix { home: Option<str> },
+    /// Windows.
+    Windows { local_app_data: Option<str>, program_data: Option<str> },
+}
+
+/// An absolute, lexically resolved bin root.
+@derive(Eq, Show)
+pub struct ResolvedBinRoot {
+    priv path_val: str,
+}
+
+/// Returns the resolved absolute root path.
+pub fn ResolvedBinRoot.path(r: ResolvedBinRoot) -> str {
+    r.path_val.clone()
+}
+
+priv fn required_base(base: Option<str>) -> str fails { vaelget.core.CoreError } {
+    match base {
+        .Some(b) => {
+            if b.is_empty() {
+                fail invalid("bin root requires a platform base or explicit override")
+            }
+            b.clone()
+        },
+        .None => fail invalid("bin root requires a platform base or explicit override"),
+    }
+}
+
+priv fn first_some(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(v) { .Some(v.clone()) } else { b.clone() }
+}
+
+priv fn first_non_empty(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(v) {
+        if !v.is_empty() {
+            return .Some(v.clone())
+        }
+    }
+    if b is .Some(v) {
+        if !v.is_empty() {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Resolve an owned-binary destination without filesystem access.
+pub fn resolve_bin_root(
+    scope: vaelget.core.InstallScope,
+    overrides: BinRootOverrides,
+    platform: BinRootPlatform,
+    cwd: str,
+) -> ResolvedBinRoot fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, cwd) {
+        fail invalid("bin root resolution requires an absolute working directory")
+    }
+    let configured = match scope {
+        .User => overrides.user,
+        .Global => overrides.global,
+        .Project => overrides.project,
+    }
+    let chosen = first_some(first_some(overrides.explicit, overrides.environment), configured)
+    let selected = if chosen is .Some(path) {
+        path
+    } else {
+        match (scope, platform) {
+            (.Project, .Unix { home }) => std.path.join(required_base(home)?, ".local/share/vael/bin"),
+            (.Project, .Windows { local_app_data, .. }) => std.path.join(required_base(local_app_data)?, "vael/bin"),
+            (.User, .Unix { home }) => std.path.join(required_base(home)?, ".local/bin"),
+            (.Global, .Unix { .. }) => "/usr/local/bin",
+            (.User, .Windows { local_app_data, .. }) => {
+                let p1 = std.path.join(required_base(local_app_data)?, "Programs")
+                std.path.join(p1, "bin")
+            },
+            (.Global, .Windows { program_data, .. }) => std.path.join(required_base(program_data)?, "Vaelget/bin"),
+        }
+    }
+    if selected.is_empty() || selected.len() > 4096 || has_control(selected) {
+        fail invalid("invalid bin root path")
+    }
+    let final_path = if std.path.is_abs_in(flavor, selected) {
+        selected
+    } else {
+        std.path.join_in(flavor, cwd, selected)
+    }
+    ResolvedBinRoot { path_val: final_path }
+}
+
+/// Precedence-ordered `vaelenv.*` host environment filenames, extending
+/// `vaelenv.EntryNames.portable_v1()` with native VaelShell `.vsh` / `.vash` entries.
+pub const VAELENV_FILENAMES: [str; 14] = [
+    "vaelenv.vts",
+    ".vaelenv.vts",
+    "vaelenv.ts",
+    ".vaelenv.ts",
+    "vaelenv.toml",
+    ".vaelenv.toml",
+    "vaelenv.yaml",
+    ".vaelenv.yaml",
+    "vaelenv.yml",
+    ".vaelenv.yml",
+    "vaelenv.vsh",
+    ".vaelenv.vsh",
+    "vaelenv.vash",
+    ".vaelenv.vash",
+]
+
+/// Returns `true` when `path`'s basename is one of [[VAELENV_FILENAMES]].
+pub fn is_vaelenv_filename(path: str) -> bool {
+    if vaelenv.EntryNames.portable_v1().classify(path).is_some() {
+        return true
+    }
+    let flavor = std.path.host_flavor()
+    let base = std.path.file_name_in(flavor, path) catch {
+        NotFound {} => path.clone(),
+    }
+    base == "vaelenv.vsh"
+        || base == ".vaelenv.vsh"
+        || base == "vaelenv.vash"
+        || base == ".vaelenv.vash"
+}
+
+/// Local non-symlink regular-file probe using `std.sys.Fs.lstat`.
+/// Kept local because `vaelenv@625596b` declares `caps: []` in its manifest,
+/// and preserves Vaelget's legacy semantics where probe failures skip the candidate.
+priv fn probe_regular_file_local(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+/// Walks `start` and its lexical ancestors, returning the first existing non-symlink
+/// regular file matching [[VAELENV_FILENAMES]] in precedence order.
+pub fn discover_vaelenv_file(start: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let is_abs = std.path.is_abs_in(flavor, start)
+    let dir = start.clone()
+    let checked_empty = false
+    loop {
+        for name in VAELENV_FILENAMES {
+            let candidate = if dir.is_empty() {
+                name.clone()
+            } else {
+                std.path.join_in(flavor, dir, name)
+            }
+            if probe_regular_file_local(candidate) {
+                return .Some(candidate)
+            }
+        }
+        if dir.is_empty() {
+            break
+        }
+        let next = std.path.parent_in(flavor, dir) catch {
+            NotFound {} => {
+                if !is_abs && !checked_empty {
+                    checked_empty = true
+                    dir = ""
+                    continue
+                }
+                break
+            },
+        }
+        if next == dir {
+            break
+        }
+        dir = next
+    }
+    .None
+}
+
+priv fn path_exists_follow(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    res.is_ok()
+}
+
+priv fn path_is_regular_file_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    probe_regular_file_local(path)
+}
+
+/// Finds a project root without consulting process-global state.
+pub fn discover_project_root(cwd: str, explicit: Option<str>) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, cwd) {
+        fail invalid("project discovery requires an absolute working directory")
+    }
+    if explicit is .Some(path) {
+        if path.is_empty() || has_control(path) {
+            fail invalid("invalid project root path")
+        }
+        return if std.path.is_abs_in(flavor, path) {
+            path.clone()
+        } else {
+            std.path.join_in(flavor, cwd, path)
+        }
+    }
+    let dir = cwd.clone()
+    let static_markers: Vec<str> = [".vael", "vget.toml", ".git"]
+    loop {
+        for marker in static_markers {
+            if path_exists_follow(std.path.join_in(flavor, dir, marker)) {
+                return dir
+            }
+        }
+        for name in VAELENV_FILENAMES {
+            if path_exists_follow(std.path.join_in(flavor, dir, name)) {
+                return dir
+            }
+        }
+        let next = std.path.parent_in(flavor, dir) catch {
+            NotFound {} => break,
+        }
+        if next.is_empty() || next == dir {
+            break
+        }
+        dir = next
+    }
+    cwd.clone()
+}
+
+/// Creates a stable 16-hex-char key for project-scoped state without exposing the project path.
+///
+/// Absolute roots are canonicalized when they exist; for a missing root (or a missing
+/// component before `..`), the lexically normalized path's nearest existing ancestor is
+/// canonicalized and the remaining tail re-joined, keeping the key stable before and after
+/// directory creation even beneath symlinked ancestors.
+pub fn project_storage_key(project_root: str) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, project_root) {
+        fail invalid("project root must be an absolute path")
+    }
+    if project_root.is_empty() || has_control(project_root) {
+        fail invalid("invalid project root path")
+    }
+    let resolved = std.path.resolve(project_root) catch {
+        err => {
+            if err.kind != .NotFound {
+                fail vaelget.core.io_error(err)
+            }
+            resolve_nearest_existing_ancestor(project_root, flavor)?
+        },
+    }
+    let normalized = trim_storage_key_path(resolved, flavor)
+    let raw_bytes = std.bytes.of_str(normalized)
+    let digest = vaelget.core.sha256_hex(raw_bytes.view_of())
+    digest[0..16].clone()
+}
+
+priv fn resolve_nearest_existing_ancestor(project_root: str, flavor: std.path.PathFlavor) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let normalized = std.path.normalize_in(flavor, project_root)
+    let ancestor = normalized.clone()
+    loop {
+        let canonical_res = try std.path.resolve(ancestor)
+        match canonical_res {
+            .Ok(canonical) => {
+                let tail = strip_path_prefix(normalized, ancestor, flavor)
+                return if tail.is_empty() {
+                    canonical
+                } else {
+                    std.path.join_in(flavor, canonical, tail)
+                }
+            },
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail vaelget.core.io_error(err)
+                }
+            },
+        }
+        let next = std.path.parent_in(flavor, ancestor) catch {
+            NotFound {} => break,
+        }
+        if next.is_empty() || next == ancestor {
+            break
+        }
+        ancestor = next
+    }
+    normalized
+}
+
+priv fn strip_path_prefix(full: str, prefix: str, flavor: std.path.PathFlavor) -> str {
+    if full == prefix {
+        return ""
+    }
+    if !full.starts_with(prefix) {
+        return ""
+    }
+    let rest = full[prefix.len()..full.len()]
+    let idx: u64 = 0
+    loop {
+        if idx < rest.len() && std.path.is_sep_in(flavor, rest.byte(idx)) {
+            idx += 1
+            continue
+        }
+        break
+    }
+    rest[idx..rest.len()].clone()
+}
+
+priv fn is_windows_root_str(path: str) -> bool {
+    if path.len() == 3 && path.byte(1) == ':' && path.byte(2) == '/' {
+        return true
+    }
+    if path.starts_with("//") && path.len() > 2 {
+        let parts = path[2..path.len()].clone().split("/")
+        let non_empty: u64 = 0
+        for part in parts {
+            if !part.is_empty() {
+                non_empty += 1
+            }
+        }
+        return non_empty == 2
+    }
+    false
+}
+
+priv fn trim_storage_key_path(path: str, flavor: std.path.PathFlavor) -> str {
+    match flavor {
+        .Posix => {
+            let end = path.len()
+            loop {
+                if end > 1 && path.byte(end - 1) == '/' {
+                    end -= 1
+                    continue
+                }
+                break
+            }
+            path[0..end].clone()
+        },
+        .Windows => {
+            let p = path.clone()
+            if strip_prefix_str(p, "\\\\?\\UNC\\") is .Some(rest) {
+                p = "\\\\$rest"
+            } else if strip_prefix_str(p, "\\\\?\\") is .Some(rest) {
+                p = rest
+            }
+            p = p.replace("\\", "/")
+            loop {
+                if p.len() > 1 && p.ends_with("/") && !is_windows_root_str(p) {
+                    p = p[0..p.len() - 1].clone()
+                    continue
+                }
+                break
+            }
+            p
+        },
+    }
+}
+
+priv fn windows_local_app_data(bases: PlatformEnvBases) -> str fails { vaelget.core.CoreError } {
+    if bases.local_app_data is .Some(local) {
+        if !local.is_empty() {
+            return local.clone()
+        }
+    }
+    if first_non_empty(bases.user_profile, bases.home) is .Some(base) {
+        let p1 = std.path.join(base, "AppData")
+        return std.path.join(p1, "Local")
+    }
+    fail invalid("bin root requires a platform base or explicit override")
+}
+
+/// Injected OS environment directories used to compute safe installation roots.
+@derive(Eq, Show)
+pub struct PlatformEnvBases {
+    /// Explicit Vael shared data directory (`VAEL_DATA_HOME`).
+    pub vael_data_home: Option<str> = .None,
+    /// `HOME` (Unix / macOS).
+    pub home: Option<str> = .None,
+    /// `XDG_DATA_HOME` (Linux).
+    pub xdg_data_home: Option<str> = .None,
+    /// `XDG_CONFIG_HOME` (Linux).
+    pub xdg_config_home: Option<str> = .None,
+    /// `XDG_CACHE_HOME` (Linux).
+    pub xdg_cache_home: Option<str> = .None,
+    /// `XDG_STATE_HOME` (Linux).
+    pub xdg_state_home: Option<str> = .None,
+    /// `XDG_BIN_HOME` (Linux / macOS / Windows shared user bin override).
+    pub xdg_bin_home: Option<str> = .None,
+    /// `XDG_RUNTIME_DIR` (Linux).
+    pub xdg_runtime_dir: Option<str> = .None,
+    /// `XDG_DESKTOP_DIR` from env or `user-dirs.dirs` (Linux).
+    pub xdg_desktop_dir: Option<str> = .None,
+    /// `XDG_DATA_DIRS` (Linux, ordered by priority).
+    pub xdg_data_dirs: Option<Vec<str>> = .None,
+    /// `XDG_CONFIG_DIRS` (Linux, ordered by priority).
+    pub xdg_config_dirs: Option<Vec<str>> = .None,
+    /// `LOCALAPPDATA` (Windows).
+    pub local_app_data: Option<str> = .None,
+    /// `APPDATA` (Windows).
+    pub app_data: Option<str> = .None,
+    /// `PROGRAMDATA` (Windows).
+    pub program_data: Option<str> = .None,
+    /// `USERPROFILE` (Windows).
+    pub user_profile: Option<str> = .None,
+    /// `WINDIR` / `SYSTEMROOT` (Windows).
+    pub windir: Option<str> = .None,
+}
+
+/// Returns empty [[PlatformEnvBases]].
+pub fn PlatformEnvBases.default() -> PlatformEnvBases {
+    PlatformEnvBases {}
+}
+
+/// Resolved Freedesktop XDG Base Directories and standard user/app directories.
+@derive(Eq, Show)
+pub struct XdgPaths {
+    pub data_home: str,
+    pub config_home: str,
+    pub cache_home: str,
+    pub state_home: str,
+    pub runtime_dir: Option<str>,
+    pub desktop_dir: str,
+    pub data_dirs: Vec<str>,
+    pub config_dirs: Vec<str>,
+    pub applications_dir: str,
+    pub mime_packages_dir: str,
+    pub icons_dir: str,
+    pub fonts_dir: str,
+    pub autostart_dir: str,
+}
+
+priv fn abs_env_path(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(val) = std.sys.Env.var(key) else { return .None }
+    if val.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), val) {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn abs_path_opt(p: Option<str>) -> Option<str> {
+    let .Some(val) = p else { return .None }
+    if val.is_empty() || !std.path.is_abs_in(std.path.host_flavor(), val) {
+        return .None
+    }
+    .Some(val.clone())
+}
+
+priv fn abs_env_path_list(key: str) -> Option<Vec<str>> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(key) else { return .None }
+    let flavor = std.path.host_flavor()
+    let list: Vec<str> = []
+    for p in std.path.split_paths_in(flavor, raw) {
+        if !p.is_empty() && std.path.is_abs_in(flavor, p) {
+            list.push(p.clone())
+        }
+    }
+    if list.is_empty() { .None } else { .Some(list) }
+}
+
+/// Parses `XDG_DESKTOP_DIR` from an `xdg-user-dirs` configuration file (`~/.config/user-dirs.dirs`).
+pub fn parse_xdg_user_dirs_desktop(content: str, home: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    for raw_line in content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq = line.find("=") catch {
+            NotFound {} => continue,
+        }
+        let k = line[0..eq].trim()
+        if k != "XDG_DESKTOP_DIR" {
+            continue
+        }
+        let val = line[eq + 1..line.len()].trim()
+        let unquoted = if val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2 {
+            val[1..val.len() - 1].clone()
+        } else {
+            val.clone()
+        }
+        let expanded = if strip_prefix_str(unquoted, "$$HOME/") is .Some(rest) {
+            std.path.join(home, rest)
+        } else if unquoted == "$$HOME" || unquoted == "$${HOME}" {
+            home.clone()
+        } else if strip_prefix_str(unquoted, "$${HOME}/") is .Some(rest) {
+            std.path.join(home, rest)
+        } else {
+            unquoted.clone()
+        }
+        if std.path.is_abs_in(flavor, expanded) && !has_control(expanded) {
+            return .Some(expanded)
+        }
+    }
+    .None
+}
+
+/// Captures platform base directories from the current process environment,
+/// enforcing XDG Base Directory Specification rules (absolute paths only).
+pub fn PlatformEnvBases.from_env() -> PlatformEnvBases needs { std.sys.Env, std.sys.Fs } {
+    let home = first_some(abs_env_path("HOME"), std.sys.Env.var("HOME"))
+    let xdg_data_home = abs_env_path("XDG_DATA_HOME")
+    let xdg_config_home = abs_env_path("XDG_CONFIG_HOME")
+    let xdg_cache_home = abs_env_path("XDG_CACHE_HOME")
+    let xdg_state_home = abs_env_path("XDG_STATE_HOME")
+    let xdg_bin_home = abs_env_path("XDG_BIN_HOME")
+    let xdg_runtime_dir = abs_env_path("XDG_RUNTIME_DIR")
+    let xdg_desktop_dir: Option<str> = match abs_env_path("XDG_DESKTOP_DIR") {
+        .Some(dir) => .Some(dir),
+        .None => {
+            match home {
+                .Some(h) => {
+                    let cfg_home = match xdg_config_home {
+                        .Some(c) => c.clone(),
+                        .None => std.path.join(h, ".config"),
+                    }
+                    let user_dirs_path = std.path.join(cfg_home, "user-dirs.dirs")
+                    let maybe_user_dirs: Option<str> = try std.sys.Fs.read_text(user_dirs_path)
+                    match maybe_user_dirs {
+                        .Some(user_dirs) => parse_xdg_user_dirs_desktop(user_dirs, h),
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            }
+        },
+    }
+    PlatformEnvBases {
+        vael_data_home: abs_env_path("VAEL_DATA_HOME"),
+        home: home,
+        xdg_data_home: xdg_data_home,
+        xdg_config_home: xdg_config_home,
+        xdg_cache_home: xdg_cache_home,
+        xdg_state_home: xdg_state_home,
+        xdg_bin_home: xdg_bin_home,
+        xdg_runtime_dir: xdg_runtime_dir,
+        xdg_desktop_dir: xdg_desktop_dir,
+        xdg_data_dirs: abs_env_path_list("XDG_DATA_DIRS"),
+        xdg_config_dirs: abs_env_path_list("XDG_CONFIG_DIRS"),
+        local_app_data: std.sys.Env.var("LOCALAPPDATA"),
+        app_data: std.sys.Env.var("APPDATA"),
+        program_data: std.sys.Env.var("PROGRAMDATA"),
+        user_profile: std.sys.Env.var("USERPROFILE"),
+        windir: first_some(std.sys.Env.var("WINDIR"), std.sys.Env.var("SYSTEMROOT")),
+    }
+}
+
+/// Resolves full Freedesktop XDG directories using these environment bases.
+pub fn PlatformEnvBases.xdg_paths(bases: PlatformEnvBases) -> XdgPaths fails { vaelget.core.CoreError } {
+    let home = required_base(bases.home)?
+    let data_home = abs_path_opt(bases.xdg_data_home) ?? std.path.join(home, ".local/share")
+    let config_home = abs_path_opt(bases.xdg_config_home) ?? std.path.join(home, ".config")
+    let cache_home = abs_path_opt(bases.xdg_cache_home) ?? std.path.join(home, ".cache")
+    let state_home = abs_path_opt(bases.xdg_state_home) ?? std.path.join(home, ".local/state")
+    let runtime_dir = abs_path_opt(bases.xdg_runtime_dir)
+    let desktop_dir = abs_path_opt(bases.xdg_desktop_dir) ?? std.path.join(home, "Desktop")
+    let data_dirs: Vec<str> = match bases.xdg_data_dirs {
+        .Some(dirs) => dirs.clone(),
+        .None => ["/usr/local/share", "/usr/share"],
+    }
+    let config_dirs: Vec<str> = match bases.xdg_config_dirs {
+        .Some(dirs) => dirs.clone(),
+        .None => ["/etc/xdg"],
+    }
+    XdgPaths {
+        applications_dir: std.path.join(data_home, "applications"),
+        mime_packages_dir: std.path.join(data_home, "mime/packages"),
+        icons_dir: std.path.join(data_home, "icons"),
+        fonts_dir: std.path.join(data_home, "fonts"),
+        autostart_dir: std.path.join(config_home, "autostart"),
+        data_home: data_home,
+        config_home: config_home,
+        cache_home: cache_home,
+        state_home: state_home,
+        runtime_dir: runtime_dir,
+        desktop_dir: desktop_dir,
+        data_dirs: data_dirs,
+        config_dirs: config_dirs,
+    }
+}
+
+/// Resolved concrete paths for every `SafeRoot` category.
+@derive(Show)
+pub struct PlatformRoots {
+    priv roots: Map<vaelget.core.SafeRoot, str>,
+    priv install_dir_val: Option<str>,
+}
+
+priv fn clone_roots_map(src: Map<vaelget.core.SafeRoot, str>) -> Map<vaelget.core.SafeRoot, str> {
+    let out: Map<vaelget.core.SafeRoot, str> = Map.new()
+    for k in src.keys_view() {
+        if src.lookup(k) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+/// Resolves all `SafeRoot` locations for `package_id` under `scope` and `os`.
+pub fn PlatformRoots.resolve(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    sandbox_root: Option<str>,
+) -> PlatformRoots needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    PlatformRoots.resolve_with_project(scope, os, bases, package_id, sandbox_root, .None)?
+}
+
+/// Resolves all roots, including project-confined paths.
+pub fn PlatformRoots.resolve_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> PlatformRoots needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let roots: Map<vaelget.core.SafeRoot, str> = Map.new()
+
+    if scope == .Project {
+        if sandbox_root.is_none() && project_root.is_none() {
+            fail invalid("project scope requires a project root or sandbox root")
+        }
+        if project_root is .Some(root) {
+            validate_root(root, "project")?
+        }
+        let base = PlatformRoots.vael_data_home(os, bases, sandbox_root)?
+        roots.insert(.Bin, std.path.join(base, "bin"))
+        roots.insert(.App, package_id.join_relative(std.path.join(base, "app")))
+        roots.insert(.Data, package_id.join_relative(std.path.join(base, "data")))
+        roots.insert(.Config, package_id.join_relative(std.path.join(base, "config")))
+        roots.insert(.Cache, package_id.join_relative(std.path.join(base, "cache")))
+        roots.insert(.Fonts, std.path.join(base, "fonts"))
+        roots.insert(.Icons, std.path.join(base, "icons"))
+        roots.insert(.Desktop, std.path.join(base, "desktop"))
+        roots.insert(.Menu, std.path.join(base, "menu"))
+        roots.insert(.Mime, std.path.join(base, "mime"))
+        roots.insert(.Completions, std.path.join(base, "completions"))
+        roots.insert(.Man, std.path.join(base, "man"))
+        roots.insert(.Env, std.path.join(base, "env"))
+        roots.insert(.Tmp, package_id.join_relative(std.path.join(base, "tmp")))
+        roots.insert(.Services, std.path.join(base, "services"))
+        roots.insert(.Registry, std.path.join(base, "registry"))
+        return PlatformRoots { roots: roots, install_dir_val: .None }
+    }
+
+    if sandbox_root is .Some(root) {
+        if root.is_empty() || has_control(root) {
+            fail invalid("invalid sandbox root path")
+        }
+        let scope_dir = std.path.join(root, scope.as_str())
+        roots.insert(.Bin, std.path.join(scope_dir, "bin"))
+        roots.insert(.App, package_id.join_relative(std.path.join(scope_dir, "apps")))
+        roots.insert(.Data, package_id.join_relative(std.path.join(scope_dir, "data")))
+        roots.insert(.Config, package_id.join_relative(std.path.join(scope_dir, "config")))
+        roots.insert(.Cache, package_id.join_relative(std.path.join(scope_dir, "cache")))
+        roots.insert(.Fonts, std.path.join(scope_dir, "fonts"))
+        roots.insert(.Icons, std.path.join(scope_dir, "icons"))
+        roots.insert(.Desktop, std.path.join(scope_dir, "desktop"))
+        roots.insert(.Menu, std.path.join(scope_dir, "menu"))
+        roots.insert(.Mime, std.path.join(scope_dir, "mime"))
+        roots.insert(.Completions, std.path.join(scope_dir, "completions"))
+        roots.insert(.Man, std.path.join(scope_dir, "man"))
+        roots.insert(.Env, std.path.join(scope_dir, "env.d"))
+        roots.insert(.Tmp, std.path.join(scope_dir, "tmp"))
+        roots.insert(.Services, std.path.join(scope_dir, "services"))
+        roots.insert(.Registry, std.path.join(scope_dir, "registry"))
+        return PlatformRoots { roots: roots, install_dir_val: .None }
+    }
+
+    let tmp_root = std.sys.temp_dir()
+    match (os, scope) {
+        (.Linux | .Any, .User) => {
+            let xdg = bases.xdg_paths()?
+            let bin = abs_path_opt(bases.xdg_bin_home) ?? std.path.join(required_base(bases.home)?, ".local/bin")
+            roots.insert(.Bin, bin)
+            roots.insert(.App, package_id.join_relative(std.path.join(xdg.data_home, "vaelget/apps")))
+            roots.insert(.Data, package_id.join_relative(xdg.data_home))
+            roots.insert(.Config, package_id.join_relative(xdg.config_home))
+            roots.insert(.Cache, package_id.join_relative(xdg.cache_home))
+            roots.insert(.Fonts, xdg.fonts_dir)
+            roots.insert(.Icons, xdg.icons_dir)
+            roots.insert(.Desktop, xdg.desktop_dir)
+            roots.insert(.Menu, xdg.applications_dir)
+            roots.insert(.Mime, xdg.mime_packages_dir)
+            roots.insert(.Completions, std.path.join(xdg.data_home, "vaelget/completions"))
+            roots.insert(.Man, std.path.join(xdg.data_home, "man"))
+            roots.insert(.Env, std.path.join(xdg.config_home, "vaelget/env.d"))
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget")))
+            roots.insert(.Services, std.path.join(xdg.config_home, "systemd/user"))
+            roots.insert(.Registry, std.path.join(xdg.data_home, "vaelget/registry"))
+        },
+        (.Linux | .Any, .Global) => {
+            roots.insert(.Bin, "/usr/local/bin")
+            roots.insert(.App, package_id.join_relative("/opt/vaelget"))
+            roots.insert(.Data, package_id.join_relative("/usr/local/share"))
+            roots.insert(.Config, package_id.join_relative("/etc/vaelget"))
+            roots.insert(.Cache, package_id.join_relative("/var/cache/vaelget"))
+            roots.insert(.Fonts, "/usr/local/share/fonts")
+            roots.insert(.Icons, "/usr/local/share/icons")
+            roots.insert(.Desktop, "/usr/local/share/vaelget/desktop")
+            roots.insert(.Menu, "/usr/local/share/applications")
+            roots.insert(.Mime, "/usr/local/share/mime/packages")
+            roots.insert(.Completions, "/usr/local/share/vaelget/completions")
+            roots.insert(.Man, "/usr/local/share/man")
+            roots.insert(.Env, "/etc/profile.d")
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget-global")))
+            roots.insert(.Services, "/etc/systemd/system")
+            roots.insert(.Registry, "/var/lib/vaelget/registry")
+        },
+        (.Macos, .User) => {
+            let home = required_base(bases.home)?
+            let app_support = std.path.join(home, "Library/Application Support")
+            let bin = abs_path_opt(bases.xdg_bin_home) ?? std.path.join(home, ".local/bin")
+            roots.insert(.Bin, bin)
+            roots.insert(.App, package_id.join_relative(std.path.join(app_support, "vaelget/apps")))
+            roots.insert(.Data, package_id.join_relative(app_support))
+            roots.insert(.Config, package_id.join_relative(std.path.join(home, "Library/Preferences")))
+            roots.insert(.Cache, package_id.join_relative(std.path.join(home, "Library/Caches")))
+            roots.insert(.Fonts, std.path.join(home, "Library/Fonts"))
+            roots.insert(.Icons, std.path.join(app_support, "vaelget/icons"))
+            roots.insert(.Desktop, std.path.join(home, "Desktop"))
+            roots.insert(.Menu, std.path.join(home, "Applications"))
+            roots.insert(.Mime, std.path.join(app_support, "vaelget/mime"))
+            roots.insert(.Completions, std.path.join(app_support, "vaelget/completions"))
+            roots.insert(.Man, std.path.join(home, ".local/share/man"))
+            roots.insert(.Env, std.path.join(app_support, "vaelget/env.d"))
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget")))
+            roots.insert(.Services, std.path.join(home, "Library/LaunchAgents"))
+            roots.insert(.Registry, std.path.join(app_support, "vaelget/registry"))
+        },
+        (.Macos, .Global) => {
+            roots.insert(.Bin, "/usr/local/bin")
+            roots.insert(.App, package_id.join_relative("/Library/Application Support/vaelget/apps"))
+            roots.insert(.Data, package_id.join_relative("/Library/Application Support"))
+            roots.insert(.Config, package_id.join_relative("/Library/Preferences"))
+            roots.insert(.Cache, package_id.join_relative("/Library/Caches"))
+            roots.insert(.Fonts, "/Library/Fonts")
+            roots.insert(.Icons, "/Library/Application Support/vaelget/icons")
+            roots.insert(.Desktop, "/Library/Application Support/vaelget/desktop")
+            roots.insert(.Menu, "/Applications")
+            roots.insert(.Mime, "/Library/Application Support/vaelget/mime")
+            roots.insert(.Completions, "/Library/Application Support/vaelget/completions")
+            roots.insert(.Man, "/usr/local/share/man")
+            roots.insert(.Env, "/Library/Application Support/vaelget/env.d")
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget-global")))
+            roots.insert(.Services, "/Library/LaunchDaemons")
+            roots.insert(.Registry, "/Library/Application Support/vaelget/registry")
+        },
+        (.Windows, .User) => {
+            let local = windows_local_app_data(bases)?
+            let roaming = match bases.app_data {
+                .Some(a) => a.clone(),
+                .None => local.clone(),
+            }
+            let desktop = match bases.user_profile {
+                .Some(u) => std.path.join(u, "Desktop"),
+                .None => std.path.join(local, "Vaelget/desktop"),
+            }
+            let bin = abs_path_opt(bases.xdg_bin_home) ?? std.path.join(std.path.join(local, "Programs"), "bin")
+            roots.insert(.Bin, bin)
+            roots.insert(.App, package_id.join_relative(std.path.join(local, "Vaelget/apps")))
+            roots.insert(.Data, package_id.join_relative(local))
+            roots.insert(.Config, package_id.join_relative(roaming))
+            roots.insert(.Cache, package_id.join_relative(std.path.join(local, "Vaelget/cache")))
+            roots.insert(.Fonts, std.path.join(local, "Microsoft/Windows/Fonts"))
+            roots.insert(.Icons, std.path.join(local, "Vaelget/icons"))
+            roots.insert(.Desktop, desktop)
+            roots.insert(.Menu, std.path.join(roaming, "Microsoft/Windows/Start Menu/Programs"))
+            roots.insert(.Mime, std.path.join(local, "Vaelget/mime"))
+            roots.insert(.Completions, std.path.join(local, "Vaelget/completions"))
+            roots.insert(.Man, std.path.join(local, "Vaelget/man"))
+            roots.insert(.Env, std.path.join(local, "Vaelget/env.d"))
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget")))
+            roots.insert(.Services, package_id.join_relative(std.path.join(local, "Vaelget/services")))
+            roots.insert(.Registry, std.path.join(local, "Vaelget/registry"))
+        },
+        (.Windows, .Global) => {
+            let prog = required_base(bases.program_data)?
+            roots.insert(.Bin, std.path.join(prog, "Vaelget/bin"))
+            roots.insert(.App, package_id.join_relative(std.path.join(prog, "Vaelget/apps")))
+            roots.insert(.Data, package_id.join_relative(prog))
+            roots.insert(.Config, package_id.join_relative(std.path.join(prog, "Vaelget/config")))
+            roots.insert(.Cache, package_id.join_relative(std.path.join(prog, "Vaelget/cache")))
+            roots.insert(.Fonts, std.path.join(prog, "Vaelget/fonts"))
+            roots.insert(.Icons, std.path.join(prog, "Vaelget/icons"))
+            roots.insert(.Desktop, std.path.join(prog, "Vaelget/desktop"))
+            roots.insert(.Menu, std.path.join(prog, "Microsoft/Windows/Start Menu/Programs"))
+            roots.insert(.Mime, std.path.join(prog, "Vaelget/mime"))
+            roots.insert(.Completions, std.path.join(prog, "Vaelget/completions"))
+            roots.insert(.Man, std.path.join(prog, "Vaelget/man"))
+            roots.insert(.Env, std.path.join(prog, "Vaelget/env.d"))
+            roots.insert(.Tmp, package_id.join_relative(std.path.join(tmp_root, "vaelget-global")))
+            roots.insert(.Services, package_id.join_relative(std.path.join(prog, "Vaelget/services")))
+            roots.insert(.Registry, std.path.join(prog, "Vaelget/registry"))
+        },
+        (_, .Project) => fail invalid("project scope handled above"),
+    }
+
+    PlatformRoots { roots: roots, install_dir_val: .None }
+}
+
+/// Returns the resolved directory for `root`.
+pub fn PlatformRoots.get(r: PlatformRoots, root: vaelget.core.SafeRoot) -> str {
+    r.roots.lookup(root) ?? ""
+}
+
+/// Returns true when these roots describe a version-isolated installation.
+pub fn PlatformRoots.is_versioned(r: PlatformRoots) -> bool {
+    r.install_dir_val.is_some()
+}
+
+/// Returns the versioned installation root when resolved for a versioned install,
+/// or falls back to `SafeRoot.App` for unversioned roots.
+pub fn PlatformRoots.install_dir(r: PlatformRoots) -> str {
+    match r.install_dir_val {
+        .Some(dir) => dir.clone(),
+        .None => r.get(.App),
+    }
+}
+
+/// Returns a cloned [[PlatformRoots]] with a specific `root` overridden.
+pub fn PlatformRoots.with_override(r: PlatformRoots, root: vaelget.core.SafeRoot, path: str) -> PlatformRoots {
+    let next_roots = clone_roots_map(r.roots)
+    next_roots.insert(root, path.clone())
+    PlatformRoots { roots: next_roots, install_dir_val: r.install_dir_val.clone() }
+}
+
+/// Returns the base directory holding side-by-side versioned installations.
+pub fn PlatformRoots.installs_root(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    PlatformRoots.installs_root_with_project(scope, os, bases, sandbox_root, .None)?
+}
+
+/// Resolves side-by-side install storage, optionally rooted in a project.
+pub fn PlatformRoots.installs_root_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    if scope == .Project {
+        if project_root is .Some(root) {
+            validate_root(root, "project")?
+        }
+        let base = PlatformRoots.vael_data_home(os, bases, sandbox_root)?
+        return std.path.join(std.path.join(base, "installs"), "vpkg")
+    }
+    if sandbox_root is .Some(root) {
+        if root.is_empty() || has_control(root) {
+            fail invalid("invalid sandbox root path")
+        }
+        return if scope == .Global {
+            std.path.join(std.path.join(root, "global"), "installs")
+        } else {
+            std.path.join(std.path.join(std.path.join(root, "vael"), "installs"), "vpkg")
+        }
+    }
+    match (os, scope) {
+        (.Linux | .Any, .Global) => "/opt/vaelget/installs",
+        (.Macos, .Global) => "/Library/Application Support/vaelget/installs",
+        (.Windows, .Global) => {
+            let prog = required_base(bases.program_data)?
+            std.path.join(std.path.join(prog, "Vaelget"), "installs")
+        },
+        (_, .User) => {
+            let base = PlatformRoots.vael_data_home(os, bases, sandbox_root)?
+            std.path.join(std.path.join(base, "installs"), "vpkg")
+        },
+        (_, .Project) => fail invalid("project scope handled above"),
+    }
+}
+
+/// Resolves the shared Vael data home, or its isolated sandbox equivalent.
+pub fn PlatformRoots.vael_data_home(
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    if sandbox_root is .Some(root) {
+        validate_root(root, "sandbox")?
+        return std.path.join(root, "vael")
+    }
+    if abs_path_opt(bases.vael_data_home) is .Some(path) {
+        return path
+    }
+    if abs_path_opt(bases.xdg_data_home) is .Some(path) {
+        return std.path.join(path, "vael")
+    }
+    match os {
+        .Linux | .Any | .Macos => std.path.join(required_base(bases.home)?, ".local/share/vael"),
+        .Windows => {
+            if first_non_empty(bases.user_profile, bases.home) is .Some(home) {
+                std.path.join(home, ".local/share/vael")
+            } else if bases.local_app_data is .Some(local) {
+                if local.is_empty() {
+                    fail invalid("bin root requires a platform base or explicit override")
+                }
+                std.path.join(local, "vael")
+            } else {
+                fail invalid("bin root requires a platform base or explicit override")
+            }
+        },
+    }
+}
+
+/// Resolves the managed shim directory for an install scope.
+pub fn PlatformRoots.shims_dir_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    if scope == .Project {
+        if project_root is .Some(root) {
+            validate_root(root, "project")?
+        }
+        return std.path.join(PlatformRoots.vael_data_home(os, bases, sandbox_root)?, "shims")
+    }
+    let pkg = vaelget.core.PackageId.new("neotales/vaelget")?
+    let roots = PlatformRoots.resolve(scope, os, bases, pkg, sandbox_root)?
+    roots.get(.Bin)
+}
+
+/// Returns the isolated side-by-side directory for `(package_id, version)`.
+pub fn PlatformRoots.version_dir(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    version: str,
+    sandbox_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    PlatformRoots.version_dir_with_project(scope, os, bases, package_id, version, sandbox_root, .None)?
+}
+
+/// Resolves an isolated version directory, optionally identifying project ownership.
+pub fn PlatformRoots.version_dir_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    version: str,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    if project_root is .Some(root) {
+        validate_root(root, "project")?
+    }
+    let installs_root = PlatformRoots.installs_root_with_project(scope, os, bases, sandbox_root, project_root)?
+    let safe_ver = vaelget.core.validate_filename(version)?
+    std.path.join(package_id.join_relative(installs_root), safe_ver)
+}
+
+/// Resolves version-isolated roots for side-by-side installs.
+pub fn PlatformRoots.resolve_versioned(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    version: str,
+    sandbox_root: Option<str>,
+) -> PlatformRoots needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    PlatformRoots.resolve_versioned_with_project(scope, os, bases, package_id, version, sandbox_root, .None)?
+}
+
+/// Resolves roots for a version-isolated installation, optionally rooted in a project.
+pub fn PlatformRoots.resolve_versioned_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    package_id: vaelget.core.PackageId,
+    version: str,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> PlatformRoots needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let base_roots = PlatformRoots.resolve_with_project(scope, os, bases, package_id, sandbox_root, project_root)?
+    let dir = PlatformRoots.version_dir_with_project(scope, os, bases, package_id, version, sandbox_root, project_root)?
+    let next_roots = clone_roots_map(base_roots.roots)
+    next_roots.insert(.Bin, std.path.join(dir, "bin"))
+    next_roots.insert(.App, std.path.join(dir, "app"))
+    next_roots.insert(.Data, std.path.join(dir, "data"))
+    next_roots.insert(.Config, std.path.join(dir, "config"))
+    next_roots.insert(.Cache, std.path.join(dir, "cache"))
+    next_roots.insert(.Env, std.path.join(dir, "env"))
+    if scope == .Project {
+        next_roots.insert(.Fonts, std.path.join(dir, "fonts"))
+        next_roots.insert(.Icons, std.path.join(dir, "icons"))
+        next_roots.insert(.Completions, std.path.join(dir, "completions"))
+        next_roots.insert(.Man, std.path.join(dir, "man"))
+    }
+    PlatformRoots { roots: next_roots, install_dir_val: .Some(dir) }
+}
+
+/// Resolves the XDG / platform-appropriate path for Vaelget's own `config.toml`.
+pub fn PlatformRoots.vaelget_config_path(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    PlatformRoots.vaelget_config_path_with_project(scope, os, bases, sandbox_root, .None)?
+}
+
+/// Resolves Vaelget config, optionally rooted in a project.
+pub fn PlatformRoots.vaelget_config_path_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str fails { vaelget.core.CoreError } {
+    if scope == .Project {
+        let base = if sandbox_root is .Some(root) {
+            validate_root(root, "sandbox")?
+            std.path.join(root, "project")
+        } else if project_root is .Some(proj) {
+            validate_root(proj, "project")?
+            std.path.join(proj, ".vael/vget")
+        } else {
+            fail invalid("project scope requires a project root or sandbox root")
+        }
+        return std.path.join(base, "config.toml")
+    }
+    if sandbox_root is .Some(root) {
+        validate_root(root, "sandbox")?
+        return std.path.join(std.path.join(root, scope.as_str()), "config.toml")
+    }
+    match (os, scope) {
+        (.Linux | .Any, .User) => std.path.join(bases.xdg_paths()?.config_home, "vaelget/config.toml"),
+        (.Linux | .Any, .Global) => "/etc/vaelget/config.toml",
+        (.Macos, .User) => std.path.join(required_base(bases.home)?, "Library/Application Support/vaelget/config.toml"),
+        (.Macos, .Global) => "/Library/Application Support/vaelget/config.toml",
+        (.Windows, .User) => std.path.join(required_base(first_some(bases.app_data, bases.local_app_data))?, "Vaelget/config.toml"),
+        (.Windows, .Global) => std.path.join(required_base(bases.program_data)?, "Vaelget/config.toml"),
+        (_, .Project) => fail invalid("project scope handled above"),
+    }
+}
+
+/// Resolves the XDG / platform-appropriate SQLite state database path.
+pub fn PlatformRoots.vaelget_state_db_path(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    PlatformRoots.vaelget_state_db_path_with_project(scope, os, bases, sandbox_root, .None)?
+}
+
+/// Resolves Vaelget state, optionally rooted in a project.
+pub fn PlatformRoots.vaelget_state_db_path_with_project(
+    scope: vaelget.core.InstallScope,
+    os: vaelget.core.TargetOs,
+    bases: PlatformEnvBases,
+    sandbox_root: Option<str>,
+    project_root: Option<str>,
+) -> str needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    if scope == .Project {
+        if project_root is .Some(p) {
+            validate_root(p, "project")?
+            let data_home = PlatformRoots.vael_data_home(os, bases, sandbox_root)?
+            let key = project_storage_key(p)?
+            return std.path.join(std.path.join(std.path.join(data_home, "projects"), key), "state.sqlite")
+        }
+        if sandbox_root is .Some(root) {
+            validate_root(root, "sandbox")?
+            return std.path.join(root, "vael/projects/default/state.sqlite")
+        }
+        fail invalid("project scope requires a project root or sandbox root")
+    }
+    if sandbox_root is .Some(root) {
+        validate_root(root, "sandbox")?
+        return std.path.join(std.path.join(root, scope.as_str()), "state.sqlite")
+    }
+    match (os, scope) {
+        (.Linux | .Any, .Global) => "/var/lib/vaelget/state.sqlite",
+        (.Macos, .Global) => "/Library/Application Support/vaelget/state.sqlite",
+        (.Windows, .Global) => std.path.join(required_base(bases.program_data)?, "Vaelget/state.sqlite"),
+        (.Windows, .User) => std.path.join(required_base(bases.local_app_data)?, "Vaelget/user/state.sqlite"),
+        (_, .User) => {
+            let xdg = bases.xdg_paths()?
+            let legacy = std.path.join(xdg.data_home, "vaelget/user/state.sqlite")
+            if bases.xdg_state_home.is_none() && path_is_regular_file_nofollow(legacy) {
+                legacy
+            } else {
+                std.path.join(xdg.state_home, "vaelget/state.sqlite")
+            }
+        },
+        (_, .Project) => fail invalid("project scope handled above"),
+    }
+}

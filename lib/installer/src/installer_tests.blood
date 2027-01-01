@@ -1,0 +1,909 @@
+namespace vaelget.installer;
+
+priv fn test_build_tar_bytes(files: [(str, Vec<u8>, u32)], symlinks: [(str, str)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let w = tar.Writer.new()
+    for (path, data, mode) in files {
+        let h = tar.Header {
+            path: path.clone(),
+            kind: .Regular,
+            size: data.len(),
+            mode: mode,
+        }
+        w.write_entry(h, data.view_of(), mut out) catch { _ => assert false }
+    }
+    for (path, target) in symlinks {
+        let h = tar.Header.symlink(path, target)
+        w.write_entry(h, std.bytes.of_str("").view_of(), mut out) catch { _ => assert false }
+    }
+    w.finish(mut out) catch { _ => assert false }
+    out
+}
+
+priv fn test_build_tar_raw_bytes(path: str, data: Vec<u8>, mode: u32) -> Vec<u8> {
+    let opts = tar.Options.raw()
+    let w = tar.Writer.with_options(opts)
+    let out: Vec<u8> = []
+    let h = tar.Header {
+        path: path.clone(),
+        kind: .Regular,
+        size: data.len(),
+        mode: mode,
+    }
+    w.write_entry(h, data.view_of(), mut out) catch { _ => assert false }
+    w.finish(mut out) catch { _ => assert false }
+    out
+}
+
+priv fn test_build_tar_hardlink(path: str, target: str) -> Vec<u8> {
+    let w = tar.Writer.new()
+    let out: Vec<u8> = []
+    let h = tar.Header.hardlink(path, target)
+    w.write_entry(h, std.bytes.of_str("").view_of(), mut out) catch { _ => assert false }
+    w.finish(mut out) catch { _ => assert false }
+    out
+}
+
+priv fn test_build_zip_bytes(files: [(str, Vec<u8>, u32)]) -> Vec<u8> {
+    let arch = zip.Archive.new()
+    for (path, data, mode) in files {
+        arch.put(path, data.view_of(), .Deflated) catch { _ => assert false }
+        let idx = arch.find(path) ?? 0
+        let orig = arch.entries()[idx]
+        let updated = zip.Entry {
+            path: orig.path.clone(),
+            method: orig.method,
+            crc32: orig.crc32,
+            uncompressed_size: orig.uncompressed_size,
+            raw_compressed: orig.raw_compressed.clone(),
+            version_made_by: 0x031eu16,
+            external_attrs: mode << 16,
+        }
+        arch.put_entry(move updated) catch { _ => assert false }
+    }
+    arch.to_bytes()
+}
+
+priv fn test_sandbox_roots(sandbox: str, pkg_id: str) -> vaelget.config.PlatformRoots needs { std.sys.Env } fails { vaelget.core.CoreError } {
+    let id = vaelget.core.PackageId.new(pkg_id)?
+    vaelget.config.PlatformRoots.resolve(
+        .User,
+        .Linux,
+        vaelget.config.PlatformEnvBases.default(),
+        id,
+        .Some(sandbox.clone()),
+    )?
+}
+
+priv fn test_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } {
+    match try std.path.parent(path) {
+        .Ok(parent) => {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch { _ => assert false }
+            }
+        },
+        .Err(NotFound {}) => {},
+    }
+    let vec = Vec.with_capacity<u8>(data.len())
+    vec.push_bytes(data)
+    std.sys.Fs.write(path, vec) catch { _ => assert false }
+}
+
+priv fn test_read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { assert false; return "<io-error>" },
+        std.Malformed {} => { assert false; return "<malformed>" },
+    }
+}
+
+priv fn test_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => { assert false; return false },
+    }
+}
+
+priv fn test_utf8(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed {} => { assert false; return "<malformed>" },
+    }
+}
+
+priv fn test_make_vpkg_bytes(id_str: str, version: str, bin_name: str, bin_data: [u8]) -> Vec<u8> fails { vaelget.core.CoreError } {
+    let id = vaelget.core.PackageId.new(id_str)?
+    let builder = vaelget.vpkg.VpkgBuilder.for_binary(id, version, bin_name, bin_data)?
+    let (bytes, _) = builder.build_bytes()?
+    bytes
+}
+
+// ----- 1. Safety tests -----
+
+test "safety: confined dir creation, write, copy, verify, and remove" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-safe-")?
+    let root = td.path()
+    let created: Vec<str> = []
+
+    let sub = ensure_dir_confined(root, "a/b/c", mut created) catch { _ => { assert false; return } }
+    assert sub.ends_with("a/b/c")
+    assert created.len() == 3
+
+    let payload = std.bytes.of_str("hello confined")
+    let expected_sha = vaelget.core.sha256_hex(payload.view_of())
+    let (written_path, wr) = write_file_confined(
+        root,
+        "a/b/c/data.txt",
+        payload.view_of(),
+        false,
+        false,
+        .Some(expected_sha.clone()),
+        mut created,
+    ) catch { _ => { assert false; return } }
+    assert wr.sha256 == expected_sha
+    assert wr.backup.is_none()
+
+    // Overwrite produces backup of prior bytes.
+    let payload2 = std.bytes.of_str("updated confined")
+    let (_, wr2) = write_file_confined(
+        root,
+        "a/b/c/data.txt",
+        payload2.view_of(),
+        true,
+        true,
+        .None,
+        mut created,
+    ) catch { _ => { assert false; return } }
+    assert wr2.backup is .Some(b) && b.bytes == payload
+
+    // Confined copy verifies exact bytes.
+    let (copied_path, _) = copy_file_confined(
+        root,
+        "a/b/c/data.txt",
+        root,
+        "copy/out.txt",
+        false,
+        false,
+        .Some(vaelget.core.sha256_hex(payload2.view_of())),
+        mut created,
+    ) catch { _ => { assert false; return } }
+    let read_back = test_read_text(copied_path)
+    assert read_back == "updated confined"
+
+    // Bad checksum fails closed.
+    let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    let bad_res = try write_file_confined(
+        root,
+        "a/b/c/bad.txt",
+        payload.view_of(),
+        false,
+        false,
+        .Some(bad_sha),
+        mut created,
+    )
+    assert bad_res.is_err()
+    assert !test_exists(std.path.join(root, "a/b/c/bad.txt"))
+
+    // Remove confined.
+    let removed = remove_file_confined(root, "a/b/c/data.txt") catch { e => { td.close()?; fail e } }
+    assert removed
+    assert !test_exists(written_path)
+    let removed_again = remove_file_confined(root, "a/b/c/data.txt") catch { e => { td.close()?; fail e } }
+    assert !removed_again
+
+    // Escape attempt rejected.
+    let escape_res = try verify_dest_confined(root, "/etc/passwd")
+    assert escape_res.is_err()
+    td.close()?
+    }
+}
+
+test "safety: refuses symlink root, ancestor, leaf, and source" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-sym-")?
+    let root = td.path()
+    let real_dir = std.path.join(root, "real")
+    std.sys.Fs.create_dir(real_dir) catch { _ => assert false }
+    let secret = std.path.join(root, "secret.txt")
+    test_write_file_bytes(secret, std.bytes.of_str("nope").view_of())
+
+    let dir_link = std.path.join(root, "link_dir")
+    std.sys.Fs.symlink(real_dir, dir_link) catch { _ => assert false }
+    let leaf_link = std.path.join(real_dir, "leaf_link")
+    std.sys.Fs.symlink(secret, leaf_link) catch { _ => assert false }
+
+    let created: Vec<str> = []
+    assert (try ensure_dir_confined(dir_link, "sub", mut created)).is_err()
+    assert (try ensure_dir_confined(root, "link_dir/sub", mut created)).is_err()
+    assert (try resolve_contained_file(real_dir, "leaf_link", mut created)).is_err()
+    assert (try read_source_file(real_dir, .None, "leaf_link")).is_err()
+    assert (try remove_file_confined(real_dir, "leaf_link")).is_err()
+    assert (try verify_dest_confined(root, std.path.join(dir_link, "x"))).is_err()
+    td.close()?
+    }
+}
+
+// ----- 2. Archive tests -----
+
+test "archive: extracts tar, tar.gz, tar.zst, tar.xz, and zip with strip and members" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-arch-")?
+    let root = td.path()
+
+    let files: Vec<(str, Vec<u8>, u32)> = [
+        ("pkg-1.0/bin/hello", std.bytes.of_str("#!/bin/sh\necho hi\n"), 0o755u32),
+        ("pkg-1.0/share/readme.txt", std.bytes.of_str("hello archive"), 0o644u32),
+    ]
+    let raw_tar = test_build_tar_bytes(files, [])
+    let tar_gz = std.compress.gzip.compress(raw_tar.view_of())
+    let tar_zst = std.compress.zstd.compress(raw_tar.view_of())
+    let tar_xz = xz.compress(raw_tar.view_of())
+    let raw_zip = test_build_zip_bytes(files)
+
+    let formats: Vec<(str, vaelget.manifest.ArchiveFormat, Vec<u8>)> = [
+        ("tar", .Tar, raw_tar),
+        ("tgz", .TarGz, tar_gz),
+        ("tzst", .TarZst, tar_zst),
+        ("txz", .TarXz, tar_xz),
+        ("zip", .Zip, raw_zip),
+    ]
+    for (label, fmt, data) in formats {
+        let dest = std.path.join(root, label)
+        let budget = ExtractionBudget.default()
+        let opts = ExtractOptions {
+            strip_components: 1,
+            members: ["bin/hello"],
+            overwrite: true,
+        }
+        extract_archive_bytes_to_dir(data.view_of(), fmt, dest, opts, mut budget) catch {
+            e => { assert false; return },
+        }
+        let hello = test_read_text(std.path.join(dest, "bin/hello"))
+        assert hello == "#!/bin/sh\necho hi\n"
+        assert !test_exists(std.path.join(dest, "share/readme.txt"))
+    }
+    td.close()?
+    }
+}
+
+test "archive: rejects traversal, symlink, hardlink, collision, and bomb ratio" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-badarch-")?
+    let dest = std.path.join(td.path(), "out")
+
+    // Traversal in tar
+    let traversal_tar = test_build_tar_raw_bytes("../evil", std.bytes.of_str("x"), 0o644u32)
+    let budget = ExtractionBudget.default()
+    assert (try extract_archive_bytes_to_dir(traversal_tar.view_of(), .Tar, dest, ExtractOptions.default(), mut budget)).is_err()
+
+    // Symlink rejected when allow_relative_symlinks = false
+    let sym_tar = test_build_tar_bytes(
+        [("a.txt", std.bytes.of_str("ok"), 0o644u32)],
+        [("link.txt", "a.txt")],
+    )
+    let b2 = ExtractionBudget.default()
+    assert (try extract_archive_bytes_to_dir(sym_tar.view_of(), .Tar, dest, ExtractOptions.default(), mut b2)).is_err()
+
+    // Hardlink always rejected
+    let hl_tar = test_build_tar_hardlink("hl", "target")
+    let b3 = ExtractionBudget.default()
+    assert (try extract_archive_bytes_to_dir(hl_tar.view_of(), .Tar, dest, ExtractOptions.default(), mut b3)).is_err()
+
+    // Entry-count limit enforced
+    let multi_tar = test_build_tar_bytes(
+        [
+            ("one.txt", std.bytes.of_str("1"), 0o644u32),
+            ("two.txt", std.bytes.of_str("2"), 0o644u32),
+        ],
+        [],
+    )
+    let tiny_entries = ExtractionBudget { remaining_bytes: 1_000_000, remaining_entries: 1 }
+    assert (try extract_archive_bytes_to_dir(multi_tar.view_of(), .Tar, dest, ExtractOptions.default(), mut tiny_entries)).is_err()
+
+    // Total byte limit enforced
+    let tiny_bytes = ExtractionBudget { remaining_bytes: 1, remaining_entries: 100 }
+    assert (try extract_archive_bytes_to_dir(multi_tar.view_of(), .Tar, dest, ExtractOptions.default(), mut tiny_bytes)).is_err()
+
+    // Bomb expansion ratio guard enforced (zero-filled payload compresses heavily)
+    let zeros = Vec.filled<u8>(65_536, 0u8)
+    let bomb_tar = test_build_tar_bytes([("big.bin", zeros, 0o644u32)], [])
+    let bomb_gz = std.compress.gzip.compress(bomb_tar.view_of())
+    let bomb_opts = ExtractOptions {
+        ratio_floor_bytes: 1024,
+        max_expansion_ratio: 10,
+        overwrite: true,
+    }
+    let b4 = ExtractionBudget.default()
+    assert (try extract_archive_bytes_to_dir(bomb_gz.view_of(), .TarGz, dest, bomb_opts, mut b4)).is_err()
+
+    // Symlink target validation rejects absolute and escaping targets
+    assert (try validate_and_resolve_symlink_target("bin/link", "/etc/passwd")).is_err()
+    assert (try validate_and_resolve_symlink_target("bin/link", "../../escape")).is_err()
+    assert (try validate_and_resolve_symlink_target("bin/link", "../app/real")) == .Ok("app/real")
+    td.close()?
+    }
+}
+
+// ----- 3. Download tests -----
+
+test "download: enforces https, credentials, host allowlist, and file:// checksum" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let empty_hosts: Vec<str> = []
+    assert (try validate_https_host("http://example.com/a.tar.gz", empty_hosts.view_of())).is_err()
+    assert (try validate_https_host("https://user:pass@example.com/a.tar.gz", empty_hosts.view_of())).is_err()
+    assert (try validate_https_host("https://example.com/a.tar.gz", empty_hosts.view_of())).is_ok()
+
+    let allowed: Vec<str> = ["github.com"]
+    assert (try validate_https_host("https://github.com/a/b", allowed.view_of())).is_ok()
+    assert (try validate_https_host("https://objects.github.com/a/b", allowed.view_of())).is_ok()
+    assert (try validate_https_host("https://evil.example.com/a/b", allowed.view_of())).is_err()
+    assert (try validate_https_host("https://notgithub.com/a/b", allowed.view_of())).is_err()
+
+    let td = std.r#test.TempDir.with_prefix("vael-dl-")?
+    let root = td.path()
+
+    let files: Vec<(str, Vec<u8>, u32)> = [
+        ("bin/tool", std.bytes.of_str("tool-bytes"), 0o755u32),
+    ]
+    let tgz = std.compress.gzip.compress(test_build_tar_bytes(files, []).view_of())
+    let archive_path = std.path.join(root, "tool.tar.gz")
+    test_write_file_bytes(archive_path, tgz.view_of())
+    let good_sha = vaelget.core.sha256_hex(tgz.view_of())
+    let good_b3 = vaelget.core.blake3_hex(tgz.view_of())
+
+    // Disabled file:// rejected.
+    let src_good = vaelget.manifest.ExternalSource {
+        os: .Linux,
+        arch: .X86_64,
+        url: .Some("file://$archive_path"),
+        sha256: good_sha.clone(),
+        blake3: .Some(good_b3),
+        format: .TarGz,
+        verify_bin: .Some("bin/tool"),
+    }
+    let stage1 = std.path.join(root, "stage1")
+    assert (try fetch_and_extract_external(src_good, stage1, false)).is_err()
+
+    // Mismatched SHA-256 rejected BEFORE extraction.
+    let src_bad = vaelget.manifest.ExternalSource {
+        os: .Linux,
+        arch: .X86_64,
+        url: .Some("file://$archive_path"),
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        format: .TarGz,
+    }
+    let stage_bad = std.path.join(root, "stage_bad")
+    assert (try fetch_and_extract_external(src_bad, stage_bad, true)).is_err()
+    assert !test_exists(std.path.join(stage_bad, "bin/tool"))
+
+    // Matching SHA-256 + BLAKE3 succeeds.
+    let verified_sha = fetch_and_extract_external(src_good, stage1, true) catch { e => { td.close()?; fail e } }
+    assert verified_sha == good_sha
+    assert test_read_text(std.path.join(stage1, "bin/tool")) == "tool-bytes"
+
+    // Redirect to disallowed host rejected via Client.Stub.
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let stub_headers = http.ClientHeaders.new()
+        stub_headers.set("Location", "https://evil.example.com/drop") catch { _ => assert false }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            http.StubMatch.Exact { path: "/org/repo/file" },
+            302u16,
+            move stub_headers,
+            [],
+        ))
+        let res = try download_to_bytes_with_client(
+            "https://github.com/org/repo/file",
+            false,
+            allowed.view_of(),
+            1_048_576,
+        )
+        assert res.is_err()
+    }
+    td.close()?
+    }
+}
+
+// ----- 4. Permissions tests -----
+
+test "permissions: preset mapping, apply/restore, unowned and shared root rejection" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    assert preset_to_unix_mode(.Private, true) == 0o700u32
+    assert preset_to_unix_mode(.Private, false) == 0o600u32
+    assert preset_to_unix_mode(.ReadOnly, true) == 0o555u32
+    assert preset_to_unix_mode(.ReadOnly, false) == 0o444u32
+    assert preset_to_unix_mode(.PrivateReadOnly, true) == 0o500u32
+    assert preset_to_unix_mode(.PrivateReadOnly, false) == 0o400u32
+    assert preset_to_unix_mode(.Standard, true) == 0o755u32
+    assert preset_to_unix_mode(.Standard, false) == 0o644u32
+
+    let td = std.r#test.TempDir.with_prefix("vael-perm-")?
+    let app_dir = std.path.join(td.path(), "app")
+    let cfg_file = std.path.join(app_dir, "secret.conf")
+    test_write_file_bytes(cfg_file, std.bytes.of_str("token=abc").view_of())
+
+    let owned: Set<str> = Set.new()
+    // Unowned rejected.
+    let unowned_req = PermissionRequest {
+        root: .App,
+        root_dir: app_dir.clone(),
+        rel_path: "secret.conf",
+        preset: .Some(.Private),
+        unix_mode: .None,
+        windows_acl: .None,
+        recursive: false,
+    }
+    assert (try apply_permissions(unowned_req, owned)).is_err()
+
+    // Shared root rejected.
+    let _ = owned.insert(cfg_file.clone())
+    let shared_req = PermissionRequest {
+        root: .Bin,
+        root_dir: app_dir.clone(),
+        rel_path: "secret.conf",
+        preset: .Some(.Private),
+        unix_mode: .None,
+        windows_acl: .None,
+        recursive: false,
+    }
+    assert (try apply_permissions(shared_req, owned)).is_err()
+
+    // Owned package-private file succeeds and restores cleanly.
+    let snaps = apply_permissions(unowned_req, owned) catch { _ => { assert false; return } }
+    assert snaps.len() == 1
+    let st_after = std.sys.Fs.lstat(cfg_file) catch { _ => { assert false; return } }
+    if st_after.mode != 0u16 {
+        assert (st_after.mode.to_u32() & 0o777u32) == 0o600u32
+    }
+    restore_permission_snapshot(snaps[0]) catch { _ => assert false }
+
+    // Windows ACL validation rejects empty grants and protected Users-only grants.
+    let empty_acl = vaelget.manifest.WindowsAclSpec { protected: false, grants: [] }
+    assert (try validate_windows_acl(empty_acl)).is_err()
+    let users_only = vaelget.manifest.WindowsAclSpec {
+        protected: true,
+        grants: [vaelget.manifest.WindowsAclGrant { principal: .Users, access: .Read }],
+    }
+    assert (try validate_windows_acl(users_only)).is_err()
+    let valid_acl = vaelget.manifest.WindowsAclSpec {
+        protected: true,
+        grants: [vaelget.manifest.WindowsAclGrant { principal: .CurrentUser, access: .FullControl }],
+    }
+    assert (try validate_windows_acl(valid_acl)).is_ok()
+    td.close()?
+    }
+}
+
+// ----- 5. Desktop, XDG, Service, Registry, ProcessKill, UserPath, DSC tests -----
+
+test "desktop, service, registry, process_kill, user_path, xdg, and dsc under sandbox" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-int-")?
+    let sandbox = td.path()
+    let roots = test_sandbox_roots(sandbox, "acme/demo") catch { _ => { assert false; return } }
+
+    // Desktop rendering across Linux, macOS, Windows.
+    let linux_entry = LauncherEntry {
+        os: .Linux,
+        package_id: "p4-acme-demo",
+        name: "My App",
+        exec: "bin:myapp",
+        icon: .Some("myapp"),
+        comment: .Some("Demo app"),
+        categories: ["Utility"],
+        terminal: false,
+        mime_types: ["application/x-demo"],
+    }
+    let linux_files = render_launcher_files_with_exec(linux_entry, "/opt/My App/bin/myapp", true)
+    assert linux_files.len() == 1
+    assert linux_files[0].executable
+    let desktop_txt = test_utf8(linux_files[0].bytes.view_of())
+    assert desktop_txt.contains("Exec=\"/opt/My App/bin/myapp\"")
+    assert desktop_txt.contains("Categories=Utility;")
+
+    let mac_files = render_launcher_files_with_exec(
+        LauncherEntry { os: .Macos, package_id: "p4-acme-demo", name: "My App", exec: "bin:myapp" },
+        "/Applications/My App",
+        false,
+    )
+    assert mac_files.len() == 2
+    assert mac_files[0].rel_path.ends_with("Info.plist")
+
+    let ext_xml = render_file_extension_with_scope(
+        FileExtensionEntry {
+            os: .Linux,
+            package_id: "p4-acme-demo",
+            extension: ".demo",
+            mime_type: "application/x-demo",
+            app_name: "My App",
+            exec: "bin:myapp",
+        },
+        .User,
+        "/usr/local/bin/myapp",
+    )
+    assert ext_xml.0 == "p4-acme-demo-demo.xml"
+    assert test_utf8(ext_xml.1.view_of()).contains("<glob pattern=\"*.demo\"/>")
+
+    // XDG hooks are strictly skipped in sandbox mode.
+    assert !refresh_desktop_database(roots.get(.Menu), .Linux, true, true)
+    assert !refresh_mime_database(roots.get(.Mime), .Linux, true, true)
+    assert !register_xdg_mime_default("demo.desktop", "application/x-demo", .Linux, true, true)
+    assert !mark_desktop_shortcut_trusted("/tmp/demo.desktop", .Linux, true, true)
+    assert !refresh_icon_cache(roots.get(.Icons), .Linux, true, true)
+    assert !refresh_font_cache(roots.get(.Fonts), .Linux, true, true)
+
+    // Service + timer rendering in sandbox (never invokes systemctl).
+    let env_map: std.OrderedMap<str, str> = std.OrderedMap.new()
+    env_map.insert("DEMO_MODE", "1")
+    let svc_spec = vaelget.manifest.ServiceSpec {
+        name: "worker",
+        description: "Demo worker",
+        exec: "bin:myapp",
+        args: ["--daemon"],
+        working_dir: .Some(.Data),
+        enable: true,
+        start_now: true,
+        os: .None,
+        arch: .None,
+        env: env_map,
+        trigger: .Interval { seconds: 300 },
+    }
+    let created: Vec<str> = []
+    let rendered_svc = install_service(
+        ServiceInstallRequest {
+            package_id: "p4-acme-demo",
+            spec: svc_spec.clone(),
+            target_os: .Linux,
+            scope: .User,
+            mode: .ScheduledTask,
+            roots: roots.clone(),
+            sandboxed: true,
+            force_overwrite: false,
+        },
+        mut created,
+    ) catch { _ => { assert false; return } }
+    assert rendered_svc.files.len() == 2
+    assert !rendered_svc.unit_record.activated
+    assert rendered_svc.unit_record.timer_unit_id.is_some()
+    let unit_txt = test_read_text(rendered_svc.files[0].abs_path)
+    assert unit_txt.contains("Environment=\"DEMO_MODE=1\"")
+    let timer_txt = test_read_text(rendered_svc.files[1].abs_path)
+    assert timer_txt.contains("OnUnitActiveSec=300s")
+
+    let plist_txt = render_launchd_plist("org.vaelget.demo", svc_spec, "/bin/myapp", .Some("/var/demo"), "/tmp/log")
+    assert plist_txt.contains("<key>StartInterval</key>")
+    let task_xml = render_windows_task_xml(svc_spec, "C:\\demo\\myapp.exe", .None, .User)
+    assert task_xml.contains("<Interval>PT5M</Interval>")
+
+    // Registry sandbox apply, overwrite, revert value, and revert empty key.
+    let reg_dir = roots.get(.Registry)
+    let w1 = apply_registry_value(
+        .Hkcu,
+        "Software\\Acme\\Demo",
+        "Version",
+        .String { value: "1.0.0" },
+        false,
+        reg_dir,
+        false,
+    ) catch { _ => { assert false; return } }
+    assert w1.created_keys.len() == 3
+    assert !w1.value_record.existed
+    // Without overwrite, fails.
+    assert (try apply_registry_value(.Hkcu, "Software\\Acme\\Demo", "Version", .String { value: "2.0.0" }, false, reg_dir, false)).is_err()
+    // With overwrite, records prior value and restores it.
+    let w2 = apply_registry_value(
+        .Hkcu,
+        "Software\\Acme\\Demo",
+        "Version",
+        .String { value: "2.0.0" },
+        true,
+        reg_dir,
+        false,
+    ) catch { _ => { assert false; return } }
+    assert w2.value_record.existed
+    revert_registry_value(w2.value_record) catch { _ => assert false }
+    revert_registry_value(w1.value_record) catch { _ => assert false }
+    let i = w1.created_keys.len()
+    while i > 0 {
+        i -= 1
+        revert_registry_key(w1.created_keys[i]) catch { _ => assert false }
+    }
+
+    // Critical OS process names refused.
+    assert is_critical_process_name("init")
+    assert is_critical_process_name("systemd")
+    assert is_critical_process_name("lsass.exe")
+    assert !is_critical_process_name("my-demo-app")
+    assert (try kill_matching_processes("systemd", 100, false, .Linux, true)).is_err()
+    assert (try kill_matching_processes("lsass.exe", 100, false, .Windows, true)).is_err()
+    let pk = kill_matching_processes("my-demo-app", 100, false, .Linux, true) catch { _ => { assert false; return } }
+    assert !pk.executed
+
+    // Windows tasklist parser excludes self & PID 1.
+    let csv = "\"mytool.exe\",\"4242\",\"Console\",\"1\",\"12K\"\r\n\"MyTool.EXE\",\"999\",\"Console\",\"1\",\"8K\"\r\n\"mytool.exe\",\"1\",\"Services\",\"0\",\"1K\"\r\n"
+    assert parse_windows_tasklist_pids(csv, "mytool.exe", 999) == [4242u32]
+
+    // User PATH helpers.
+    let merged = merge_windows_path_entry_with_env("C:\\Windows", "C:\\Tools\\bin", |_| .None) catch { e => { td.close()?; fail e } }
+    assert merged == .Some("C:\\Windows;C:\\Tools\\bin")
+    let dup = merge_windows_path_entry_with_env("%LOCALAPPDATA%\\Programs\\bin", "C:\\Users\\A\\AppData\\Local\\Programs\\bin", |k| {
+        if k == "LOCALAPPDATA" { .Some("C:\\Users\\A\\AppData\\Local") } else { .None }
+    }) catch { e => { td.close()?; fail e } }
+    assert dup.is_none()
+    assert should_skip_modify_path(|k| if k == "VAELGET_NO_MODIFY_PATH" { .Some("true") } else { .None })
+    assert strip_dir_from_path("/usr/bin:/tmp/demo:/usr/local/bin", "/tmp/demo") == "/usr/bin:/usr/local/bin"
+
+    // DSC sandbox resume registration and quoting.
+    assert detect_boot_id(true).is_none()
+    let dsc_dir = std.path.join(sandbox, "dsc")
+    let token = register_resume("run-42", ["vget", "apply", "--resume"], .User, true, .Some(dsc_dir.clone())) catch { e => { td.close()?; fail e } }
+    assert token == .Some("sandbox:run-42")
+    assert (try std.sys.Fs.exists(std.path.join(dsc_dir, "resume-run-42.json"))) == .Ok(true)
+    unregister_resume("run-42", .User, true, .Some(dsc_dir.clone())) catch { _ => assert false }
+    assert (try std.sys.Fs.exists(std.path.join(dsc_dir, "resume-run-42.json"))) == .Ok(false)
+    assert (try quote_systemd_argument("a b\\\"%$")) == .Ok("\"a b\\\\\\\"%%$$\"")
+    assert (try quote_windows_argument("a b\\\"%$\\")) == .Ok("\"a b\\\\\\\"%$\\\\\"")
+    assert (try quote_systemd_argument("bad\narg")).is_err()
+    td.close()?
+    }
+}
+
+// ----- 6. Transactional pipeline, rollback, verify, uninstall (MemoryJournal & StateStore) -----
+
+test "pipeline: install_vpkg, verify detects tampering/missing, uninstall cleans up (MemoryJournal + StateStore)" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-pipe-")?
+    let sandbox = td.path()
+    let roots = test_sandbox_roots(sandbox, "acme/hello") catch { _ => { assert false; return } }
+    let id = vaelget.core.PackageId.new("acme/hello") catch { _ => { assert false; return } }
+
+    let vpkg_bytes = test_make_vpkg_bytes("acme/hello", "1.0.0", "hello", std.bytes.of_str("#!/bin/sh\necho v1\n").view_of()) catch { _ => { assert false; return } }
+    let vpkg_path = std.path.join(sandbox, "hello.vpkg")
+    test_write_file_bytes(vpkg_path, vpkg_bytes.view_of())
+
+    let opts = PrepareOptions.default()
+    opts.target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None) catch { _ => { assert false; return } }
+
+    // MemoryJournal round-trip.
+    let journal = vaelget.core.MemoryJournal.new()
+    let outcome = install_vpkg(vpkg_path, roots, mut journal, opts, false, true) catch { _ => { assert false; return } }
+    assert outcome.package_id == "acme/hello"
+    assert outcome.version == "1.0.0"
+
+    let bin_path = std.path.join(roots.get(.Bin), "hello")
+    assert (try std.sys.Fs.exists(bin_path)) == .Ok(true)
+
+    let report_ok = verify_installed_package(id, .User, journal) catch { _ => { assert false; return } }
+    assert report_ok.is_ok()
+    assert report_ok.checked_files == 1
+
+    // Tamper file -> verify reports ChecksumMismatch.
+    test_write_file_bytes(bin_path, std.bytes.of_str("TAMPERED").view_of())
+    let report_tampered = verify_installed_package(id, .User, journal) catch { _ => { assert false; return } }
+    assert !report_tampered.is_ok()
+    assert report_tampered.mismatched.len() == 1
+
+    // Delete file -> verify reports Missing.
+    std.sys.Fs.remove(bin_path) catch { _ => assert false }
+    let report_missing = verify_installed_package(id, .User, journal) catch { _ => { assert false; return } }
+    assert !report_missing.is_ok()
+    assert report_missing.missing.len() == 1
+
+    // Uninstall removes package record.
+    let uninst = uninstall_package(id, .User, mut journal) catch { _ => { assert false; return } }
+    assert uninst.package_id == "acme/hello"
+    assert journal.get_installed(id, .User).is_none()
+
+    // StateStore (linear struct) round-trip.
+    let store = vaelget.state.StateStore.open_in_memory() catch { _ => { assert false; return } }
+    let s_out = install_vpkg_with_store(vpkg_path, roots, mut store, opts, false, true) catch {
+        _ => {
+            store.close()
+            assert false
+            return
+        },
+    }
+    assert s_out.version == "1.0.0"
+    let s_verify = verify_installed_package_with_store(id, .User, mut store) catch {
+        _ => {
+            store.close()
+            assert false
+            return
+        },
+    }
+    assert s_verify.is_ok()
+    let s_uninst = uninstall_package_with_store(id, .User, mut store) catch {
+        _ => {
+            store.close()
+            assert false
+            return
+        },
+    }
+    assert s_uninst.removed_artifacts >= 1
+    assert !test_exists(bin_path)
+    store.close()
+    td.close()?
+    }
+}
+
+test "pipeline: rollback restores overwritten backup and deletes newly created files on failure" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-rb-")?
+    let sandbox = td.path()
+    let roots = test_sandbox_roots(sandbox, "acme/rb") catch { _ => { assert false; return } }
+    let id = vaelget.core.PackageId.new("acme/rb") catch { _ => { assert false; return } }
+
+    let cfg_path = std.path.join(roots.get(.Config), "existing.conf")
+    test_write_file_bytes(cfg_path, std.bytes.of_str("original-value").view_of())
+
+    let staging = std.path.join(sandbox, "stage")
+    std.sys.Fs.create_dir(staging) catch { _ => assert false }
+
+    let plan = vaelget.manifest.InstallPlan {
+        package_id: id.clone(),
+        version: "1.0.0",
+        target: vaelget.core.TargetTriple.new(.Linux, .X86_64, .None) catch { _ => { assert false; return } },
+        scope: .User,
+        demands: vaelget.manifest.ManifestDemands.empty(),
+        actions: [
+            .WriteFile { root: .Config, dest: "existing.conf", content: "new-value", executable: false, overwrite: true },
+            .WriteFile { root: .Data, dest: "nested/created.txt", content: "temp", executable: false, overwrite: false },
+            // Deliberately fail on missing source file to trigger rollback.
+            .CopyFile { src: "does-not-exist.bin", root: .Data, dest: "never.bin", executable: false, overwrite: false },
+        ],
+    }
+
+    let opts = InstallOptions.default()
+    opts.target_os = .Linux
+    opts.force_overwrite = true
+    opts.sandboxed = true
+
+    let journal = vaelget.core.MemoryJournal.new()
+    let res = try execute_plan(plan, staging, roots, mut journal, opts)
+    assert res.is_err()
+    assert journal.get_installed(id, .User).is_none()
+    // Original file content MUST be restored.
+    assert test_read_text(cfg_path) == "original-value"
+    // Newly created file MUST be removed.
+    assert !test_exists(std.path.join(roots.get(.Data), "nested/created.txt"))
+    td.close()?
+    }
+}
+
+test "pipeline: install_manifest and install_external with desktop, env, and service in sandbox" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-ext-")?
+    let sandbox = td.path()
+    let roots = test_sandbox_roots(sandbox, "acme/suite") catch { _ => { assert false; return } }
+
+    // Manifest file install with desktop shortcut, env var, and service.
+    let pkg_dir = std.path.join(sandbox, "pkg")
+    test_write_file_bytes(std.path.join(pkg_dir, "bin/suite"), std.bytes.of_str("#!/bin/sh\necho ok\n").view_of())
+    let toml = "schema_version = 1\n\n[package]\nid = \"acme/suite\"\nname = \"Suite\"\nversion = \"1.0.0\"\nkind = \"package\"\n\n[demands]\nenv = true\ndesktop_shortcuts = true\nservices = true\n\n[install]\nbin = \"bin/suite\"\n\n[[install.desktop_icons]]\nname = \"Suite\"\nexec = \"bin:suite\"\n\n[[install.env]]\nkey = \"SUITE_HOME\"\nroot = \"data\"\n\n[[install.services]]\nname = \"agent\"\ndescription = \"Suite agent\"\nexec = \"bin:suite\"\ntrigger = { kind = \"always\", keep_alive = true }\n"
+    let manifest_path = std.path.join(pkg_dir, "vpkg.toml")
+    test_write_file_bytes(manifest_path, std.bytes.of_str(toml).view_of())
+
+    let opts = PrepareOptions.default()
+    opts.target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None) catch { _ => { assert false; return } }
+
+    let journal = vaelget.core.MemoryJournal.new()
+    let out = install_manifest(manifest_path, roots, mut journal, opts, false, true) catch { _ => { assert false; return } }
+    assert out.package_id == "acme/suite"
+    let id = vaelget.core.PackageId.new("acme/suite") catch { _ => { assert false; return } }
+    assert (verify_installed_package(id, .User, journal) catch { _ => { assert false; return } }).is_ok()
+    assert (try std.sys.Fs.exists(std.path.join(roots.get(.Desktop), "p4-acme-suite-suite.desktop"))) == .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(roots.get(.Env), "vaelget-p4-acme-suite.json"))) == .Ok(true)
+    assert (try std.sys.Fs.exists(std.path.join(roots.get(.Services), "vaelget-p4-acme-suite-agent.service"))) == .Ok(true)
+
+    // Clean uninstall removes all generated artifacts.
+    let _ = uninstall_package(id, .User, mut journal) catch { _ => { assert false; return } }
+    assert !test_exists(std.path.join(roots.get(.Desktop), "p4-acme-suite-suite.desktop"))
+    assert !test_exists(std.path.join(roots.get(.Services), "vaelget-p4-acme-suite-agent.service"))
+
+    // External manifest install via file:// tar.gz.
+    let ext_tgz = std.compress.gzip.compress(
+        test_build_tar_bytes([("bin/exttool", std.bytes.of_str("#!/bin/sh\necho ext\n"), 0o755u32)], []).view_of(),
+    )
+    let ext_path = std.path.join(sandbox, "exttool.tar.gz")
+    test_write_file_bytes(ext_path, ext_tgz.view_of())
+    let ext_sha = vaelget.core.sha256_hex(ext_tgz.view_of())
+    let ext_manifest = vaelget.manifest.VaelManifest {
+        schema_version: 1,
+        package: vaelget.manifest.PackageMetadata {
+            id: vaelget.core.PackageId.new("acme/exttool") catch { _ => { assert false; return } },
+            name: "ExtTool",
+            version: "2.0.0",
+            kind: .External,
+        },
+        sources: [vaelget.manifest.ExternalSource {
+            os: .Linux,
+            arch: .X86_64,
+            url: .Some("file://$ext_path"),
+            sha256: ext_sha,
+            format: .TarGz,
+            verify_bin: .Some("bin/exttool"),
+        }],
+        install: vaelget.manifest.InstallSpec {
+            bin: .Some(.Path { src: "bin/exttool" }),
+        },
+    }
+    let ext_opts = PrepareOptions.default()
+    ext_opts.target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None) catch { _ => { assert false; return } }
+    ext_opts.allow_file_urls = true
+    let ext_out = install_external(ext_manifest, roots, mut journal, ext_opts, false, true) catch { _ => { assert false; return } }
+    assert ext_out.version == "2.0.0"
+    assert (try std.sys.Fs.exists(std.path.join(roots.get(.Bin), "exttool"))) == .Ok(true)
+    td.close()?
+    }
+}
+
+// ----- 7. Side-by-side multi-version tests -----
+
+test "side_by_side: multi-version install, active shim switching, deactivate, and auto-fallback uninstall" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+    let td = std.r#test.TempDir.with_prefix("vael-sbs-")?
+    let sandbox = td.path()
+    let bases = vaelget.config.PlatformEnvBases.default()
+    let id = vaelget.core.PackageId.new("acme/tool") catch { _ => { assert false; return } }
+
+    let bin_v1 = std.path.join(sandbox, "src-v1/tool")
+    let bin_v2 = std.path.join(sandbox, "src-v2/tool")
+    test_write_file_bytes(bin_v1, std.bytes.of_str("#!/bin/sh\necho 1.0.0\n").view_of())
+    test_write_file_bytes(bin_v2, std.bytes.of_str("#!/bin/sh\necho 2.0.0\n").view_of())
+
+    let opts = PrepareOptions.default()
+    opts.target = vaelget.core.TargetTriple.new(.Linux, .X86_64, .None) catch { _ => { assert false; return } }
+
+    let journal = vaelget.core.MemoryJournal.new()
+    let r1 = install_binary_side_by_side(
+        BinaryInstall { path: bin_v1, id: id.clone(), version: "1.0.0" },
+        bases,
+        .Some(sandbox.clone()),
+        mut journal,
+        opts,
+        true,
+        false,
+    ) catch { _ => { assert false; return } }
+    assert r1.version.active
+
+    let shim_dir = vaelget.config.PlatformRoots.shims_dir_with_project(.User, .Linux, bases, .Some(sandbox.clone()), .None) catch { _ => { assert false; return } }
+    let shim_path = std.path.join(shim_dir, "tool")
+    let shim1 = test_read_text(shim_path)
+    assert shim1.contains("1.0.0")
+
+    // Install v2 without activating; v1 remains active.
+    let r2 = install_binary_side_by_side(
+        BinaryInstall { path: bin_v2, id: id.clone(), version: "2.0.0" },
+        bases,
+        .Some(sandbox.clone()),
+        mut journal,
+        opts,
+        false,
+        false,
+    ) catch { _ => { assert false; return } }
+    assert !r2.version.active
+    assert test_read_text(shim_path).contains("1.0.0")
+
+    // Switch active shim to v2.
+    let v2_active = activate_version(id, "2.0.0", .User, .Linux, bases, .Some(sandbox.clone()), mut journal) catch { _ => { assert false; return } }
+    assert v2_active.active
+    assert test_read_text(shim_path).contains("2.0.0")
+
+    // Deactivate removes shim without removing installed slot.
+    let deact = deactivate_version(id, .User, .Linux, bases, .Some(sandbox.clone()), mut journal) catch { e => { td.close()?; fail e } }
+    assert deact == .Some("2.0.0")
+    assert !test_exists(shim_path)
+    assert journal.get_version(id, "2.0.0", .User).is_some()
+
+    // Re-activate v2 and uninstall it -> auto-switches back to v1!
+    let _ = activate_version(id, "2.0.0", .User, .Linux, bases, .Some(sandbox.clone()), mut journal) catch { _ => { assert false; return } }
+    let _ = uninstall_version(id, "2.0.0", .User, .Linux, bases, .Some(sandbox.clone()), mut journal) catch { _ => { assert false; return } }
+    assert test_read_text(shim_path).contains("1.0.0")
+    let v1_after = journal.get_version(id, "1.0.0", .User)
+    assert v1_after is .Some(v) && v.active
+
+    // Uninstall remaining v1 -> shim removed cleanly.
+    let _ = uninstall_version(id, "1.0.0", .User, .Linux, bases, .Some(sandbox.clone()), mut journal) catch { _ => { assert false; return } }
+    assert !test_exists(shim_path)
+    assert journal.list_versions(.Some(id), .Some(.User)).is_empty()
+    td.close()?
+    }
+}
