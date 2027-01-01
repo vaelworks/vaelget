@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Unified Linux cross-compiler for Blood v0.0.28 binaries (`vget` and `vpm`),
-# including C11 FFI shims and pinned static Ffi.archives (e.g. `tls.awslc`).
+# Unified Linux cross-compiler for Blood v0.0.29 binaries (`vget` and `vpm`),
+# including per-source C11 FFI shims and pinned static Ffi.archives (e.g. `tls.awslc`).
 #
 # Supports all 8 release targets from a single Linux (x86_64) build host:
 #   linux-amd64-glibc  -> x86_64-unknown-linux-gnu    (zig cc -target x86_64-linux-gnu.2.28 -pie -s)
@@ -35,7 +35,7 @@ case "$SLUG" in
     TRIPLE="x86_64-unknown-linux-gnu"
     OS_KIND="linux"
     ZIG_TARGET="x86_64-linux-gnu.${GLIBC_FLOOR}"
-    ARCHIVE_TARGET="linux-x86_64"
+    ARCHIVE_TARGET="linux-x64"
     EXPECT_FILE="ELF 64-bit LSB pie executable, x86-64"
     ;;
   linux-arm64|linux-arm64-gnu|linux-arm64-glibc)
@@ -62,7 +62,7 @@ case "$SLUG" in
     OS_KIND="macos"
     CLANG_MACOS_TARGET="x86_64-apple-macosx${MACOS_MIN_VERSION}"
     ZIG_TARGET="x86_64-macos.${MACOS_MIN_VERSION}"
-    ARCHIVE_TARGET="macos-x86_64"
+    ARCHIVE_TARGET="macos-x64"
     EXPECT_FILE="Mach-O 64-bit x86_64 executable"
     ;;
   darwin-arm64|macos-arm64)
@@ -77,7 +77,7 @@ case "$SLUG" in
     TRIPLE="x86_64-pc-windows-msvc"
     OS_KIND="windows"
     XWIN_ARCH="x86_64"
-    ARCHIVE_TARGET="windows-x86_64"
+    ARCHIVE_TARGET="windows-x64"
     EXPECT_MACHINE="0x8664"
     ;;
   windows-arm64)
@@ -99,6 +99,22 @@ if [ "$OS_KIND" = "windows" ]; then
   fi
 fi
 
+REPO_ROOT="$(cd -- "$(dirname -- "$0")/.." >/dev/null 2>&1 && pwd)"
+
+# macOS cross-compile from Linux: zig ships no Security/CoreFoundation
+# headers or stubs, so use eng/darwin-sdk unless a real SDK is provided.
+DARWIN_INC_FLAGS=()
+DARWIN_LINK_FLAGS=()
+if [ "$OS_KIND" = "macos" ]; then
+  if [ -n "${MACOS_SDK_DIR:-}" ]; then
+    DARWIN_INC_FLAGS+=("-isystem" "$MACOS_SDK_DIR/usr/include")
+    DARWIN_LINK_FLAGS+=("-F$MACOS_SDK_DIR/System/Library/Frameworks" -framework Security -framework CoreFoundation)
+  else
+    DARWIN_INC_FLAGS+=("-I$REPO_ROOT/eng/darwin-sdk/include")
+    DARWIN_LINK_FLAGS+=("-L$REPO_ROOT/eng/darwin-sdk/lib" -lSecurity -lCoreFoundation)
+  fi
+fi
+
 TMPDIR_WORK="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
 mkdir -p "$(dirname "$OUT")" "$TMPDIR_WORK/obj"
@@ -112,27 +128,32 @@ if [ ! -f "$MANIFEST" ]; then
   exit 1
 fi
 
-# Collect optional C11 FFI sources and pinned static Ffi.archives (e.g. tls.awslc).
-NATIVE_SRCS=()
-NATIVE_CFLAGS=()
+CFLAGS_RAW="$(sed -n 's/^cflags: //p' "$MANIFEST" | head -n 1)"
+read -r -a MANIFEST_CFLAGS <<< "$CFLAGS_RAW"
+
+NATIVE_INCS=()
+while IFS= read -r inc_line; do
+  [ -n "$inc_line" ] && NATIVE_INCS+=("$inc_line")
+done <<< "$(sed -n 's/^native-inc: //p' "$MANIFEST" || true)"
+NATIVE_LIBS=()
+while IFS= read -r lib_line; do
+  [ -n "$lib_line" ] && NATIVE_LIBS+=("$lib_line")
+done <<< "$(sed -n 's/^native-lib: //p' "$MANIFEST" || true)"
+
+INC_FLAGS=()
+for inc in "${NATIVE_INCS[@]:-}"; do
+  [ -n "$inc" ] && INC_FLAGS+=("-I$inc")
+done
+
+# Collect optional C11 FFI sources (each with its own preceding `native-cflags:`)
+# and pinned static Ffi.archives (e.g. `tls.awslc`).
+NATIVE_OBJS=()
 NATIVE_ARCHIVE_FILES=()
 if grep -q '^native-src:' "$MANIFEST"; then
   if [ -z "$ARCHIVE_TARGET" ]; then
     echo "ERROR: MANIFEST.txt contains native-src FFI entries, but target '$SLUG' has no published Ffi.archives" >&2
     exit 1
   fi
-  while IFS= read -r rel_src; do
-    [ -n "$rel_src" ] && NATIVE_SRCS+=("$TMPDIR_WORK/ir/$rel_src")
-  done < <(awk '/^native-src: / { print $2 }' "$MANIFEST")
-
-  NATIVE_CFLAGS_RAW="$(sed -n 's/^native-cflags: //p' "$MANIFEST" | head -n 1)"
-  read -r -a NATIVE_CFLAGS_TMP <<< "$NATIVE_CFLAGS_RAW"
-  for f in "${NATIVE_CFLAGS_TMP[@]}"; do
-    case "$f" in
-      -Inative/*) NATIVE_CFLAGS+=("-I$TMPDIR_WORK/ir/${f#-I}") ;;
-      *) NATIVE_CFLAGS+=("$f") ;;
-    esac
-  done
 
   BLOOD_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1"
   if [ ! -f package.lock ]; then
@@ -187,11 +208,71 @@ if grep -q '^native-src:' "$MANIFEST"; then
       done
     fi
   done
-  echo "==> [$SLUG] FFI enabled: ${#NATIVE_SRCS[@]} C shim(s), ${#NATIVE_ARCHIVE_FILES[@]} static archive(s)"
-fi
 
-CFLAGS_RAW="$(sed -n 's/^cflags: //p' "$MANIFEST" | head -n 1)"
-read -r -a MANIFEST_CFLAGS <<< "$CFLAGS_RAW"
+  native_ext="o"
+  [ "$OS_KIND" = "windows" ] && native_ext="obj"
+  cur_native_flags=""
+  idx=0
+  while IFS= read -r line; do
+    case "$line" in
+      "native-cflags: "*|"native-cflag: "*)
+        cur_native_flags="${line#*: }"
+        ;;
+      "native-src: "*)
+        rest="${line#native-src: }"
+        src_rel="${rest%% *}"
+        src_path="$TMPDIR_WORK/ir/$src_rel"
+        if [ ! -f "$src_path" ]; then
+          echo "ERROR: MANIFEST.txt lists native source '$src_rel' but $src_path does not exist" >&2
+          exit 1
+        fi
+        obj="$TMPDIR_WORK/obj/native_${idx}.${native_ext}"
+        idx=$((idx + 1))
+        read -r -a NATIVE_FLAGS <<< "$cur_native_flags"
+        fixed_flags=()
+        for f in "${NATIVE_FLAGS[@]:-}"; do
+          case "$f" in
+            -I*)
+              rel_inc="${f#-I}"
+              if [ -n "$rel_inc" ] && [ "${rel_inc#/}" = "$rel_inc" ] && [ -d "$TMPDIR_WORK/ir/$rel_inc" ]; then
+                fixed_flags+=("-I$TMPDIR_WORK/ir/$rel_inc")
+              else
+                fixed_flags+=("$f")
+              fi
+              ;;
+            *) fixed_flags+=("$f") ;;
+          esac
+        done
+        NATIVE_FLAGS=("${fixed_flags[@]:-}")
+        if [ "$OS_KIND" = "windows" ]; then
+          clang -c "${NATIVE_FLAGS[@]}" "${INC_FLAGS[@]}" \
+            -imsvc "$XWIN_DIR/crt/include" \
+            -imsvc "$XWIN_DIR/sdk/include/ucrt" \
+            -imsvc "$XWIN_DIR/sdk/include/um" \
+            -imsvc "$XWIN_DIR/sdk/include/shared" \
+            -I"$(dirname "$src_path")" \
+            "$src_path" -o "$obj"
+        else
+          zig_flags=()
+          for f in "${NATIVE_FLAGS[@]}"; do
+            case "$f" in
+              --target=*|-march=*|-mcpu=*) ;;
+              "") ;;
+              *) zig_flags+=("$f") ;;
+            esac
+          done
+          if [ "$OS_KIND" = "linux" ]; then
+            zig_flags+=("-fPIC")
+          fi
+          zig cc -target "$ZIG_TARGET" -c "${zig_flags[@]}" "${INC_FLAGS[@]}" "${DARWIN_INC_FLAGS[@]}" \
+            -I"$(dirname "$src_path")" "$src_path" -o "$obj"
+        fi
+        NATIVE_OBJS+=("$obj")
+        ;;
+    esac
+  done < "$MANIFEST"
+  echo "==> [$SLUG] FFI enabled: ${#NATIVE_OBJS[@]} C shim(s), ${#NATIVE_ARCHIVE_FILES[@]} static archive(s)"
+fi
 
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
@@ -212,48 +293,17 @@ if [ "$OS_KIND" = "macos" ]; then
     esac
   done
   clang -c "${MACOS_CFLAGS[@]}" "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
-  NATIVE_OBJS=()
-  if [ "${#NATIVE_SRCS[@]}" -gt 0 ]; then
-    ZIG_NATIVE_CFLAGS=()
-    for f in "${NATIVE_CFLAGS[@]}"; do
-      case "$f" in
-        --target=*) ;;
-        *) ZIG_NATIVE_CFLAGS+=("$f") ;;
-      esac
-    done
-    idx=0
-    for src in "${NATIVE_SRCS[@]}"; do
-      obj="$TMPDIR_WORK/obj/native_${idx}.o"
-      zig cc -target "$ZIG_TARGET" -c "${ZIG_NATIVE_CFLAGS[@]}" "$src" -o "$obj"
-      NATIVE_OBJS+=("$obj")
-      idx=$((idx + 1))
-    done
-  fi
-  zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" "${NATIVE_OBJS[@]}" "${NATIVE_ARCHIVE_FILES[@]}" -o "$OUT"
+  zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" "${NATIVE_OBJS[@]}" "${NATIVE_LIBS[@]}" "${NATIVE_ARCHIVE_FILES[@]}" -o "$OUT" "${DARWIN_LINK_FLAGS[@]}"
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
 elif [ "$OS_KIND" = "linux" ]; then
   export TMPDIR_WORK
   printf '%s\0' "$TMPDIR_WORK/ir"/*.ll | xargs -0 -I{} -P "$JOBS" \
     bash -c 'src="$1"; shift; base="$(basename "$src" .ll)"; clang -c -fPIC "$@" "$src" -o "$TMPDIR_WORK/obj/$base.o"' _ {} "${MANIFEST_CFLAGS[@]}"
-  if [ "${#NATIVE_SRCS[@]}" -gt 0 ]; then
-    ZIG_NATIVE_CFLAGS=()
-    for f in "${NATIVE_CFLAGS[@]}"; do
-      case "$f" in
-        --target=*) ;;
-        *) ZIG_NATIVE_CFLAGS+=("$f") ;;
-      esac
-    done
-    idx=0
-    for src in "${NATIVE_SRCS[@]}"; do
-      zig cc -target "$ZIG_TARGET" -fPIC -c "${ZIG_NATIVE_CFLAGS[@]}" "$src" -o "$TMPDIR_WORK/obj/native_${idx}.o"
-      idx=$((idx + 1))
-    done
-  fi
   if [ "${#NATIVE_ARCHIVE_FILES[@]}" -gt 0 ]; then
-    zig cc -target "$ZIG_TARGET" -fPIC -pie -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o -Wl,--start-group "${NATIVE_ARCHIVE_FILES[@]}" -Wl,--end-group -o "$OUT" -lpthread -ldl -lm
+    zig cc -target "$ZIG_TARGET" -fPIC -pie -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o "${NATIVE_LIBS[@]}" -Wl,--start-group "${NATIVE_ARCHIVE_FILES[@]}" -Wl,--end-group -o "$OUT" -lpthread -ldl -lm
   else
-    zig cc -target "$ZIG_TARGET" -fPIC -pie -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o -o "$OUT" -lpthread -ldl -lm
+    zig cc -target "$ZIG_TARGET" -fPIC -pie -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o "${NATIVE_LIBS[@]}" -o "$OUT" -lpthread -ldl -lm
   fi
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
@@ -273,18 +323,6 @@ elif [ "$OS_KIND" = "windows" ]; then
   export TMPDIR_WORK
   printf '%s\0' "$TMPDIR_WORK/ir"/*.ll | xargs -0 -I{} -P "$JOBS" \
     bash -c 'src="$1"; shift; base="$(basename "$src" .ll)"; clang -c "$@" "$src" -o "$TMPDIR_WORK/obj/$base.obj"' _ {} "${MANIFEST_CFLAGS[@]}"
-  if [ "${#NATIVE_SRCS[@]}" -gt 0 ]; then
-    idx=0
-    for src in "${NATIVE_SRCS[@]}"; do
-      clang -c "${NATIVE_CFLAGS[@]}" \
-        -imsvc "$XWIN_DIR/crt/include" \
-        -imsvc "$XWIN_DIR/sdk/include/ucrt" \
-        -imsvc "$XWIN_DIR/sdk/include/um" \
-        -imsvc "$XWIN_DIR/sdk/include/shared" \
-        "$src" -o "$TMPDIR_WORK/obj/native_${idx}.obj"
-      idx=$((idx + 1))
-    done
-  fi
   printf '"%s"\n' "$TMPDIR_WORK/obj"/*.obj > "$TMPDIR_WORK/objects.rsp"
   if [ "${#NATIVE_ARCHIVE_FILES[@]}" -gt 0 ]; then
     printf '"%s"\n' "${NATIVE_ARCHIVE_FILES[@]}" >> "$TMPDIR_WORK/objects.rsp"
@@ -301,6 +339,7 @@ elif [ "$OS_KIND" = "windows" ]; then
     "/LIBPATH:$XWIN_DIR/sdk/lib/um/$XWIN_ARCH" \
     "/LIBPATH:$XWIN_DIR/sdk/lib/ucrt/$XWIN_ARCH" \
     "@$TMPDIR_WORK/objects.rsp" \
+    "${NATIVE_LIBS[@]}" \
     kernel32.lib \
     synchronization.lib \
     bcrypt.lib \
