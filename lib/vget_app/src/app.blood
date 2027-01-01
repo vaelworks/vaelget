@@ -171,6 +171,14 @@ priv fn dispatch_cli(
             cmd_types(opts, output)?
             0
         },
+        .Schema { kind, output } => {
+            cmd_schema(opts, kind, output)?
+            0
+        },
+        .LspSync { dir } => {
+            cmd_lsp_sync(opts, dir)?
+            0
+        },
         .Pack { source, output, out_dir, vars, sign_key } => {
             cmd_pack(opts, source, output, out_dir, vars.view_of(), sign_key)?
             0
@@ -551,6 +559,53 @@ priv fn cmd_types(
         }
     } else {
         CliOutput.write_stdout(vaelget.script.CONFIG_TYPES_DTS)
+    }
+}
+
+priv fn cmd_schema(
+    opts: CliOptions,
+    kind: SchemaKindArg,
+    output: Option<str>,
+) needs { std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let body = schema_json(kind)
+    if output is .Some(path) {
+        if is_file(path) && !opts.force {
+            fail vaelget.core.CoreError.Manifest {
+                message: "$path already exists; pass `--force` to overwrite",
+            }
+        }
+        ensure_parent_dir(path)?
+        std.sys.Fs.write(path, std.bytes.of_str(body)) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        if opts.json {
+            print_line(pretty_json("{\"schema\":${json_quote(path)}}"))
+        } else {
+            print_line("wrote $path")
+        }
+    } else {
+        CliOutput.write_stdout(body)
+    }
+}
+
+priv fn cmd_lsp_sync(
+    opts: CliOptions,
+    dir: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, CliOutput } fails { vaelget.core.CoreError } {
+    let target_dir = match dir {
+        .Some(d) => d,
+        .None => default_lsp_host_dir(opts)?,
+    }
+    let written = sync_lsp_host_pack(target_dir)?
+    if opts.json {
+        let items: Vec<str> = []
+        for p in written {
+            items.push(json_quote(p))
+        }
+        let arr = std.text.join(items, ",")
+        print_line(pretty_json("{\"dir\":${json_quote(target_dir)},\"files\":[$arr]}"))
+    } else {
+        print_line("synced ${written.len()} LSP host-pack file(s) to $target_dir")
     }
 }
 

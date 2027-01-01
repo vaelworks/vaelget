@@ -246,10 +246,10 @@ if grep -q '^native-src:' "$MANIFEST"; then
         NATIVE_FLAGS=("${fixed_flags[@]:-}")
         if [ "$OS_KIND" = "windows" ]; then
           clang -c "${NATIVE_FLAGS[@]}" "${INC_FLAGS[@]}" \
-            -imsvc "$XWIN_DIR/crt/include" \
-            -imsvc "$XWIN_DIR/sdk/include/ucrt" \
-            -imsvc "$XWIN_DIR/sdk/include/um" \
-            -imsvc "$XWIN_DIR/sdk/include/shared" \
+            -I "$XWIN_DIR/crt/include" \
+            -I "$XWIN_DIR/sdk/include/ucrt" \
+            -I "$XWIN_DIR/sdk/include/um" \
+            -I "$XWIN_DIR/sdk/include/shared" \
             -I"$(dirname "$src_path")" \
             "$src_path" -o "$obj"
         else

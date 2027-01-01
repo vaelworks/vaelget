@@ -228,6 +228,13 @@ pub enum Command {
     Types {
         output: Option<str>,
     },
+    Schema {
+        kind: SchemaKindArg,
+        output: Option<str>,
+    },
+    LspSync {
+        dir: Option<str>,
+    },
     Pack {
         source: str,
         output: Option<str>,
@@ -1794,6 +1801,38 @@ priv fn parse_command(pos: [str]) -> Command fails { UsageError } {
                 }
             }
             .Types { output: output }
+        },
+        "schema" => {
+            let kind_raw: Option<str> = .None
+            let output: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "-o" | "--output" => { let (v, n) = take_flag_value(rest, i, rest[i])?; output = .Some(v); i = n },
+                    a if a.starts_with("-") => reject_unknown_flag(a, "schema")?,
+                    a => {
+                        if kind_raw.is_none() {
+                            kind_raw = .Some(a.clone())
+                            i += 1
+                        } else {
+                            fail UsageError { message: "unexpected argument for `schema`: $a" }
+                        }
+                    },
+                }
+            }
+            let kind = SchemaKindArg.parse(kind_raw ?? "manifest")?
+            .Schema { kind: kind, output: output }
+        },
+        "lsp-sync" => {
+            let dir: Option<str> = .None
+            let i: u64 = 0
+            while i < rest.len() {
+                match rest[i] {
+                    "--dir" | "-d" => { let (v, n) = take_flag_value(rest, i, rest[i])?; dir = .Some(v); i = n },
+                    a => reject_unknown_flag(a, "lsp-sync")?,
+                }
+            }
+            .LspSync { dir: dir }
         },
         "pack" => parse_pack(rest)?,
         "pack-bin" => {

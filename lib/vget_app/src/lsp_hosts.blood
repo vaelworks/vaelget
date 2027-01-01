@@ -1,0 +1,355 @@
+namespace vaelget.vget_app;
+
+/// JSON Schema kind emitted by `vget schema <manifest|profile|feed>`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum SchemaKindArg {
+    Manifest,
+    Profile,
+    Feed,
+}
+
+/// Parses a `vget schema` kind string (`manifest`, `profile`, `feed`).
+pub fn SchemaKindArg.parse(raw: str) -> SchemaKindArg fails { UsageError } {
+    match raw.trim() {
+        "manifest" | "MANIFEST" | "vpkg" | "package" => .Manifest,
+        "profile" | "PROFILE" | "vaelenv" | "machine" => .Profile,
+        "feed" | "FEED" | "feed-v2" | "registry" => .Feed,
+        _ => fail UsageError {
+            message: "unknown schema kind \"$raw\" (expected: manifest, profile, or feed)",
+        },
+    }
+}
+
+/// Returns the canonical Draft 2020-12 JSON Schema for `kind`.
+pub fn schema_json(kind: SchemaKindArg) -> str {
+    match kind {
+        .Manifest => MANIFEST_SCHEMA_JSON,
+        .Profile => PROFILE_SCHEMA_JSON,
+        .Feed => FEED_V2_SCHEMA_JSON,
+    }
+}
+
+/// Draft 2020-12 JSON Schema for Vaelget package manifests (`vpkg.{json,yaml,yml,toml}`).
+pub const MANIFEST_SCHEMA_JSON: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vaelget.com/schemas/v1/manifest.schema.json",
+  "title": "Vaelget Package Manifest (vpkg)",
+  "type": "object",
+  "required": ["package"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1, "default": 1 },
+    "package": {
+      "type": "object",
+      "required": ["id", "version"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+          "description": "Scoped canonical package ID (<scope>/<name>)."
+        },
+        "name": { "type": "string" },
+        "version": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["package", "meta", "external"], "default": "package" },
+        "description": { "type": "string" },
+        "license": { "type": "string" },
+        "homepage": { "type": "string", "format": "uri" },
+        "aliases": { "type": "array", "maxItems": 16, "items": { "type": "string" } },
+        "tags": { "type": "array", "maxItems": 16, "items": { "type": "string" } }
+      }
+    },
+    "demands": {
+      "type": "object",
+      "properties": {
+        "env": { "type": "boolean" },
+        "script": { "type": "boolean" },
+        "script_modules": { "type": "array", "items": { "type": "string" } },
+        "services": { "type": "boolean" },
+        "scheduled_tasks": { "type": "boolean" },
+        "desktop_shortcuts": { "type": "boolean" },
+        "file_associations": { "type": "boolean" },
+        "win_registry": { "type": "boolean" },
+        "kill_processes": { "type": "boolean" },
+        "network": { "type": "boolean" },
+        "elevation": { "type": "boolean" }
+      }
+    },
+    "sources": { "type": "array", "items": { "type": "object" } },
+    "install": { "type": "object" },
+    "uninstall": { "type": "object" },
+    "meta": { "type": "object" },
+    "features": { "type": "object" }
+  }
+}
+"##
+
+/// Draft 2020-12 JSON Schema for Vaelget / Vaelenv machine and project profiles.
+pub const PROFILE_SCHEMA_JSON: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vaelget.com/schemas/v1/profile.schema.json",
+  "title": "Vaelget Machine / Project Profile (vaelenv)",
+  "type": "object",
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1, "default": 1 },
+    "defaults": {
+      "type": "object",
+      "properties": {
+        "scope": { "type": "string", "enum": ["project", "user", "machine"] },
+        "registry": { "type": "string" }
+      }
+    },
+    "packages": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "version": { "type": "string" },
+                  "scope": { "type": "string", "enum": ["project", "user", "machine"] },
+                  "provider": { "type": "string" },
+                  "registry": { "type": "string" }
+                }
+              }
+            ]
+          }
+        },
+        { "type": "object" }
+      ]
+    },
+    "tools": { "type": "object" }
+  }
+}
+"##
+
+/// Draft 2020-12 JSON Schema for signed Vaelget v2 flat-file feed descriptors (`feed.json`).
+pub const FEED_V2_SCHEMA_JSON: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vaelget.com/schemas/v1/feed-v2.schema.json",
+  "title": "Vaelget Signed Feed v2 Descriptor (feed.json)",
+  "type": "object",
+  "required": ["schema_version", "name", "snapshot_version", "shard_scheme", "index_template", "catalog"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 2 },
+    "name": { "type": "string", "minLength": 1 },
+    "base_url": { "type": "string", "format": "uri" },
+    "snapshot_version": { "type": "integer", "minimum": 1 },
+    "shard_scheme": { "type": "string", "enum": ["scope-27bucket"] },
+    "index_template": { "type": "string" },
+    "expires_at": { "type": "string" },
+    "catalog": { "type": "object" },
+    "aliases": { "type": "object" },
+    "tags": { "type": "object" }
+  }
+}
+"##
+
+/// Documented VaelShell stub for `"vaelget/config"` consumed by `vsh lsp` (parse-only, never executed).
+pub const VSH_CONFIG_STUB_SRC: str = r##"# Vaelget config module stub for vsh lsp (`import "vaelget/config"`).
+
+@help("Declares a single Vaelget package manifest (vpkg.vsh).")
+@example("define-config({ schema_version: 1, package: { id: \"acme/tool\", version: \"1.0.0\" } })")
+export fn define-config(cfg) {
+  $cfg
+}
+
+@help("Declares a multi-package Vaelget bundle with optional meta manifest.")
+export fn define-bundle(bundle) {
+  $bundle
+}
+
+@help("Declares a target matrix bundle across OS/arch/ABI targets.")
+export fn define-target-matrix(matrix) {
+  $matrix
+}
+
+@help("Declares an external-source release matrix (kind = external).")
+export fn define-external-releases(spec) {
+  $spec
+}
+
+@help("Declares a desired-state package list or map for vaelenv.vsh.")
+export fn define-packages(pkgs) {
+  $pkgs
+}
+
+@help("Builds a source target matrix from a map of <os>-<arch>[-<abi>] entries.")
+export fn source-matrix(entries, defaults = {}) {
+  $entries
+}
+"##
+
+/// Documented VaelShell stub for `"vaelget/sdk"` consumed by `vsh lsp` (parse-only, never executed).
+pub const VSH_SDK_STUB_SRC: str = r##"# Vaelget lifecycle SDK stub for vsh lsp (`import "vaelget/sdk"`).
+
+@help("Installs a binary from the package staging directory into the target bin root.")
+@example("install-bin(\"bin/hello\", \"hello\")")
+export fn install-bin(src, name = null) {
+  null
+}
+
+@help("Installs a font file from the package staging directory.")
+export fn install-font(src, name = null) {
+  null
+}
+
+@help("Copies a file from staging into a safe root (app, bin, config, data, cache, fonts).")
+export fn copy-file(root, src, dest, executable = false, overwrite = false) {
+  null
+}
+
+@help("Creates a directory inside a safe root (app, bin, config, data, cache, fonts).")
+export fn create-dir(root, path) {
+  null
+}
+
+@help("Writes UTF-8 text content to a file inside a safe root.")
+export fn emit-write-file(root, dest, content, executable = false, overwrite = false) {
+  null
+}
+
+@help("Writes UTF-8 text content to the package config root.")
+export fn write-config(dest, content, overwrite = false) {
+  null
+}
+
+@help("Sets or modifies an environment variable (requires demands.env = true).")
+export fn set-env(spec) {
+  null
+}
+
+@help("Adds the package bin directory to PATH (requires demands.env = true).")
+export fn add-to-path(rel_path = "bin") {
+  null
+}
+
+@help("Installs a desktop shortcut entry (requires demands.desktop_shortcuts = true).")
+export fn install-desktop-icon(spec) {
+  null
+}
+
+@help("Registers a background service (requires demands.services = true).")
+export fn install-service(spec) {
+  null
+}
+
+@help("Registers a scheduled task (requires demands.scheduled_tasks = true).")
+export fn install-scheduled-task(spec) {
+  null
+}
+
+@help("Registers a file extension association (requires demands.file_associations = true).")
+export fn register-file-extension(spec) {
+  null
+}
+
+@help("Terminates a running process before install/uninstall (requires demands.kill_processes = true).")
+export fn kill-process(name) {
+  null
+}
+
+@help("Returns all queued lifecycle actions emitted by the script.")
+export fn get-actions() {
+  []
+}
+"##
+
+/// Renders `vsh-host.json` for `vaelshell.lsp` (`vsh lsp`) host-pack discovery.
+pub fn render_vsh_host_json(version: str) -> str {
+    let ver = json_quote(version)
+    """
+    {
+      "schema_version": 1,
+      "app": "vaelget",
+      "version": $ver,
+      "files": [
+        "vpkg.vsh",
+        "vpkg.vash",
+        "vaelenv.vsh",
+        "vaelenv.vash",
+        ".vaelenv.vsh",
+        ".vaelenv.vash",
+        "scripts/install.vsh",
+        "scripts/install.vash",
+        "scripts/uninstall.vsh",
+        "scripts/uninstall.vash"
+      ],
+      "globals": ["ctx"],
+      "virtual_modules": {
+        "vaelget/config": "stubs/vaelget-config.vsh",
+        "vaelget/sdk": "stubs/vaelget-sdk.vsh"
+      }
+    }
+    """
+}
+
+/// Renders `vjs-host.json` for `vjs lsp` host-pack discovery.
+pub fn render_vjs_host_json(version: str) -> str {
+    let ver = json_quote(version)
+    """
+    {
+      "schema_version": 1,
+      "app": "vaelget",
+      "version": $ver,
+      "files": [
+        "vpkg.vts",
+        "vpkg.ts",
+        "vpkg.vjs",
+        "vpkg.js",
+        "vaelenv.vts",
+        "vaelenv.ts",
+        ".vaelenv.vts",
+        ".vaelenv.ts",
+        "scripts/install.vts",
+        "scripts/install.ts",
+        "scripts/uninstall.vts",
+        "scripts/uninstall.ts"
+      ],
+      "types": [
+        "types/vaelget.d.ts",
+        "types/vaelenv.d.ts"
+      ]
+    }
+    """
+}
+
+/// Resolves the default LSP host-pack directory (`<vael_data_home>/lsp-hosts/vaelget`).
+pub fn default_lsp_host_dir(opts: CliOptions) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelget.core.CoreError } {
+    let bases = vaelget.config.PlatformEnvBases.from_env()
+    let data_home = vaelget.config.PlatformRoots.vael_data_home(
+        vaelget.core.TargetOs.current(),
+        bases,
+        opts.root,
+    )?
+    std.path.join(std.path.join(data_home, "lsp-hosts"), "vaelget")
+}
+
+/// Writes the full Vaelget LSP host pack (`vsh-host.json`, `vjs-host.json`, `.vsh` stubs,
+/// `.d.ts` ambient types, and Draft 2020-12 JSON Schemas) into `target_dir`.
+pub fn sync_lsp_host_pack(target_dir: str) -> Vec<str> needs { std.sys.Fs } fails { vaelget.core.CoreError } {
+    let files: Vec<(str, str)> = [
+        ("vsh-host.json", render_vsh_host_json(VERSION)),
+        ("vjs-host.json", render_vjs_host_json(VERSION)),
+        ("stubs/vaelget-config.vsh", VSH_CONFIG_STUB_SRC),
+        ("stubs/vaelget-sdk.vsh", VSH_SDK_STUB_SRC),
+        ("types/vaelget.d.ts", vaelget.script.VAELGET_DTS),
+        ("types/vaelenv.d.ts", vaelget.script.VAELENV_TYPES_DTS),
+        ("schemas/manifest.schema.json", MANIFEST_SCHEMA_JSON),
+        ("schemas/profile.schema.json", PROFILE_SCHEMA_JSON),
+        ("schemas/feed-v2.schema.json", FEED_V2_SCHEMA_JSON),
+    ]
+    let written: Vec<str> = []
+    for (rel, body) in files {
+        let dest = std.path.join(target_dir, rel)
+        ensure_parent_dir(dest)?
+        std.sys.Fs.write(dest, std.bytes.of_str(body)) catch {
+            err => fail vaelget.core.io_error(err),
+        }
+        written.push(dest)
+    }
+    written
+}

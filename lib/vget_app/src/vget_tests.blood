@@ -478,3 +478,48 @@ test "vget init supports vsh and vash formats" {
         assert(res == .Some(true))
     }
 }
+
+test "vget schema emits valid JSON schemas and lsp-sync writes host pack" {
+    provide { std.sys.Host, tls.Disabled, vaelget.script.Denied } {
+        let (c1, out1, err1) = run_vget(["schema", "manifest"])
+        assert(c1 == 0 && err1.is_empty())
+        let _ = std.json.Value.parse(out1)?
+        assert(out1.contains("https://vaelget.com/schemas/v1/manifest.schema.json"))
+
+        let (c2, out2, err2) = run_vget(["schema", "profile"])
+        assert(c2 == 0 && err2.is_empty())
+        let _ = std.json.Value.parse(out2)?
+        assert(out2.contains("https://vaelget.com/schemas/v1/profile.schema.json"))
+
+        let (c3, out3, err3) = run_vget(["schema", "feed"])
+        assert(c3 == 0 && err3.is_empty())
+        let _ = std.json.Value.parse(out3)?
+        assert(out3.contains("https://vaelget.com/schemas/v1/feed-v2.schema.json"))
+
+        let td = std.r#test.TempDir.with_prefix("vg-lsp-sync-")?
+        let root = td.path()
+        let res: Option<bool> = try {
+            let host_dir = std.path.join(root, "lsp-host")
+            let (cs, outs, errs) = run_vget(["lsp-sync", "--dir", host_dir.clone(), "--json"])
+            assert(cs == 0 && errs.is_empty())
+            let _ = std.json.Value.parse(outs)?
+
+            let vsh_host = std.sys.Fs.read_text(std.path.join(host_dir.clone(), "vsh-host.json"))?
+            let _ = std.json.Value.parse(vsh_host)?
+            assert(vsh_host.contains("\"vaelget/config\""))
+            assert(vsh_host.contains("\"vaelget/sdk\""))
+
+            let vjs_host = std.sys.Fs.read_text(std.path.join(host_dir.clone(), "vjs-host.json"))?
+            let _ = std.json.Value.parse(vjs_host)?
+            assert(vjs_host.contains("types/vaelget.d.ts"))
+
+            assert(std.sys.Fs.exists(std.path.join(host_dir.clone(), "stubs/vaelget-config.vsh"))?)
+            assert(std.sys.Fs.exists(std.path.join(host_dir.clone(), "stubs/vaelget-sdk.vsh"))?)
+            assert(std.sys.Fs.exists(std.path.join(host_dir.clone(), "types/vaelget.d.ts"))?)
+            assert(std.sys.Fs.exists(std.path.join(host_dir.clone(), "schemas/manifest.schema.json"))?)
+            true
+        }
+        let _ = try td.close()
+        assert(res == .Some(true))
+    }
+}
