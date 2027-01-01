@@ -313,7 +313,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          cp install.sh install.ps1 release-assets/
+          cp install.sh install.ps1 install.vjs install.vsh release-assets/
           cp artifacts/vaelget-* release-assets/
           count="$(find release-assets -maxdepth 1 -name 'vaelget-*' -type f | wc -l | tr -d ' ')"
           if [ "${count}" != "8" ]; then
@@ -322,7 +322,7 @@ jobs:
             exit 1
           fi
           cd release-assets
-          LC_ALL=C sha256sum vaelget-* install.sh install.ps1 > SHA256SUMS.txt
+          LC_ALL=C sha256sum vaelget-* install.sh install.ps1 install.vjs install.vsh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance

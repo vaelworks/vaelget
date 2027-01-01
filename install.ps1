@@ -43,7 +43,7 @@ if ($script:HasPSNativeCommandUseErrorActionPreference) {
 }
 
 $DefaultReleaseBase = 'https://github.com/vaelworks/vaelget/releases/download'
-$DefaultLatestUrl = 'https://raw.githubusercontent.com/vaelworks/vaelget/prototypes/latest.txt'
+$DefaultLatestUrl = 'https://vaelget.com/latest.txt'
 $BinNames = @('vget', 'vpm')
 $MaxTagLen = 80
 $MaxArchiveBytes = 104857600
